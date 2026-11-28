@@ -165,6 +165,7 @@ impl Tray {
     }
 
     /// `status`, or `None` when the engine closed this connection (no slot for it).
+    #[cfg(windows)]
     async fn try_status(&mut self) -> Option<Status> {
         self.id += 1;
         let line = Request::Status.to_line(self.id);

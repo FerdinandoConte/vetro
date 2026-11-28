@@ -224,7 +224,11 @@ Questo è il controllo fisico della tappa M1-6: collegare il tablet al motore. S
 6. **Sul tablet premi Pair.** Sullo schermo intero compare "Connecting...", poi **Streaming**, e sotto `panel 120 Hz, vsync 120/s`. Nel terminale del motore compare `session with ... (newly paired)`.
 7. **Scrivi a Claude cosa hai visto**: le due righe del tablet (testo e Hz) e se il PC ha scritto `newly paired`. Se compare **Not paired**, il codice era scaduto o già usato: riavvia il motore (punto 3) e riprova dal punto 4. Per uscire dallo schermo intero usa il gesto "indietro". Tre dita insieme sullo schermo mostrano o nascondono la scritta.
 
-Due limiti per ora: finché il motore non ricorda gli abbinamenti (M1-12), a ogni riavvio del motore devi rifare l'abbinamento; e la ricerca automatica del PC sul Wi-Fi (mDNS) non è ancora nell'app, quindi si usa il codice.
+Il motore ora **si ricorda i tablet abbinati** anche dopo un riavvio: li tiene nel file `paired.json`, nella cartella `%LOCALAPPDATA%\Vetro` (accanto a `identity.bin`). Quindi abbini un tablet una volta sola. Un limite resta: la ricerca automatica del PC sul Wi-Fi (mDNS) non è ancora nell'app, quindi si usa il codice.
+
+Due casi in cui il motore **si rifiuta di partire** e scrive perché:
+- **"is another vetro-engine running?"**: c'è già un motore acceso (magari in un'altra finestra PowerShell). Chiudi quella finestra, oppure premi **Ctrl+C** dentro, poi riprova.
+- **Un messaggio che nomina `paired.json`**: il file dei tablet abbinati è rovinato. Il motore non lo tocca, per non perdere i tuoi abbinamenti. Scrivi a Claude il messaggio esatto. Se vuoi ripartire subito, cancella quel file: il motore riparte, ma **dimentica tutti i tablet** e dovrai abbinarli di nuovo.
 
 ---
 

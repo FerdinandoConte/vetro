@@ -178,10 +178,22 @@ impl Engine {
         let acceptor = tokio::spawn(async move {
             while let Some(connecting) = shared.host.accept().await {
                 let tx = tx.clone();
+                let shared = shared.clone();
                 // Own task per setup, so a slow peer holds up nobody (transport docs).
                 tokio::spawn(async move {
                     match connecting.establish().await {
                         Ok(s) => {
+                            // Saved here, not in the session task, so the disk write never
+                            // delays a running stream.
+                            if s.newly_paired {
+                                if let Err(e) = shared.persist().await {
+                                    log(format_args!(
+                                        "pairing not saved, it lasts until the engine stops: {e}"
+                                    ));
+                                }
+                                // The token is used up.
+                                shared.close_pairing();
+                            }
                             let _ = tx.send(s).await;
                         }
                         Err(e) => log(format_args!("connection not set up: {e}")),
@@ -268,17 +280,11 @@ impl Engine {
             }
         ));
         let shared = &self.shared;
-        // Subscribed before the check below, so an unpair after it still wakes this loop.
-        let mut revoked = shared.status.subscribe();
-        if s.newly_paired {
-            if let Err(e) = shared.persist() {
-                log(format_args!(
-                    "pairing not saved, it lasts until the engine stops: {e}"
-                ));
-            }
-            // The token is used up.
-            shared.close_pairing();
-        }
+        // Subscribed before the check below, so an unpair after it still ends the session.
+        // Built once: re-creating `changed()` on every pass would lock tokio's waiter list
+        // (shared with the tray's subscribers) twice per frame (section 10).
+        let gone = unpaired(shared.status.subscribe(), shared, s.peer);
+        tokio::pin!(gone);
         if !shared.is_paired(&s.peer) {
             s.close(close_code::NOT_PAIRED);
             log(format_args!("session with {} refused: unpaired", s.peer));
@@ -299,9 +305,7 @@ impl Engine {
                 Some(newer) = sessions.recv() => {
                     break (End::Replaced(Box::new(newer)), close_code::NORMAL, "replaced by a newer session".into());
                 }
-                Ok(()) = revoked.changed() => if !shared.is_paired(&s.peer) {
-                    break (End::Closed, close_code::NOT_PAIRED, "unpaired".into());
-                },
+                () = &mut gone => break (End::Closed, close_code::NOT_PAIRED, "unpaired".into()),
                 msg = s.control_rx.recv() => match msg {
                     Ok(Some(m)) => match self.on_control(&mut s, m, &mut pump).await {
                         Ok(true) => {}
@@ -503,17 +507,36 @@ impl Shared {
         });
     }
 
-    /// Writes the current paired list to `paired.json` (none configured: nothing to do).
-    fn persist(&self) -> Result<(), Error> {
-        let Some(path) = &self.paired_file else {
+    /// Writes the current paired list to `paired.json` (none configured: nothing to do). The
+    /// write, fsync and rename run on the blocking pool, never on an async worker.
+    async fn persist(self: &Arc<Self>) -> Result<(), Error> {
+        if self.paired_file.is_none() {
             return Ok(());
-        };
-        let _one_writer = self
-            .save
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        paired::save(path, &self.host.paired()).map_err(Error::Io)
+        }
+        let me = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _one_writer = me
+                .save
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let path = me.paired_file.as_deref().expect("checked above");
+            paired::save(path, &me.host.paired())
+        })
+        .await
+        .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+        .map_err(Error::Io)
     }
+}
+
+/// Resolves once `peer` is no longer paired; checked on every status change (an unpair always
+/// publishes one), never per frame.
+async fn unpaired(mut changes: watch::Receiver<Status>, shared: &Shared, peer: Fingerprint) {
+    while changes.changed().await.is_ok() {
+        if !shared.is_paired(&peer) {
+            return;
+        }
+    }
+    std::future::pending().await
 }
 
 fn devices(paired: &[Fingerprint]) -> Vec<Device> {
@@ -561,12 +584,13 @@ impl Control {
     /// Forgets `fp`, closes its running session (close code 2) and saves the list. Returns
     /// whether it was paired. On a save error the device stays revoked until the engine stops
     /// and the error is returned, since the file still lists it.
-    pub fn unpair(&self, fp: &Fingerprint) -> Result<bool, Error> {
+    pub async fn unpair(&self, fp: &Fingerprint) -> Result<bool, Error> {
+        // Revoked and published before the save, so the session closes without waiting on it.
         let removed = self.0.host.unpair(fp);
         // Wakes the session loop, which closes a session with `fp`.
         self.0.publish(|_| {});
         if removed {
-            self.0.persist()?;
+            self.0.persist().await?;
         }
         Ok(removed)
     }

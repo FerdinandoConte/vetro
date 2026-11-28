@@ -164,6 +164,22 @@ impl Tray {
         }
     }
 
+    /// `status`, or `None` when the engine closed this connection (no slot for it).
+    async fn try_status(&mut self) -> Option<Status> {
+        self.id += 1;
+        let line = Request::Status.to_line(self.id);
+        self.wr.write_all(line.as_bytes()).await.ok()?;
+        let mut reply = Vec::new();
+        let n = tokio::time::timeout(WAIT, self.rd.read_until(b'\n', &mut reply))
+            .await
+            .expect("engine answers or closes")
+            .ok()?;
+        match vetro_ipc::parse_server_message(&reply[..n]).ok()? {
+            ServerMessage::Result { result, .. } => serde_json::from_value(result).ok(),
+            _ => None,
+        }
+    }
+
     async fn status(&mut self) -> Status {
         serde_json::from_value(self.call(Request::Status).await.unwrap()).unwrap()
     }
@@ -413,4 +429,38 @@ async fn tray_pairs_persists_unpairs_and_never_stops_the_stream() {
     assert_eq!(r["removed"], false);
     e.stop().await;
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `ipc::MAX_CLIENTS` trays at once: one more is closed on connect, and a freed slot is
+/// reused.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fifth_tray_is_refused_until_a_slot_frees() {
+    let e = start("limit", None);
+    let mut held = Vec::new();
+    for _ in 0..ipc::MAX_CLIENTS {
+        let mut t = e.tray().await;
+        assert!(t.try_status().await.is_some(), "within the limit");
+        held.push(t);
+    }
+    let mut extra = e.tray().await;
+    assert_eq!(extra.try_status().await, None, "over the limit: closed");
+
+    drop(held.pop());
+    // The slot comes back once the engine has seen that tray's EOF.
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        if e.tray().await.try_status().await.is_some() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "a freed slot is reused"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for t in &mut held {
+        assert!(t.try_status().await.is_some(), "held trays are unaffected");
+    }
+    e.stop().await;
 }

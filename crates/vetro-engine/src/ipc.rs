@@ -8,8 +8,10 @@
 
 use crate::Control;
 use std::io;
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::watch;
+use tokio::time::Instant;
 use vetro_ipc::{
     Devices, ENGINE_ERROR, Empty, INVALID_REQUEST, MAX_MESSAGE, Request, RpcError, Status,
     Unpaired, error_line, parse_request, result_line, status_event_line,
@@ -19,13 +21,27 @@ use vetro_transport::Fingerprint;
 /// Tray connections served at once; more are dropped on connect.
 pub const MAX_CLIENTS: usize = 4;
 
-/// Answers requests until the peer closes, sends an over-long line (answered with
-/// [`INVALID_REQUEST`], then closed) or an I/O error.
+/// A connection that has not subscribed is closed after this long without a complete request,
+/// so a client that connects and never sends cannot hold one of the [`MAX_CLIENTS`] slots.
+pub const IDLE_LIMIT: Duration = Duration::from_secs(30);
+
+/// Answers requests until the peer closes, idles past [`IDLE_LIMIT`] without a subscription,
+/// sends an over-long line (answered with [`INVALID_REQUEST`], then closed) or an I/O error.
 pub async fn serve<S: AsyncRead + AsyncWrite>(stream: S, control: Control) -> io::Result<()> {
+    serve_for(stream, control, IDLE_LIMIT).await
+}
+
+async fn serve_for<S: AsyncRead + AsyncWrite>(
+    stream: S,
+    control: Control,
+    idle_limit: Duration,
+) -> io::Result<()> {
     let (rd, mut wr) = tokio::io::split(stream);
     let mut rd = BufReader::new(rd);
     let mut line = Vec::new();
     let mut events: Option<watch::Receiver<Status>> = None;
+    let idle = tokio::time::sleep(idle_limit);
+    tokio::pin!(idle);
     loop {
         tokio::select! {
             n = read_more(&mut rd, &mut line) => {
@@ -39,9 +55,10 @@ pub async fn serve<S: AsyncRead + AsyncWrite>(stream: S, control: Control) -> io
                     return Ok(());
                 }
                 if line.ends_with(b"\n") {
-                    let reply = handle(&control, &line, &mut events);
+                    let reply = handle(&control, &line, &mut events).await;
                     line.clear();
                     wr.write_all(reply.as_bytes()).await?;
+                    idle.as_mut().reset(Instant::now() + idle_limit);
                 }
             }
             Ok(()) = changed(&mut events) => {
@@ -50,6 +67,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite>(stream: S, control: Control) -> io
                     wr.write_all(status_event_line(&s).as_bytes()).await?;
                 }
             }
+            () = &mut idle, if events.is_none() => return Ok(()),
         }
     }
 }
@@ -71,7 +89,11 @@ async fn changed(rx: &mut Option<watch::Receiver<Status>>) -> Result<(), watch::
     }
 }
 
-fn handle(control: &Control, line: &[u8], events: &mut Option<watch::Receiver<Status>>) -> String {
+async fn handle(
+    control: &Control,
+    line: &[u8],
+    events: &mut Option<watch::Receiver<Status>>,
+) -> String {
     let (id, req) = match parse_request(line) {
         Ok(r) => r,
         Err((id, e)) => return error_line(id, &e),
@@ -101,10 +123,12 @@ fn handle(control: &Control, line: &[u8], events: &mut Option<watch::Receiver<St
                 devices: control.status().devices,
             },
         ),
-        Request::DevicesUnpair { fingerprint } => match control.unpair(&Fingerprint(fingerprint)) {
-            Ok(removed) => result_line(id, &Unpaired { removed }),
-            Err(e) => failed(e),
-        },
+        Request::DevicesUnpair { fingerprint } => {
+            match control.unpair(&Fingerprint(fingerprint)).await {
+                Ok(removed) => result_line(id, &Unpaired { removed }),
+                Err(e) => failed(e),
+            }
+        }
         Request::SettingsGet => result_line(id, &control.settings()),
         Request::SettingsSet { bitrate_kbps } => {
             control.set_bitrate(bitrate_kbps);
@@ -131,8 +155,50 @@ pub async fn serve_pipe(mut listener: vetro_ipc::pipe::Listener, control: Contro
             }
             Err(e) => {
                 crate::log(format_args!("tray pipe: {e}"));
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                tokio::time::sleep(Duration::from_secs(1)).await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Config, Engine};
+    use vetro_transport::Identity;
+
+    #[tokio::test]
+    async fn an_idle_client_is_dropped_and_a_subscriber_is_kept() {
+        let cfg = Config {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            ..Config::default()
+        };
+        let engine = Engine::bind(&cfg, &Identity::generate().unwrap()).unwrap();
+        let limit = Duration::from_millis(100);
+        let wait = Duration::from_secs(5);
+
+        // Connects, never sends: closed after the limit.
+        let (mut idle, server) = tokio::io::duplex(4096);
+        tokio::spawn(serve_for(server, engine.control(), limit));
+        let mut buf = Vec::new();
+        let n = tokio::time::timeout(wait, idle.read_to_end(&mut buf)).await;
+        assert_eq!(n.unwrap().unwrap(), 0, "closed without a word");
+
+        // Subscribes, then stays quiet well past the limit: still served.
+        let (sub, server) = tokio::io::duplex(4096);
+        tokio::spawn(serve_for(server, engine.control(), limit));
+        let mut rd = BufReader::new(sub);
+        let sub_line = Request::Subscribe.to_line(1);
+        rd.get_mut().write_all(sub_line.as_bytes()).await.unwrap();
+        let mut line = String::new();
+        rd.read_line(&mut line).await.unwrap();
+        assert!(line.contains("\"result\""), "{line}");
+        tokio::time::sleep(limit * 3).await;
+        let status = Request::Status.to_line(2);
+        rd.get_mut().write_all(status.as_bytes()).await.unwrap();
+        line.clear();
+        let r = tokio::time::timeout(wait, rd.read_line(&mut line)).await;
+        r.unwrap().unwrap();
+        assert!(line.contains("\"id\":2"), "{line}");
     }
 }

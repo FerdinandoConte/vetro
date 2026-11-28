@@ -1,16 +1,23 @@
 //! The per-user named pipe (ARCHITECTURE section 5.6).
 //!
-//! Server side ([`Listener`]): every instance is created with a security descriptor whose
-//! owner is the current user and whose protected DACL has one entry, full access for the
-//! current user ([`sddl`]): no other account (not SYSTEM, not Administrators, not other
-//! users) can open it, and inherited entries are blocked. `PIPE_REJECT_REMOTE_CLIENTS` refuses
-//! SMB clients, and the first instance is created with `FILE_FLAG_FIRST_PIPE_INSTANCE`, so a
-//! second engine (or anyone who squatted the name) makes [`Listener::bind`] fail instead of
-//! sharing the pipe. A connected client from another logon session (same user over another
-//! session, e.g. a service or a second desktop session) is dropped.
+//! Server side ([`Listener`]): every instance is created with the descriptor of [`sddl`]:
+//! owner the current user, a protected DACL (nothing inherited) with one entry, full access
+//! for the current user, so no other account (not SYSTEM, not Administrators, not other users)
+//! can open it; and a Medium mandatory label with no-write-up and no-read-up, so a Low
+//! integrity process of the same user (a sandboxed renderer, say) can neither open it nor add
+//! an instance. `PIPE_REJECT_REMOTE_CLIENTS` refuses SMB clients, and the first instance is
+//! created with `FILE_FLAG_FIRST_PIPE_INSTANCE`, so a second engine (or anyone who squatted
+//! the name) makes [`Listener::bind`] fail instead of sharing the pipe. A connected client
+//! from another logon session (same user over another session, e.g. a service or a second
+//! desktop session) is dropped.
 //!
-//! Client side ([`connect`]): the tray checks the pipe it opened is owned by its own user and
-//! served from its own session, so a pipe squatted by another account is refused.
+//! Client side ([`connect`]): the tray checks the pipe it opened is owned by its own user, is
+//! labelled Medium or higher (a Low process's pipe is labelled Low) and is served from its own
+//! session, so a pipe squatted by another account or a Low process is refused.
+//!
+//! Trust boundary: Medium-integrity processes of the same user are trusted. They can already
+//! read `identity.bin` and `paired.json` and could add pipe instances, so the pipe does not
+//! try to keep them out (ARCHITECTURE section 8).
 
 use std::io;
 use std::os::windows::io::AsRawHandle;
@@ -26,8 +33,9 @@ use windows_sys::Win32::Security::Authorization::{
     SE_KERNEL_OBJECT,
 };
 use windows_sys::Win32::Security::{
-    GetTokenInformation, OBJECT_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
-    PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    GetTokenInformation, LABEL_SECURITY_INFORMATION, OBJECT_SECURITY_INFORMATION,
+    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+    TOKEN_USER, TokenUser,
 };
 use windows_sys::Win32::System::Pipes::{GetNamedPipeClientSessionId, GetNamedPipeServerSessionId};
 use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
@@ -38,10 +46,31 @@ use windows_sys::Win32::System::Threading::{
 /// Pipe buffer per direction; a line longer than this just takes more than one write.
 const BUFFER: u32 = 16 * 1024;
 
-/// The pipe's security descriptor in SDDL: owner `user_sid`, protected DACL (`P`: nothing
-/// inherited) with one allow entry, generic all for `user_sid`.
+/// The pipe's security descriptor in SDDL: owner `user_sid`; protected DACL (`P`: nothing
+/// inherited) with one allow entry, generic all for `user_sid`; SACL with the mandatory label
+/// Medium (`ME`), no-write-up and no-read-up (`NWNR`).
 pub fn sddl(user_sid: &str) -> String {
-    format!("O:{user_sid}D:P(A;;GA;;;{user_sid})")
+    format!("O:{user_sid}D:P(A;;GA;;;{user_sid})S:(ML;;NWNR;;;ME)")
+}
+
+/// Whether the label part of an SDDL string (`S:(ML;;NWNR;;;ME)`) is Medium or higher. No
+/// label, an unknown level or Low/Untrusted is `false`.
+pub fn label_at_least_medium(sddl: &str) -> bool {
+    let Some(start) = sddl.find("(ML;") else {
+        return false;
+    };
+    let ace = sddl[start + 1..].split(')').next().unwrap_or("");
+    let fields: Vec<&str> = ace.split(';').collect();
+    if fields.len() != 6 {
+        return false;
+    }
+    match fields[5] {
+        "ME" | "MP" | "HI" | "SI" => true,
+        sid => sid
+            .strip_prefix("S-1-16-")
+            .and_then(|rid| rid.parse::<u32>().ok())
+            .is_some_and(|rid| rid >= 0x2000),
+    }
 }
 
 /// Accepts tray connections on one pipe name.
@@ -83,7 +112,7 @@ impl Listener {
 }
 
 /// Opens `name` as the tray does, waiting while every instance is busy, and checks the server
-/// is this user in this session.
+/// is this user in this session, at Medium integrity or higher.
 pub async fn connect(name: &str) -> io::Result<NamedPipeClient> {
     let client = loop {
         match ClientOptions::new().open(name) {
@@ -95,16 +124,20 @@ pub async fn connect(name: &str) -> io::Result<NamedPipeClient> {
         }
     };
     let owner = owner_sid(&client)?;
+    let label = security_sddl(&client, LABEL_SECURITY_INFORMATION)?;
     let mut server = 0u32;
     // SAFETY: the handle is the open client end, valid for the call; `server` is a local u32.
     let ok = unsafe { GetNamedPipeServerSessionId(client.as_raw_handle(), &mut server) };
     if ok == 0 {
         return Err(io::Error::last_os_error());
     }
-    if owner != current_user_sid()? || server != current_session()? {
+    if owner != current_user_sid()?
+        || server != current_session()?
+        || !label_at_least_medium(&label)
+    {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "the pipe belongs to another user or session",
+            "the pipe belongs to another user, session or a low-integrity process",
         ));
     }
     Ok(client)
@@ -216,8 +249,8 @@ unsafe fn sid_string(sid: PSID) -> io::Result<String> {
 }
 
 /// The parts `info` of a kernel object's security descriptor, as SDDL. The handle needs
-/// `READ_CONTROL` (a pipe client opened for reading has it).
-pub fn security_sddl(
+/// `READ_CONTROL` (a pipe client opened for reading has it; so does reading the label).
+fn security_sddl(
     object: &impl AsRawHandle,
     info: OBJECT_SECURITY_INFORMATION,
 ) -> io::Result<String> {
@@ -320,7 +353,7 @@ impl Drop for Owned {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
+    use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, LABEL_SECURITY_INFORMATION};
 
     fn name(tag: &str) -> String {
         format!(r"\\.\pipe\vetro-ipc-test-{tag}-{}", std::process::id())
@@ -330,12 +363,38 @@ mod tests {
     fn descriptor_is_owner_only_and_protected() {
         assert_eq!(
             sddl("S-1-5-21-1-2-3-1001"),
-            "O:S-1-5-21-1-2-3-1001D:P(A;;GA;;;S-1-5-21-1-2-3-1001)"
+            "O:S-1-5-21-1-2-3-1001D:P(A;;GA;;;S-1-5-21-1-2-3-1001)S:(ML;;NWNR;;;ME)"
         );
         let sid = current_user_sid().unwrap();
         assert!(sid.starts_with("S-1-5-"), "{sid}");
         // The system accepts it as written.
         LocalSd::from_sddl(&sddl(&sid)).unwrap();
+    }
+
+    #[test]
+    fn only_medium_or_higher_labels_pass() {
+        for ok in [
+            "S:(ML;;NWNR;;;ME)",
+            "S:(ML;;NW;;;HI)",
+            "S:(ML;;NW;;;SI)",
+            "S:(ML;;NW;;;MP)",
+            "S:(ML;;NW;;;S-1-16-8192)",
+            "O:LAD:P(A;;FA;;;LA)S:(ML;;NWNR;;;ME)",
+        ] {
+            assert!(label_at_least_medium(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "S:",
+            "S:(ML;;NW;;;LW)",
+            "S:(ML;;NW;;;S-1-16-4096)",
+            "S:(ML;;NW;;;S-1-16-0)",
+            "S:(ML;;NW;;;S-1-16-x)",
+            "S:(ML;;NW;;ME)",
+            "S:(AU;;FA;;;ME)",
+        ] {
+            assert!(!label_at_least_medium(bad), "{bad}");
+        }
     }
 
     #[tokio::test]
@@ -358,18 +417,27 @@ mod tests {
         c.read_exact(&mut b).await.unwrap();
         assert_eq!(&b, b"ping");
 
-        // What the kernel stored: our owner, and a protected DACL with one entry (generic all,
-        // mapped to file all) for that same account. SDDL may write the account as an alias
-        // (`LA` for the built-in Administrator), so the owner is checked as a SID.
+        // What the kernel stored: our owner, a protected DACL with one entry (generic all,
+        // mapped to file all) for that same account, and the Medium no-write-up/no-read-up
+        // label. SDDL may write the account as an alias (`LA` for the built-in Administrator),
+        // so the owner is checked as a SID.
         assert_eq!(owner_sid(&c).unwrap(), current_user_sid().unwrap());
-        let got =
-            security_sddl(&c, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION).unwrap();
+        let parts =
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION;
+        let got = security_sddl(&c, parts).unwrap();
         let who = got
             .strip_prefix("O:")
             .and_then(|r| r.split_once("D:"))
             .map(|(o, _)| o)
             .unwrap_or_else(|| panic!("{got}"));
-        assert_eq!(got, format!("O:{who}D:P(A;;FA;;;{who})"));
+        let (owner_dacl, sacl) = got.split_once("S:").unwrap_or_else(|| panic!("{got}"));
+        assert_eq!(owner_dacl, format!("O:{who}D:P(A;;FA;;;{who})"));
+        // The kernel may add SACL control flags (it stores `AI`); the one ACE is the label.
+        let flags = sacl
+            .strip_suffix("(ML;;NWNR;;;ME)")
+            .unwrap_or_else(|| panic!("{got}"));
+        assert!(flags.chars().all(|c| c.is_ascii_uppercase()), "{got}");
+        assert!(label_at_least_medium(&got));
 
         // The listener keeps serving after a client went away.
         drop(c);

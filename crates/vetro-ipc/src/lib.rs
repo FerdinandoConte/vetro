@@ -13,9 +13,12 @@
 //!
 //! The pairing URI in [`PairingStarted`] carries the one-time token: its `Debug` hides it, and
 //! nothing in this crate logs.
+#![deny(unsafe_code)]
 #![deny(clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro)]
 
+// The only `unsafe` in the crate: Win32 security and pipe calls, each with a SAFETY comment.
 #[cfg(windows)]
+#[allow(unsafe_code)]
 pub mod pipe;
 
 use serde::{Deserialize, Serialize};
@@ -297,12 +300,27 @@ pub fn status_event_line(s: &Status) -> String {
     )
 }
 
-/// What the engine sends, as the tray reads it.
-#[derive(Debug, Clone, PartialEq)]
+/// What the engine sends, as the tray reads it. `Debug` leaves out a result's content: a
+/// `pairing.start` result holds the one-time token.
+#[derive(Clone, PartialEq)]
 pub enum ServerMessage {
     Result { id: u64, result: Value },
     Error { id: Option<u64>, error: RpcError },
     Status(Status),
+}
+
+impl fmt::Debug for ServerMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Result { id, .. } => write!(f, "Result {{ id: {id}, result: <not shown> }}"),
+            Self::Error { id, error } => f
+                .debug_struct("Error")
+                .field("id", id)
+                .field("error", error)
+                .finish(),
+            Self::Status(s) => f.debug_tuple("Status").field(s).finish(),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -497,6 +515,10 @@ mod tests {
             expires_in_s: 300,
         };
         assert!(!format!("{p:?}").contains("secret"));
+        // Nor in the tray's view of the reply.
+        let m = parse_server_message(result_line(2, &p).as_bytes()).unwrap();
+        assert!(matches!(m, ServerMessage::Result { id: 2, .. }));
+        assert!(!format!("{m:?}").contains("secret"), "{m:?}");
     }
 
     proptest! {

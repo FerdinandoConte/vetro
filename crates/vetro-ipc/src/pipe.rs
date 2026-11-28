@@ -27,7 +27,7 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::{
     GetTokenInformation, OBJECT_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
-    PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
 use windows_sys::Win32::System::Pipes::{GetNamedPipeClientSessionId, GetNamedPipeServerSessionId};
 use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
@@ -94,14 +94,14 @@ pub async fn connect(name: &str) -> io::Result<NamedPipeClient> {
             Err(e) => return Err(e),
         }
     };
-    let owner = security_sddl(&client, OWNER_SECURITY_INFORMATION)?;
+    let owner = owner_sid(&client)?;
     let mut server = 0u32;
     // SAFETY: the handle is the open client end, valid for the call; `server` is a local u32.
     let ok = unsafe { GetNamedPipeServerSessionId(client.as_raw_handle(), &mut server) };
     if ok == 0 {
         return Err(io::Error::last_os_error());
     }
-    if owner != format!("O:{}", current_user_sid()?) || server != current_session()? {
+    if owner != current_user_sid()? || server != current_session()? {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "the pipe belongs to another user or session",
@@ -170,8 +170,44 @@ pub fn current_user_sid() -> io::Result<String> {
     // SAFETY: the call above wrote a TOKEN_USER at the start of `buf`; its SID points into
     // `buf`, which outlives this use.
     let sid = unsafe { (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+    // SAFETY: `sid` points into `buf`, alive for the call.
+    unsafe { sid_string(sid) }
+}
+
+/// The owner of a kernel object as `S-1-...`. Compared as this string, never as SDDL, which
+/// abbreviates some accounts (the built-in Administrator is `LA`).
+pub fn owner_sid(object: &impl AsRawHandle) -> io::Result<String> {
+    let mut owner: PSID = null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: `object` borrows an open handle for the call (READ_CONTROL: a pipe client opened
+    // for reading has it); `owner` points into `sd`, which is LocalAlloc'd and freed by
+    // `LocalSd` after the owner is converted.
+    let err = unsafe {
+        GetSecurityInfo(
+            object.as_raw_handle(),
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut sd,
+        )
+    };
+    if err != 0 {
+        return Err(io::Error::from_raw_os_error(err as i32));
+    }
+    let _sd = LocalSd(sd);
+    // SAFETY: `owner` points into the descriptor kept alive by `_sd`.
+    unsafe { sid_string(owner) }
+}
+
+/// # Safety
+/// `sid` must point to a valid SID for the duration of the call.
+unsafe fn sid_string(sid: PSID) -> io::Result<String> {
     let mut s = null_mut();
-    // SAFETY: `sid` is valid (above); `s` receives a LocalAlloc'd string freed by `take_wide`.
+    // SAFETY: the caller guarantees `sid`; `s` receives a LocalAlloc'd string freed by
+    // `take_wide`.
     if unsafe { ConvertSidToStringSidW(sid, &mut s) } == 0 {
         return Err(io::Error::last_os_error());
     }
@@ -322,11 +358,18 @@ mod tests {
         c.read_exact(&mut b).await.unwrap();
         assert_eq!(&b, b"ping");
 
-        // What the kernel stored: our owner, one entry (generic all, mapped to file all), protected.
-        let sid = current_user_sid().unwrap();
+        // What the kernel stored: our owner, and a protected DACL with one entry (generic all,
+        // mapped to file all) for that same account. SDDL may write the account as an alias
+        // (`LA` for the built-in Administrator), so the owner is checked as a SID.
+        assert_eq!(owner_sid(&c).unwrap(), current_user_sid().unwrap());
         let got =
             security_sddl(&c, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION).unwrap();
-        assert_eq!(got, format!("O:{sid}D:P(A;;FA;;;{sid})"));
+        let who = got
+            .strip_prefix("O:")
+            .and_then(|r| r.split_once("D:"))
+            .map(|(o, _)| o)
+            .unwrap_or_else(|| panic!("{got}"));
+        assert_eq!(got, format!("O:{who}D:P(A;;FA;;;{who})"));
 
         // The listener keeps serving after a client went away.
         drop(c);

@@ -9,6 +9,7 @@ authors.workspace = true
 publish.workspace = true
 
 [dependencies]
+vetro-encode = { path = "../vetro-encode" }
 vetro-protocol = { path = "../vetro-protocol" }
 vetro-transport = { path = "../vetro-transport" }
 vetro-ipc = { path = "../vetro-ipc" }

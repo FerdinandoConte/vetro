@@ -1,0 +1,529 @@
+//! Delay-based rate control (ARCHITECTURE sections 7 and 9).
+//!
+//! The transport's congestion controller ignores loss and never shrinks its window, so this is
+//! the only thing that keeps the encoder from sending faster than the link. The client reports
+//! a [`LinkFeedback`] per interval: the change of one-way delay (queues building or draining),
+//! loss before FEC and the rate it received. The host adds what it sent in that interval and
+//! the bitrate the encoder really runs at (a QSV retarget takes about 200 ms, section 5.3).
+//!
+//! Rules, one report at a time:
+//! - **App-limited** (sent less than half the target, e.g. a still screen): hold. The stream is
+//!   too small to have built the queue, so delay jitter or cross traffic must not cut it, and
+//!   an unused target is not probed up either. The next busy report decides.
+//! - **Overuse** (delay grew by [`OVERUSE_US`] or more, or loss before FEC reached
+//!   [`HEAVY_LOSS_PERMILLE`]): back off to [`BACKOFF`] × the lower of the target and the
+//!   received rate, never below half the target in one step. A cut opens a hold of
+//!   [`HOLD_US`] (no probing) and a ceiling at the rate the link delivered while congested:
+//!   probing stops at [`CEILING_MARGIN`] × that ceiling for [`CEILING_US`].
+//! - **No compounding:** the next cut waits until the last one is live in the encoder and one
+//!   report interval has been measured at it (or [`ACTUATOR_TIMEOUT_US`] passed), and inside
+//!   the hold it also needs the signal in two reports in a row.
+//! - **Underuse** (delay shrank by [`OVERUSE_US`] or more): hold, the queue is draining.
+//! - **Calm**: after the hold, probe up by [`PROBE_PER_S`] × the interval, at most
+//!   [`MAX_PROBE_STEP`] per report.
+//! - Moderate loss is Wi-Fi noise, not congestion: FEC covers it ([`fec_percent`]), the bitrate
+//!   stays.
+//!
+//! The target stays in `[min, max]`. A cut smaller than [`MIN_CHANGE`] is not passed to the
+//! encoder unless it reaches a bound. An encoder that cannot retarget live (each change is a
+//! new encoder and an IDR) takes increases only every [`SLOW_INCREASE_INTERVAL_US`], in steps
+//! of at least [`SLOW_MIN_INCREASE`] (or up to a bound or the ceiling).
+
+use vetro_protocol::messages::LinkFeedback;
+
+/// Queue growth over one report that counts as congestion.
+pub const OVERUSE_US: i32 = 2_000;
+/// Loss before FEC (per mille) that counts as congestion even without a delay signal: above
+/// this the 25 % FEC ceiling is close to overwhelmed.
+pub const HEAVY_LOSS_PERMILLE: u16 = 100;
+/// Back-off factor applied to the delivered rate.
+pub const BACKOFF: f64 = 0.85;
+/// Largest cut in one report: never below this fraction of the current target.
+pub const MAX_BACKOFF_STEP: f64 = 0.5;
+/// No probing for this long after a back-off.
+pub const HOLD_US: u64 = 1_000_000;
+/// After a cut, probing stops at this fraction of the rate the link delivered when congested…
+pub const CEILING_MARGIN: f64 = 0.95;
+/// …for this long; then it probes past it again.
+pub const CEILING_US: u64 = 20_000_000;
+/// A cut that has not gone live by then no longer blocks the next one.
+pub const ACTUATOR_TIMEOUT_US: u64 = 2_000_000;
+/// Probe rate: +8 % per second of calm link.
+pub const PROBE_PER_S: f64 = 0.08;
+/// Largest increase in one report.
+pub const MAX_PROBE_STEP: f64 = 0.08;
+/// Changes smaller than this fraction are not applied.
+pub const MIN_CHANGE: f64 = 0.05;
+/// Encoders without a live retarget: smallest increase worth an IDR…
+pub const SLOW_MIN_INCREASE: f64 = 0.15;
+/// …and the shortest time between two applied changes before an increase.
+pub const SLOW_INCREASE_INTERVAL_US: u64 = 5_000_000;
+/// FEC parity bounds on Wi-Fi (section 7).
+pub const FEC_MIN: u8 = 5;
+pub const FEC_MAX: u8 = 25;
+/// Lowest target, as a fraction of the cap.
+const MIN_FRACTION: u32 = 20;
+/// Absolute floor: below this a 4:2:0 desktop is unreadable anyway.
+const FLOOR_KBPS: u32 = 1_000;
+
+/// What a report changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Decision {
+    /// New encoder bitrate, when one is due.
+    pub bitrate_kbps: Option<u32>,
+    /// FEC parity for the next frames.
+    pub fec_percent: u8,
+}
+
+#[derive(Debug, Clone)]
+pub struct RateController {
+    target: f64,
+    /// Last bitrate handed to the encoder.
+    applied: u32,
+    applied_us: u64,
+    /// Bitrate the encoder produces frames at, and since when.
+    live: u32,
+    live_us: u64,
+    min: u32,
+    max: u32,
+    live_retarget: bool,
+    hold_until_us: u64,
+    ceiling: Option<(f64, u64)>,
+    last_overuse: bool,
+    fec_percent: u8,
+}
+
+impl RateController {
+    /// Starts at `max_kbps`, the configured cap (the bitrate sent in `Configure`).
+    /// `live_retarget`: the encoder applies a change in place (`Backend::retargets_live`).
+    pub fn new(max_kbps: u32, live_retarget: bool) -> Self {
+        let max = max_kbps.max(FLOOR_KBPS);
+        Self {
+            target: f64::from(max),
+            applied: max,
+            applied_us: 0,
+            live: max,
+            live_us: 0,
+            min: (max / MIN_FRACTION).max(FLOOR_KBPS),
+            max,
+            live_retarget,
+            hold_until_us: 0,
+            ceiling: None,
+            last_overuse: false,
+            fec_percent: 10,
+        }
+    }
+
+    /// The bitrate last handed to the encoder.
+    pub fn bitrate_kbps(&self) -> u32 {
+        self.applied
+    }
+
+    pub fn fec_percent(&self) -> u8 {
+        self.fec_percent
+    }
+
+    /// The bitrate the encoder is producing frames at now (from each sent frame).
+    pub fn set_live(&mut self, kbps: u32, now_us: u64) {
+        if kbps != self.live {
+            self.live = kbps;
+            self.live_us = now_us;
+        }
+    }
+
+    /// Takes one client report, received at `now_us` (host clock); `sent_kbps` is what the
+    /// host sent over the same interval.
+    pub fn on_feedback(&mut self, fb: &LinkFeedback, now_us: u64, sent_kbps: u32) -> Decision {
+        self.fec_percent = fec_percent(fb.loss_permille);
+        let decision = |s: &Self, b| Decision {
+            bitrate_kbps: b,
+            fec_percent: s.fec_percent,
+        };
+        if f64::from(sent_kbps) * 2.0 < f64::from(self.applied) {
+            self.last_overuse = false;
+            return decision(self, None);
+        }
+        let received = f64::from(fb.received_kbps);
+        let interval = u64::from(fb.interval_us);
+        let overuse = fb.delay_gradient_us >= OVERUSE_US || fb.loss_permille >= HEAVY_LOSS_PERMILLE;
+        if overuse {
+            let measured_at_last_cut = (self.live == self.applied
+                && now_us >= self.live_us.saturating_add(interval))
+                || now_us >= self.applied_us.saturating_add(ACTUATOR_TIMEOUT_US);
+            let allowed =
+                measured_at_last_cut && (now_us >= self.hold_until_us || self.last_overuse);
+            self.last_overuse = true;
+            if allowed {
+                // Never above what the encoder was told: a waiting increase is not a base.
+                let base = self.target.min(f64::from(self.applied));
+                let delivered = if received > 0.0 {
+                    received.min(base)
+                } else {
+                    base
+                };
+                self.target = (delivered * BACKOFF).max(base * MAX_BACKOFF_STEP);
+                self.hold_until_us = now_us.saturating_add(HOLD_US);
+                self.ceiling = Some((delivered, now_us.saturating_add(CEILING_US)));
+            }
+        } else {
+            self.last_overuse = false;
+            if fb.delay_gradient_us > -OVERUSE_US && now_us >= self.hold_until_us && interval > 0 {
+                let secs = f64::from(fb.interval_us.min(1_000_000)) / 1e6;
+                let probed = self.target * (1.0 + (PROBE_PER_S * secs).min(MAX_PROBE_STEP));
+                self.target = match self.ceiling {
+                    Some((c, until)) if now_us < until => {
+                        probed.min((c * CEILING_MARGIN).max(self.target))
+                    }
+                    _ => probed,
+                };
+            }
+        }
+        self.target = self.target.clamp(f64::from(self.min), f64::from(self.max));
+
+        // The clamp keeps the value inside u32.
+        let next = self.target as u32;
+        let cap = match self.ceiling {
+            Some((c, until)) if now_us < until => Some((c * CEILING_MARGIN) as u32),
+            _ => None,
+        };
+        let at_bound = next == self.min || next == self.max || Some(next) == cap;
+        let step = f64::from(next.abs_diff(self.applied)) / f64::from(self.applied);
+        let apply = if next < self.applied {
+            at_bound || step >= MIN_CHANGE
+        } else if next > self.applied {
+            if self.live_retarget {
+                at_bound || step >= MIN_CHANGE
+            } else {
+                (at_bound || step >= SLOW_MIN_INCREASE)
+                    && now_us >= self.applied_us.saturating_add(SLOW_INCREASE_INTERVAL_US)
+            }
+        } else {
+            false
+        };
+        if apply {
+            self.applied = next;
+            self.applied_us = now_us;
+        }
+        decision(self, apply.then_some(next))
+    }
+}
+
+/// Reed–Solomon parity for the measured loss: twice the loss, within [`FEC_MIN`]..=[`FEC_MAX`].
+/// shortcut: Wi-Fi bounds always; USB wants 0 % (section 7), set when M1-14 knows the path.
+pub fn fec_percent(loss_permille: u16) -> u8 {
+    let twice_percent = u32::from(loss_permille).div_ceil(5);
+    // Clamped to FEC_MAX, so it fits a u8.
+    twice_percent.clamp(u32::from(FEC_MIN), u32::from(FEC_MAX)) as u8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    const MAX: u32 = 50_000;
+    const TICK: u32 = 100_000; // 100 ms reports
+
+    fn fb(delay_gradient_us: i32, loss_permille: u16, received_kbps: u32) -> LinkFeedback {
+        LinkFeedback {
+            interval_us: TICK,
+            delay_gradient_us,
+            loss_permille,
+            received_kbps,
+            frames_lost: 0,
+        }
+    }
+
+    /// Feeds `n` equal reports with an instant encoder that uses its whole bitrate; returns
+    /// every bitrate the encoder got.
+    fn run(rc: &mut RateController, now: &mut u64, n: usize, f: &LinkFeedback) -> Vec<u32> {
+        let mut out = Vec::new();
+        for _ in 0..n {
+            *now += u64::from(TICK);
+            let sent = rc.bitrate_kbps();
+            if let Some(b) = rc.on_feedback(f, *now, sent).bitrate_kbps {
+                rc.set_live(b, *now);
+                out.push(b);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn congestion_backs_off_below_the_delivered_rate() {
+        let mut rc = RateController::new(MAX, true);
+        let mut now = 0;
+        // Link delivers 30 Mbit/s while queues grow.
+        let cuts = run(&mut rc, &mut now, 1, &fb(5_000, 0, 30_000));
+        assert_eq!(cuts, [25_500]); // 0.85 × 30 000
+        // Still congested, report after report: keeps cutting, each step at most halving.
+        let more = run(&mut rc, &mut now, 3, &fb(5_000, 0, 10_000));
+        assert_eq!(more, [12_750, 8_500, 7_225]);
+    }
+
+    #[test]
+    fn a_single_report_never_more_than_halves() {
+        let mut rc = RateController::new(MAX, true);
+        let d = rc.on_feedback(&fb(50_000, 0, 1), 100_000, MAX);
+        assert_eq!(d.bitrate_kbps, Some(MAX / 2));
+    }
+
+    #[test]
+    fn heavy_loss_is_congestion_moderate_loss_is_not() {
+        let mut rc = RateController::new(MAX, true);
+        let d = rc.on_feedback(&fb(0, 50, MAX), 100_000, MAX);
+        assert_eq!(d.bitrate_kbps, None, "5 % loss: FEC, not a back-off");
+        assert_eq!(d.fec_percent, 10);
+        let d = rc.on_feedback(&fb(0, 150, MAX), 200_000, MAX);
+        assert_eq!(d.bitrate_kbps, Some(42_500));
+        assert_eq!(d.fec_percent, FEC_MAX);
+    }
+
+    #[test]
+    fn no_second_cut_before_the_first_is_live_and_measured() {
+        let mut rc = RateController::new(MAX, false);
+        assert_eq!(
+            rc.on_feedback(&fb(5_000, 0, 30_000), 100_000, MAX)
+                .bitrate_kbps,
+            Some(25_500)
+        );
+        // The encoder still runs at 50 Mbit/s (replacement opening): more overuse is the old
+        // rate's queue, not news.
+        for t in 2..=4 {
+            let d = rc.on_feedback(&fb(5_000, 0, 30_000), t * 100_000, MAX);
+            assert_eq!(d.bitrate_kbps, None, "report {t}");
+        }
+        // Live at 450 ms; the report at 500 ms covers only 50 ms of it, the one at 600 ms is
+        // the first whole interval at the new rate, and the signal persisted: cut again.
+        rc.set_live(25_500, 450_000);
+        assert_eq!(
+            rc.on_feedback(&fb(5_000, 0, 20_000), 500_000, 25_500)
+                .bitrate_kbps,
+            None
+        );
+        assert_eq!(
+            rc.on_feedback(&fb(5_000, 0, 20_000), 600_000, 25_500)
+                .bitrate_kbps,
+            Some(17_000)
+        );
+        // An actuator that never delivers stops blocking after the timeout.
+        let d = rc.on_feedback(&fb(5_000, 0, 10_000), 600_000 + ACTUATOR_TIMEOUT_US, 25_500);
+        assert_eq!(d.bitrate_kbps, Some(8_500));
+    }
+
+    #[test]
+    fn inside_the_hold_a_lone_spike_does_not_cut() {
+        let mut rc = RateController::new(MAX, true);
+        let mut now = 0;
+        run(&mut rc, &mut now, 1, &fb(5_000, 0, 40_000));
+        let after_cut = rc.bitrate_kbps();
+        run(&mut rc, &mut now, 1, &fb(0, 0, after_cut));
+        assert!(run(&mut rc, &mut now, 1, &fb(5_000, 0, after_cut)).is_empty());
+        assert_eq!(rc.bitrate_kbps(), after_cut);
+    }
+
+    #[test]
+    fn a_still_screen_with_jitter_never_moves() {
+        let mut rc = RateController::new(MAX, false);
+        // Sending 300 kbit/s of cursor-sized frames while Wi-Fi jitter reads as 3 ms spikes
+        // in every other report, for ten minutes.
+        for i in 1..=6_000u64 {
+            let g = if i % 2 == 0 { 3_000 } else { -1_000 };
+            let d = rc.on_feedback(&fb(g, 20, 300), i * u64::from(TICK), 300);
+            assert_eq!(d.bitrate_kbps, None, "report {i}");
+        }
+        assert_eq!(rc.bitrate_kbps(), MAX);
+    }
+
+    #[test]
+    fn recovery_holds_at_the_ceiling_then_probes_up_in_bounded_steps_to_the_cap() {
+        let mut rc = RateController::new(MAX, true);
+        let mut now = 0;
+        run(&mut rc, &mut now, 3, &fb(5_000, 0, 10_000));
+        let low = rc.bitrate_kbps();
+        let calm = |rc: &RateController| fb(0, 0, rc.bitrate_kbps());
+        let mut last = low;
+        let mut reached = None;
+        for i in 0..600 {
+            now += u64::from(TICK);
+            let sent = rc.bitrate_kbps();
+            if let Some(b) = rc.on_feedback(&calm(&rc), now, sent).bitrate_kbps {
+                rc.set_live(b, now);
+                assert!(
+                    b > last && f64::from(b) <= f64::from(last) * 1.081,
+                    "{last} → {b}"
+                );
+                // Below the congestion ceiling (0.95 × 10 000) for its 20 s.
+                if i < 195 {
+                    assert!(b <= 9_500, "report {i}: {b}");
+                }
+                last = b;
+            }
+            if rc.bitrate_kbps() == MAX && reached.is_none() {
+                reached = Some(i);
+            }
+        }
+        // 20 s at the ceiling, then 8 %/s from 9.5 to 50 Mbit/s: back at the cap within 45 s.
+        assert!(reached.is_some_and(|i| i < 450), "{reached:?}");
+    }
+
+    #[test]
+    fn draining_queue_holds() {
+        let mut rc = RateController::new(MAX, true);
+        let mut now = 0;
+        run(&mut rc, &mut now, 1, &fb(5_000, 0, 20_000));
+        now += 2 * HOLD_US;
+        let held = rc.bitrate_kbps();
+        assert!(run(&mut rc, &mut now, 50, &fb(-3_000, 0, held)).is_empty());
+        assert_eq!(rc.bitrate_kbps(), held);
+    }
+
+    #[test]
+    fn floor_and_tiny_changes() {
+        let mut rc = RateController::new(MAX, true);
+        let mut now = 0;
+        run(&mut rc, &mut now, 100, &fb(9_000, 0, 1));
+        assert_eq!(rc.bitrate_kbps(), MAX / 20);
+        // A zero-length interval probes nothing.
+        let mut rc = RateController::new(MAX, true);
+        rc.on_feedback(&fb(5_000, 0, 40_000), 0, MAX);
+        let zero = LinkFeedback {
+            interval_us: 0,
+            ..fb(0, 0, 40_000)
+        };
+        assert_eq!(rc.on_feedback(&zero, 10 * HOLD_US, MAX).bitrate_kbps, None);
+        // A tiny cap still has a usable floor.
+        assert_eq!(RateController::new(10, true).bitrate_kbps(), FLOOR_KBPS);
+    }
+
+    #[test]
+    fn fec_follows_loss_within_bounds() {
+        assert_eq!(fec_percent(0), FEC_MIN);
+        assert_eq!(fec_percent(30), 6); // 3 % loss → 6 %
+        assert_eq!(fec_percent(100), 20);
+        assert_eq!(fec_percent(1000), FEC_MAX);
+    }
+
+    /// A link of `capacity` kbit/s with a FIFO queue, reports every 100 ms, and an encoder
+    /// whose retarget takes `delay_us` (one replacement in flight, the newest target next, as
+    /// `FfmpegEncoder` does). Returns (applied changes, lowest live rate after `settle_us`,
+    /// live rate at the end).
+    fn simulate(
+        live_retarget: bool,
+        delay_us: u64,
+        capacity: impl Fn(u64) -> f64,
+        secs: u64,
+        settle_us: u64,
+    ) -> (usize, f64, f64) {
+        let mut rc = RateController::new(MAX, live_retarget);
+        let (mut live, mut queue_bits, mut delay_s) = (f64::from(MAX), 0.0f64, 0.0f64);
+        let mut pending: Option<(u64, u32)> = None;
+        let mut want: Option<u32> = None;
+        let (mut changes, mut lowest) = (0, f64::MAX);
+        let dt = f64::from(TICK) / 1e6;
+        for i in 1..=secs * 10 {
+            let now = i * u64::from(TICK);
+            let c = capacity(now);
+            queue_bits = (queue_bits + (live - c) * 1000.0 * dt).max(0.0);
+            let received = if queue_bits > 0.0 { c } else { live.min(c) };
+            let new_delay = queue_bits / (c * 1000.0);
+            let g = ((new_delay - delay_s) * 1e6) as i32;
+            delay_s = new_delay;
+            let report = LinkFeedback {
+                interval_us: TICK,
+                delay_gradient_us: g,
+                loss_permille: 0,
+                received_kbps: received as u32,
+                frames_lost: 0,
+            };
+            if let Some(b) = rc.on_feedback(&report, now, live as u32).bitrate_kbps {
+                want = Some(b);
+            }
+            if pending.is_none()
+                && let Some(b) = want.take()
+                && b != live as u32
+            {
+                pending = Some((now + delay_us, b));
+            }
+            if let Some((at, b)) = pending
+                && now >= at
+            {
+                live = f64::from(b);
+                rc.set_live(b, now);
+                changes += 1;
+                pending = None;
+            }
+            if now >= settle_us {
+                lowest = lowest.min(live / c);
+            }
+        }
+        (changes, lowest, live)
+    }
+
+    #[test]
+    fn a_slow_actuator_on_a_capped_link_neither_undershoots_nor_thrashes() {
+        // QSV-like: 200 ms per retarget, each one an IDR. 30 Mbit/s link, 2 minutes.
+        let (idrs, lowest, _) = simulate(false, 200_000, |_| 30_000.0, 120, 3_000_000);
+        eprintln!("slow actuator: {idrs} IDRs in 2 min, lowest live {lowest:.3} × capacity");
+        assert!(
+            lowest >= BACKOFF * 0.99,
+            "live fell to {lowest:.2} × capacity"
+        );
+        assert!(idrs <= 2 * 10, "{idrs} IDRs in 2 minutes");
+        // A live actuator (NVENC, 20 ms) on the same link.
+        let (_, lowest, _) = simulate(true, 20_000, |_| 30_000.0, 120, 3_000_000);
+        assert!(
+            lowest >= BACKOFF * 0.99,
+            "live fell to {lowest:.2} × capacity"
+        );
+    }
+
+    #[test]
+    fn recovery_after_the_link_widens_is_bounded() {
+        // 10 Mbit/s for 10 s, then 40 Mbit/s: back near the new capacity within 45 s.
+        let cap = |now: u64| if now < 10_000_000 { 10_000.0 } else { 40_000.0 };
+        let (_, _, end) = simulate(false, 200_000, cap, 55, u64::MAX);
+        assert!(end >= 0.8 * 40_000.0, "ended at {end}");
+    }
+
+    proptest! {
+        /// Whatever the client reports, the bitrate stays in bounds and every applied step is
+        /// within the documented limits.
+        #[test]
+        fn any_trace_stays_bounded(
+            live_retarget in any::<bool>(),
+            trace in proptest::collection::vec(
+                (0u32..=2_000_000, any::<i32>(), 0u16..=1000, any::<u32>(), 0u64..=3_000_000, any::<u32>()),
+                1..200,
+            )
+        ) {
+            let mut rc = RateController::new(MAX, live_retarget);
+            let mut now = 0u64;
+            for (interval_us, g, loss, rx, dt, sent) in trace {
+                now += dt;
+                let before = rc.bitrate_kbps();
+                let f = LinkFeedback {
+                    interval_us,
+                    delay_gradient_us: g,
+                    loss_permille: loss,
+                    received_kbps: rx,
+                    frames_lost: 0,
+                };
+                let d = rc.on_feedback(&f, now, sent);
+                if let Some(b) = d.bitrate_kbps {
+                    rc.set_live(b, now);
+                }
+                let after = rc.bitrate_kbps();
+                prop_assert!((MAX / 20..=MAX).contains(&after));
+                prop_assert!((FEC_MIN..=FEC_MAX).contains(&d.fec_percent));
+                prop_assert_eq!(d.bitrate_kbps.is_some(), after != before);
+                // Steps are measured against the internal target, which the applied value
+                // lags while an increase waits, hence the slack.
+                prop_assert!(f64::from(after) >= f64::from(before) * MAX_BACKOFF_STEP * 0.95 - 1.0);
+                if live_retarget {
+                    prop_assert!(f64::from(after) <= f64::from(before) * 1.14 + 1.0);
+                }
+            }
+        }
+    }
+}

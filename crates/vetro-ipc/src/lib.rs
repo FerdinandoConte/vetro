@@ -65,7 +65,7 @@ pub enum Request {
     DevicesUnpair { fingerprint: [u8; 32] },
     /// â†’ [`Settings`].
     SettingsGet,
-    /// Applies from the next stream â†’ [`Settings`].
+    /// Sets the rate-control cap; applies from the next stream â†’ [`Settings`].
     SettingsSet { bitrate_kbps: u32 },
 }
 

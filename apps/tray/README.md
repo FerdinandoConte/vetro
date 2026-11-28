@@ -24,7 +24,7 @@ Tauri 2 tray UI (`Vetro.exe`, ADR-0011). The directory is reserved by ARCHITECTU
 | QR hidden or window closed | `pairing.stop` | Always call it when the QR is no longer visible, so the token dies at once |
 | Devices list | `devices` in `Status`, or `devices.list` | Only fingerprints exist today. Label a device "Tablet" plus its first 8 hex digits, and mark the one whose fingerprint equals `session` as connected. |
 | Unpair button | `devices.unpair {fingerprint}` | Ask for confirmation first. The engine closes that device's session immediately. `removed: false` means it was already gone. |
-| Settings | `settings.get`, `settings.set {bitrate_kbps}` | `bind` is read-only (show it, explain it needs `--bind` and a restart). The bitrate is 1000–500000 kbit/s, applies from the next stream and is not saved yet. |
+| Settings | `settings.get`, `settings.set {bitrate_kbps}` | `bind` is read-only (show it, explain it needs `--bind` and a restart). The bitrate (1000–500000 kbit/s) is the cap that rate control never exceeds; it applies from the next stream and is not saved yet. |
 
 ### Errors
 `{"error":{"code":…,"message":…}}`. `-32000` is the engine's own error: show `message` (e.g. "no LAN IPv4 address for the pairing URI…"). Any other code means a bug in the tray. Log the code, never the request.

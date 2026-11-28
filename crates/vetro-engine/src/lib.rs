@@ -293,7 +293,7 @@ impl Engine {
                 frame = next_frame(stream.as_ref().map(|st| &st.pump)) => {
                     // `next_frame` only yields while a stream runs.
                     let Some(frame) = frame else {
-                        // The encoder kept failing (e.g. GPU reset): let the client reconnect.
+                        // The encoder kept failing (e.g. GPU reset); reconnecting may succeed.
                         break (End::Closed, close_code::HOST_ERROR, "video source failed".into());
                     };
                     if let Some(st) = &mut stream

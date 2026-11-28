@@ -62,8 +62,8 @@ pub trait VideoSource: Send + 'static {
     /// Rate control's new target for the next frames.
     fn set_bitrate(&mut self, kbps: u32);
 
-    /// The source cannot make frames any more (checked after a `None`); the session ends so
-    /// the client can reconnect.
+    /// The source cannot make frames any more (checked after a `None`); the session ends with
+    /// a host error, and reconnecting may succeed.
     fn fatal(&self) -> bool {
         false
     }

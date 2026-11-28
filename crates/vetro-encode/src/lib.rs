@@ -10,6 +10,8 @@
 
 pub mod backend;
 pub mod rate;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod retry;
 
 #[cfg(windows)]
 pub mod d3d11;

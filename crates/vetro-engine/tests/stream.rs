@@ -362,6 +362,12 @@ async fn binary_streams_moving_bars_to_a_paired_client() {
             .args(["--no-vdd", "--test-pattern", "moving-bars"])
             .args(["--bind", "127.0.0.1:0", "--pair", "--telemetry-out"])
             .arg(&tele)
+            // Not the real engine's pipe, so a running engine does not break the test.
+            .arg("--pipe")
+            .arg(format!(
+                r"\\.\pipe\vetro-engine-test-bin-{}",
+                std::process::id()
+            ))
             // Keep the test's identity out of the real profile.
             .env("LOCALAPPDATA", &data)
             .env("XDG_DATA_HOME", &data)
@@ -404,6 +410,9 @@ async fn binary_streams_moving_bars_to_a_paired_client() {
         fp,
         "the engine's identity is the stored one"
     );
+    // The new pairing is on disk next to the identity (saved before the first frame).
+    let paired = vetro_engine::paired::load(&id_file.with_file_name("paired.json")).unwrap();
+    assert_eq!(paired.len(), 1, "the tablet is stored as paired");
 
     // The writer flushes after every poll, so the file fills while the engine runs.
     let last = format!("\"frame_id\":{},", received.last().unwrap().0);

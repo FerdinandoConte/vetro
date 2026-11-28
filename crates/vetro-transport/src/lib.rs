@@ -51,6 +51,9 @@ pub mod close_code {
     /// The client is not paired and brought no valid pairing token.
     pub const NOT_PAIRED: u32 = 2;
     pub const VERSION_MISMATCH: u32 = 3;
+    /// The host cannot go on streaming (e.g. its encoder kept failing after a GPU reset);
+    /// reconnecting may succeed.
+    pub const HOST_ERROR: u32 = 4;
 }
 
 /// Everything that can go wrong in the transport.

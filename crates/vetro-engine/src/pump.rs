@@ -30,6 +30,8 @@ pub struct Mailbox {
     free: Mutex<Vec<Vec<u8>>>,
     ready: Notify,
     taken: Condvar,
+    /// The source failed for good; `take` returns `None` once the slot is empty.
+    closed: AtomicBool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -43,6 +45,7 @@ impl Mailbox {
             free: Mutex::new((0..POOL).map(|_| Vec::new()).collect()),
             ready: Notify::new(),
             taken: Condvar::new(),
+            closed: AtomicBool::new(false),
         }
     }
 
@@ -86,12 +89,22 @@ impl Mailbox {
         true
     }
 
-    /// The newest frame, waiting for one if the mailbox is empty. Cancel safe.
-    pub async fn take(&self) -> EncodedFrame {
+    /// No more frames will come.
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.ready.notify_one();
+    }
+
+    /// The next frame, waiting for one if the mailbox is empty; `None` once closed. Cancel
+    /// safe.
+    pub async fn take(&self) -> Option<EncodedFrame> {
         loop {
             if let Some(f) = lock(&self.slot).take() {
                 self.taken.notify_one();
-                return f;
+                return Some(f);
+            }
+            if self.closed.load(Ordering::Acquire) {
+                return None;
             }
             // `notify_one` stores a permit, so a publish between the check and here is kept.
             self.ready.notified().await;
@@ -144,6 +157,10 @@ impl Pump {
                     let Some(meta) = source.next_frame(force, &clock, &mut buf) else {
                         mb.recycle(buf);
                         f.keyframe.fetch_or(force, Ordering::AcqRel);
+                        if source.fatal() {
+                            mb.close();
+                            return;
+                        }
                         continue;
                     };
                     let info = FrameInfo {
@@ -231,7 +248,7 @@ mod tests {
         b.extend_from_slice(&[2; 32]);
         let b_ptr = b.as_ptr();
         assert!(!mb.publish(frame(1, b)), "a full slot refuses");
-        let got = mb.take().await;
+        let got = mb.take().await.unwrap();
         assert_eq!(got.info.frame_id, 0, "the unsent frame survives");
         assert!(mb.wait_empty(Duration::ZERO));
         // Refused and sent buffers go back to the pool, capacity intact.
@@ -250,7 +267,7 @@ mod tests {
         let pump = Pump::start(Box::new(MovingBars::new(1_000_000, 8_000)), Clock::new()).unwrap();
         let mut ids = Vec::new();
         for _ in 0..10 {
-            let f = pump.mailbox.take().await;
+            let f = pump.mailbox.take().await.unwrap();
             ids.push((f.info.frame_id, f.meta.keyframe));
             pump.mailbox.recycle(f.data);
             // 20 frame intervals of the 1 kHz source pass before the next take.
@@ -275,7 +292,7 @@ mod tests {
         let pump = Pump::start(Box::new(MovingBars::new(1_000_000, 8_000)), Clock::new()).unwrap();
         let mut last = None;
         for _ in 0..20 {
-            let f = pump.mailbox.take().await;
+            let f = pump.mailbox.take().await.unwrap();
             if let Some(prev) = last {
                 assert!(f.info.frame_id > prev);
             }
@@ -284,5 +301,31 @@ mod tests {
             pump.mailbox.recycle(f.data);
         }
         drop(pump); // joins the thread
+    }
+
+    /// Never yields a frame and says so.
+    struct Dead;
+
+    impl VideoSource for Dead {
+        fn next_frame(&mut self, _: bool, _: &Clock, _: &mut Vec<u8>) -> Option<FrameMeta> {
+            None
+        }
+
+        fn set_bitrate(&mut self, _: u32) {}
+
+        fn fatal(&self) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fatal_source_closes_the_mailbox() {
+        let pump = Pump::start(Box::new(Dead), Clock::new()).unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(5), pump.mailbox.take()).await;
+        assert!(
+            matches!(got, Ok(None)),
+            "the session learns the source is gone"
+        );
+        drop(pump);
     }
 }

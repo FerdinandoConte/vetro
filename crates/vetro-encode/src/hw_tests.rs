@@ -151,7 +151,14 @@ fn nal_types(au: &[u8]) -> Vec<u8> {
 #[test]
 fn qsv_encodes_a_gpu_texture_without_readback() {
     let Some(lib) = lib() else { return };
-    let dev = Device::open(None).unwrap();
+    let dev = match Device::open(None) {
+        Ok(d) => d,
+        // CI runners have FFmpeg but no GPU.
+        Err(e) => {
+            eprintln!("skipped: no hardware adapter ({e})");
+            return;
+        }
+    };
     if Backend::for_vendor(dev.vendor_id) != Backend::Qsv {
         eprintln!("skipped: {} is not an Intel GPU", dev.adapter);
         return;

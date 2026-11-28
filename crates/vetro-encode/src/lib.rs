@@ -62,8 +62,6 @@ pub trait Encoder: Send {
     /// Retargets the bitrate for the next frames (rate control).
     fn set_bitrate(&mut self, kbps: u32) -> Result<(), Error>;
 
-    fn profile(&self) -> Profile;
-
     fn bitrate_kbps(&self) -> u32;
 }
 

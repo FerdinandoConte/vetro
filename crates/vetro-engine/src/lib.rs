@@ -62,6 +62,21 @@ fn log(args: fmt::Arguments<'_>) {
 struct Stream {
     pump: Pump,
     rate: RateController,
+    /// Bytes sent since the last `LinkFeedback`, and since when (host clock).
+    sent_bytes: u64,
+    sent_since_us: u64,
+}
+
+impl Stream {
+    /// Rate control input: one client report plus what the host sent over the same time.
+    fn on_feedback(&mut self, fb: &vetro_protocol::messages::LinkFeedback, now_us: u64) {
+        let dt = now_us.saturating_sub(self.sent_since_us).max(1);
+        let sent_kbps = u32::try_from(self.sent_bytes * 8_000 / dt).unwrap_or(u32::MAX);
+        (self.sent_bytes, self.sent_since_us) = (0, now_us);
+        if let Some(kbps) = self.rate.on_feedback(fb, now_us, sent_kbps).bitrate_kbps {
+            self.pump.set_bitrate(kbps);
+        }
+    }
 }
 
 /// The bound endpoint plus everything a session needs.
@@ -269,10 +284,7 @@ impl Engine {
                 m = next_msg(&mut client_telemetry) => match m {
                     Ok(Some(TelemetryMessage::LinkFeedback(fb))) => {
                         if let Some(st) = &mut stream {
-                            let now = self.clock.now_us();
-                            if let Some(kbps) = st.rate.on_feedback(&fb, now).bitrate_kbps {
-                                st.pump.set_bitrate(kbps);
-                            }
+                            st.on_feedback(&fb, self.clock.now_us());
                         }
                     }
                     Ok(_) => {}
@@ -280,7 +292,11 @@ impl Engine {
                 },
                 frame = next_frame(stream.as_ref().map(|st| &st.pump)) => {
                     // `next_frame` only yields while a stream runs.
-                    if let Some(st) = &stream
+                    let Some(frame) = frame else {
+                        // The encoder kept failing (e.g. GPU reset): let the client reconnect.
+                        break (End::Closed, close_code::HOST_ERROR, "video source failed".into());
+                    };
+                    if let Some(st) = &mut stream
                         && let Err(e) = self.send(&s, session_no, &mut fragmenter, st, frame)
                     {
                         break (End::Closed, close_code::NORMAL, e.to_string());
@@ -350,7 +366,7 @@ impl Engine {
         let (pattern, kbps) = (self.cfg.pattern, self.cfg.bitrate_kbps);
         let (w, h, hz) = (d.width, d.height, d.refresh_mhz);
         // Opening a hardware encoder takes a few hundred ms: off the async workers.
-        let (source, profile) =
+        let (source, profile, live_retarget) =
             tokio::task::spawn_blocking(move || open_source(pattern, &candidates, w, h, hz, kbps))
                 .await
                 .map_err(|_| Error::Protocol("source setup panicked"))??;
@@ -367,7 +383,9 @@ impl Engine {
         send_control(s, &ControlMessage::Configure(configure)).await?;
         Ok(Stream {
             pump: Pump::start(source, self.clock)?,
-            rate: RateController::new(kbps),
+            rate: RateController::new(kbps, live_retarget),
+            sent_bytes: 0,
+            sent_since_us: self.clock.now_us(),
         })
     }
 
@@ -378,7 +396,7 @@ impl Engine {
         s: &HostSession,
         session: u32,
         fragmenter: &mut Fragmenter,
-        stream: &Stream,
+        stream: &mut Stream,
         frame: EncodedFrame,
     ) -> Result<(), Error> {
         let (pump, fec_percent) = (&stream.pump, stream.rate.fec_percent());
@@ -386,6 +404,8 @@ impl Engine {
         let send_us = self.clock.now_us();
         let out = match res {
             Ok(datagrams) => {
+                stream.sent_bytes += frame.data.len() as u64;
+                stream.rate.set_live(frame.meta.bitrate_kbps, send_us);
                 // shortcut: host frame times go to the JSONL only; sending them on the
                 // telemetry stream (`TelemetryMessage::HostFrame`) would put an awaited stream
                 // write in this loop, so it waits for the HIL harness (M1-11).
@@ -427,7 +447,8 @@ async fn send_control(s: &mut HostSession, msg: &ControlMessage) -> Result<(), E
         )))
 }
 
-async fn next_frame(pump: Option<&Pump>) -> EncodedFrame {
+/// The next frame; `None` when the source failed for good.
+async fn next_frame(pump: Option<&Pump>) -> Option<EncodedFrame> {
     match pump {
         Some(p) => p.mailbox.take().await,
         None => std::future::pending().await,
@@ -448,7 +469,9 @@ async fn next_msg<M: vetro_protocol::messages::StreamMessage>(
     Ok(m)
 }
 
-/// The session's source and the profile it encodes. `candidates` is best first.
+/// The session's source, the profile it encodes, and whether it retargets in place (rate
+/// control paces changes for one that needs a new encoder each time). `candidates` is best
+/// first.
 fn open_source(
     pattern: TestPattern,
     candidates: &[Profile],
@@ -456,13 +479,17 @@ fn open_source(
     height: u32,
     refresh_mhz: u32,
     bitrate_kbps: u32,
-) -> Result<(Box<dyn VideoSource>, Profile), Error> {
+) -> Result<(Box<dyn VideoSource>, Profile, bool), Error> {
     let &best = candidates
         .first()
         .ok_or(Error::Protocol("no codec in common with the client"))?;
     match pattern {
         // No codec: the bytes are opaque, any profile will do.
-        TestPattern::MovingBars => Ok((Box::new(MovingBars::new(refresh_mhz, bitrate_kbps)), best)),
+        TestPattern::MovingBars => Ok((
+            Box::new(MovingBars::new(refresh_mhz, bitrate_kbps)),
+            best,
+            true,
+        )),
         #[cfg(windows)]
         TestPattern::GpuBars => gpu_bars(candidates, width, height, refresh_mhz, bitrate_kbps),
         #[cfg(not(windows))]
@@ -482,7 +509,7 @@ fn gpu_bars(
     height: u32,
     refresh_mhz: u32,
     bitrate_kbps: u32,
-) -> Result<(Box<dyn VideoSource>, Profile), Error> {
+) -> Result<(Box<dyn VideoSource>, Profile, bool), Error> {
     use vetro_encode::Settings;
     use vetro_encode::d3d11::{Bars, Device};
     use vetro_encode::ffmpeg::{FfmpegEncoder, Surface};
@@ -512,8 +539,9 @@ fn gpu_bars(
                 let dev = device.clone();
                 let paint: source::Painter<Surface> =
                     Box::new(move |s, seq| bars.draw(&dev, &s.texture, s.index, seq));
+                let live = enc.backend().retargets_live();
                 let src = source::Encoded::new(enc, paint, refresh_mhz);
-                return Ok((Box::new(src), profile));
+                return Ok((Box::new(src), profile, live));
             }
             Err(e) => last = e,
         }

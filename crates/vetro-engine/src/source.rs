@@ -61,7 +61,17 @@ pub trait VideoSource: Send + 'static {
 
     /// Rate control's new target for the next frames.
     fn set_bitrate(&mut self, kbps: u32);
+
+    /// The source cannot make frames any more (checked after a `None`); the session ends so
+    /// the client can reconnect.
+    fn fatal(&self) -> bool {
+        false
+    }
 }
+
+/// Consecutive failed encodes after which [`Encoded`] gives up (a GPU reset or a removed
+/// device does not heal): about a sixth of a second at 60 Hz.
+pub const MAX_ENCODE_FAILURES: u32 = 10;
 
 /// Paces frames at the refresh rate; a missed tick is skipped, never made up with a burst.
 struct Pacer {
@@ -183,7 +193,8 @@ pub struct Encoded<E: Encoder> {
     paint: Painter<E::Surface>,
     pacer: Pacer,
     seq: u32,
-    failed: bool,
+    /// Consecutive failed encodes.
+    failures: u32,
 }
 
 impl<E: Encoder + 'static> Encoded<E> {
@@ -193,7 +204,7 @@ impl<E: Encoder + 'static> Encoded<E> {
             paint,
             pacer: Pacer::new(refresh_mhz),
             seq: 0,
-            failed: false,
+            failures: 0,
         }
     }
 }
@@ -211,10 +222,15 @@ impl<E: Encoder + 'static> VideoSource for Encoded<E> {
         let capture_us = clock.now_us();
         let (paint, seq) = (&mut self.paint, self.seq);
         // After a failure the next frame must restart the decoder.
-        let force = force_keyframe || self.failed;
-        match self.encoder.encode(&mut |s| paint(s, seq), force, out) {
+        let force = force_keyframe || self.failures > 0;
+        let res = match self.encoder.encode(&mut |s| paint(s, seq), force, out) {
+            // An empty access unit is no frame.
+            Ok(_) if out.is_empty() => Err(vetro_encode::Error("empty access unit".into())),
+            r => r,
+        };
+        match res {
             Ok(keyframe) => {
-                self.failed = false;
+                self.failures = 0;
                 self.seq = self.seq.wrapping_add(1);
                 Some(FrameMeta {
                     keyframe,
@@ -226,10 +242,10 @@ impl<E: Encoder + 'static> VideoSource for Encoded<E> {
             }
             Err(e) => {
                 // Cold: only on a failure, logged once until a frame succeeds again.
-                if !self.failed {
+                if self.failures == 0 {
                     eprintln!("vetro-engine: encode failed: {e}");
                 }
-                self.failed = true;
+                self.failures = self.failures.saturating_add(1);
                 None
             }
         }
@@ -240,12 +256,16 @@ impl<E: Encoder + 'static> VideoSource for Encoded<E> {
             eprintln!("vetro-engine: bitrate {kbps} kbit/s not applied: {e}");
         }
     }
+
+    fn fatal(&self) -> bool {
+        self.failures >= MAX_ENCODE_FAILURES
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vetro_encode::{Error, Profile};
+    use vetro_encode::Error;
 
     #[test]
     fn sizes_follow_bitrate_and_refresh() {
@@ -338,10 +358,6 @@ mod tests {
             Ok(())
         }
 
-        fn profile(&self) -> Profile {
-            Profile::HevcMain
-        }
-
         fn bitrate_kbps(&self) -> u32 {
             self.kbps
         }
@@ -373,5 +389,52 @@ mod tests {
         assert!(m.keyframe);
         assert_eq!(buf, 2u32.to_le_bytes());
         assert_eq!(src.encoder.forced, [true, false, true]);
+        assert!(!src.fatal());
+    }
+
+    /// Always fails, or yields an empty access unit.
+    struct Broken {
+        empty: bool,
+    }
+
+    impl Encoder for Broken {
+        type Surface = ();
+
+        fn encode(
+            &mut self,
+            _fill: &mut dyn FnMut(&()),
+            _force_keyframe: bool,
+            out: &mut Vec<u8>,
+        ) -> Result<bool, Error> {
+            out.clear();
+            if self.empty {
+                Ok(true)
+            } else {
+                Err(Error("device removed".into()))
+            }
+        }
+
+        fn set_bitrate(&mut self, _kbps: u32) -> Result<(), Error> {
+            Ok(())
+        }
+
+        fn bitrate_kbps(&self) -> u32 {
+            1
+        }
+    }
+
+    #[test]
+    fn a_dead_encoder_becomes_fatal_and_empty_frames_count_as_failures() {
+        let clock = Clock::new();
+        for empty in [false, true] {
+            let paint: Painter<()> = Box::new(|_, _| {});
+            let mut src = Encoded::new(Broken { empty }, paint, 1_000_000);
+            let mut buf = Vec::new();
+            for i in 1..=MAX_ENCODE_FAILURES {
+                assert!(!src.fatal(), "{i} failures");
+                assert!(src.next_frame(false, &clock, &mut buf).is_none());
+            }
+            assert!(src.fatal());
+        }
     }
 }

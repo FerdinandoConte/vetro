@@ -13,7 +13,7 @@ use crate::{Encoder, Error, Settings};
 use std::ffi::{CString, c_void};
 use std::ptr::{self, null_mut};
 use std::thread::JoinHandle;
-use vetro_protocol::messages::Profile;
+use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D11::{D3D11_BIND_DECODER, ID3D11Texture2D};
 use windows::core::Interface;
 
@@ -270,7 +270,11 @@ impl Session {
             (lib.av_frame_unref)(self.input);
             check(lib, "avcodec_send_frame", r)?;
 
+            // One frame in flight (section 5.3): this frame's access unit, and only it, must be
+            // ready now. Zero packets means the encoder buffers frames, two means it held one
+            // back earlier; both break the latency contract, so they are errors.
             let mut keyframe = false;
+            let mut packets = 0;
             loop {
                 let r = (lib.avcodec_receive_packet)(self.ctx, self.packet);
                 if r == ffi::AVERROR_EAGAIN {
@@ -283,7 +287,15 @@ impl Session {
                     out.extend_from_slice(std::slice::from_raw_parts(p.data, len));
                 }
                 keyframe |= p.flags & ffi::AV_PKT_FLAG_KEY != 0;
+                packets += 1;
                 (lib.av_packet_unref)(self.packet);
+            }
+            if packets != 1 || out.is_empty() {
+                out.clear();
+                return Err(Error(format!(
+                    "{}: {packets} packets for one frame (one frame in flight broken)",
+                    self.backend.encoder_name(self.settings.profile)
+                )));
             }
             Ok(keyframe)
         }
@@ -298,11 +310,21 @@ impl Session {
 /// rate, and is swapped in at the next frame once ready; its first frame is an IDR. Only one
 /// replacement is in flight: if the target moves again meanwhile, the next one starts after
 /// the swap with the latest target. The old encoder is closed on the helper thread too.
+///
+/// A replacement that fails to open changes nothing for the stream: the live encoder keeps
+/// going at its bitrate ([`Encoder::bitrate_kbps`] stays truthful), the failure is logged once,
+/// and the replacement is retried after a backoff that doubles up to [`MAX_RETRY`].
 pub struct FfmpegEncoder {
     live: Session,
     target_kbps: u32,
     replacement: Option<JoinHandle<Result<Session, Error>>>,
+    retry_at: Option<Instant>,
+    backoff: Duration,
 }
+
+/// First wait before retrying a failed replacement, and the longest.
+const FIRST_RETRY: Duration = Duration::from_millis(500);
+const MAX_RETRY: Duration = Duration::from_secs(30);
 
 impl FfmpegEncoder {
     /// Opens the backend chosen by the device's vendor, for `settings`.
@@ -310,15 +332,13 @@ impl FfmpegEncoder {
         Self::open_backend(device, Backend::for_vendor(device.vendor_id), settings)
     }
 
-    pub fn open_backend(
-        device: &Device,
-        backend: Backend,
-        settings: &Settings,
-    ) -> Result<Self, Error> {
+    fn open_backend(device: &Device, backend: Backend, settings: &Settings) -> Result<Self, Error> {
         Ok(Self {
             live: Session::open_backend(device, backend, settings)?,
             target_kbps: settings.bitrate_kbps,
             replacement: None,
+            retry_at: None,
+            backoff: FIRST_RETRY,
         })
     }
 
@@ -326,13 +346,15 @@ impl FfmpegEncoder {
         self.live.backend
     }
 
-    pub fn device(&self) -> &Device {
-        &self.live.device
-    }
-
-    /// Where the FFmpeg DLLs were loaded from.
-    pub fn ffmpeg_dir() -> Result<std::path::PathBuf, Error> {
-        ffi::lib().map(|l| l.dir.clone()).map_err(Error)
+    /// Starts a replacement if one is due: target differs from the live rate, none in flight,
+    /// and no backoff pending.
+    fn maybe_replace(&mut self) -> Result<(), Error> {
+        let due = self.retry_at.is_none_or(|t| Instant::now() >= t);
+        if self.replacement.is_none() && due && self.live.settings.bitrate_kbps != self.target_kbps
+        {
+            self.start_replacement()?;
+        }
+        Ok(())
     }
 
     fn start_replacement(&mut self) -> Result<(), Error> {
@@ -361,18 +383,32 @@ impl FfmpegEncoder {
         let Some(t) = self.replacement.take() else {
             return Ok(());
         };
-        let new = t
-            .join()
-            .map_err(|_| Error("encoder helper thread panicked".into()))??;
-        let old = std::mem::replace(&mut self.live, new);
-        // Closing a QSV session takes milliseconds: not on the frame thread.
-        let _ = std::thread::Builder::new()
-            .name("vetro-encoder-close".into())
-            .spawn(move || drop(old));
-        if self.live.settings.bitrate_kbps != self.target_kbps {
-            self.start_replacement()?;
+        match t.join() {
+            Ok(Ok(new)) => {
+                let old = std::mem::replace(&mut self.live, new);
+                // Closing a QSV session takes milliseconds: not on the frame thread.
+                let _ = std::thread::Builder::new()
+                    .name("vetro-encoder-close".into())
+                    .spawn(move || drop(old));
+                (self.retry_at, self.backoff) = (None, FIRST_RETRY);
+            }
+            failed => {
+                // Cold: logged once per failure streak; the live encoder keeps the stream.
+                if self.backoff == FIRST_RETRY {
+                    let why = failed.map_or_else(
+                        |_| "helper thread panicked".to_owned(),
+                        |r| r.err().map_or_else(String::new, |e| e.0),
+                    );
+                    eprintln!(
+                        "vetro-encode: replacement at {} kbit/s failed, keeping {} kbit/s: {why}",
+                        self.target_kbps, self.live.settings.bitrate_kbps
+                    );
+                }
+                self.retry_at = Some(Instant::now() + self.backoff);
+                self.backoff = (self.backoff * 2).min(MAX_RETRY);
+            }
         }
-        Ok(())
+        self.maybe_replace()
     }
 }
 
@@ -393,15 +429,11 @@ impl Encoder for FfmpegEncoder {
         self.target_kbps = kbps;
         if self.live.backend.retargets_live() {
             self.live.apply_rate(kbps)
-        } else if self.replacement.is_none() && self.live.settings.bitrate_kbps != kbps {
-            self.start_replacement()
         } else {
-            Ok(())
+            // A new target is news: retry at once rather than after the backoff.
+            (self.retry_at, self.backoff) = (None, FIRST_RETRY);
+            self.maybe_replace()
         }
-    }
-
-    fn profile(&self) -> Profile {
-        self.live.settings.profile
     }
 
     /// The bitrate of the encoder producing frames now (a replacement may be on its way).

@@ -21,12 +21,25 @@ use vetro_transport::{Client, ClientSession, Identity};
 
 const WAIT: Duration = Duration::from_secs(20);
 
-fn have_ffmpeg() -> bool {
-    let ok = std::env::var_os("FFMPEG_DIR").is_some();
-    if !ok {
+/// FFmpeg and an Intel GPU (CI runners have FFmpeg but no GPU; only QSV has run on real
+/// hardware so far).
+fn have_encoder() -> bool {
+    use vetro_encode::Backend;
+    if std::env::var_os("FFMPEG_DIR").is_none() {
         eprintln!("skipped: FFMPEG_DIR is not set (tools/fetch-ffmpeg.ps1)");
+        return false;
     }
-    ok
+    match vetro_encode::d3d11::Device::open(None) {
+        Ok(d) if Backend::for_vendor(d.vendor_id) == Backend::Qsv => true,
+        Ok(d) => {
+            eprintln!("skipped: {} is not an Intel GPU", d.adapter);
+            false
+        }
+        Err(e) => {
+            eprintln!("skipped: no hardware adapter ({e})");
+            false
+        }
+    }
 }
 
 fn scratch(name: &str) -> PathBuf {
@@ -51,11 +64,13 @@ async fn start(
     tele: &Path,
     (width, height, hz): (u32, u32, u32),
     codecs: &[Profile],
+    bitrate_kbps: u32,
 ) -> Running {
     let cfg = Config {
         bind: "127.0.0.1:0".parse().unwrap(),
         telemetry_out: Some(tele.to_owned()),
         pattern,
+        bitrate_kbps,
         ..Config::default()
     };
     let engine = Engine::bind(&cfg, &Identity::generate().unwrap()).unwrap();
@@ -181,9 +196,11 @@ fn field(line: &str, name: &str) -> u64 {
     digits.parse().unwrap()
 }
 
+const CAP: u32 = 2_000;
+
 #[tokio::test(flavor = "multi_thread")]
 async fn gpu_bars_stream_real_hevc_and_follow_rate_control() {
-    if !have_ffmpeg() {
+    if !have_encoder() {
         return;
     }
     let dir = scratch("gpu");
@@ -194,6 +211,9 @@ async fn gpu_bars_stream_real_hevc_and_follow_rate_control() {
         &tele,
         (1280, 720, 60),
         &[Profile::Av1Main, Profile::HevcMain, Profile::H264High],
+        // Low enough that the 720p bars (about 1.2 Mbit/s) use it: rate control holds while a
+        // stream sends under half its target (app-limited).
+        CAP,
     )
     .await;
     let negotiated = e.configure.profile;
@@ -219,10 +239,11 @@ async fn gpu_bars_stream_real_hevc_and_follow_rate_control() {
     let want: Vec<(u32, bool)> = (0..30).map(|i| (i, i == 0)).collect();
     assert_eq!(ids, want);
 
-    // Queues building at 5 Mbit/s delivered: rate control backs off to 0.85 × 5000 after a
-    // replacement encoder is swapped in (QSV), which shows as a keyframe.
+    // Queues building at 1.5 Mbit/s delivered: rate control backs off to 0.85 × 1500 and the
+    // replacement encoder (QSV) comes in with an IDR. The later reports arrive before the cut
+    // is live, so they cut nothing more.
     for _ in 0..3 {
-        e.feedback(8_000, 5_000).await;
+        e.feedback(8_000, 1_500).await;
     }
     let later = e.frames(120, Duration::from_secs(3), true).await;
     assert!(
@@ -234,11 +255,11 @@ async fn gpu_bars_stream_real_hevc_and_follow_rate_control() {
     let text = std::fs::read_to_string(&tele).unwrap();
     let lines: Vec<&str> = text.lines().collect();
     let rates: Vec<u64> = lines.iter().map(|l| field(l, "bitrate_kbps")).collect();
-    assert_eq!(rates[0], 50_000);
-    assert!(
-        rates.iter().any(|&r| r < 50_000 / 2),
-        "bitrate followed the feedback: {:?}",
-        rates.last()
+    assert_eq!(rates[0], u64::from(CAP));
+    assert_eq!(
+        rates.last(),
+        Some(&1_275),
+        "one cut, to 0.85 × the delivered 1.5 Mbit/s"
     );
     // Encode time is the hardware encoder's, not zero.
     let encode: Vec<u64> = lines
@@ -259,7 +280,7 @@ fn percentiles(mut v: Vec<u64>) -> [f64; 3] {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "benchmark: run when tools/idle-guard.ps1 says bench_ok"]
 async fn bench_host_stages() {
-    if !have_ffmpeg() {
+    if !have_encoder() {
         return;
     }
     let secs: u64 = std::env::var("VETRO_BENCH_SECS").map_or(30, |s| s.parse().unwrap());
@@ -274,7 +295,14 @@ async fn bench_host_stages() {
         ("M1-7 gpu-bars (hevc_qsv)", TestPattern::GpuBars),
     ] {
         let tele = dir.join(format!("{pattern:?}.jsonl"));
-        let mut e = start(pattern, &tele, (2960, 1848, hz), &[Profile::HevcMain]).await;
+        let mut e = start(
+            pattern,
+            &tele,
+            (2960, 1848, hz),
+            &[Profile::HevcMain],
+            50_000,
+        )
+        .await;
         let t = Instant::now();
         let n = e
             .frames(usize::MAX, Duration::from_secs(secs), false)

@@ -15,7 +15,7 @@ use std::sync::OnceLock;
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::System::LibraryLoader::{
     GetModuleFileNameW, GetProcAddress, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
-    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LoadLibraryExW,
+    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LoadLibraryExW, SetDefaultDllDirectories,
 };
 use windows::core::{HSTRING, PCSTR};
 
@@ -224,7 +224,6 @@ pub struct Lib {
     pub pix_d3d11: c_int,
     pub pix_qsv: c_int,
     pub offsets: Offsets,
-    pub dir: PathBuf,
 }
 
 /// Loads FFmpeg once per process; later calls return the same result.
@@ -235,7 +234,9 @@ pub fn lib() -> Result<&'static Lib, String> {
 
 /// Where the FFmpeg DLLs are looked for, in order: next to the running executable (the
 /// installed layout), then `%FFMPEG_DIR%\bin` (the development layout of
-/// `tools/fetch-ffmpeg.ps1`). Never the current directory or `PATH`.
+/// `tools/fetch-ffmpeg.ps1`). Never the current directory or `PATH`. A privileged build (the
+/// v1.0 service) must drop the `FFMPEG_DIR` entry: any user could point it at planted DLLs
+/// (ARCHITECTURE section 8).
 fn search_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     let mut buf = [0u16; 1024];
@@ -295,6 +296,11 @@ impl Lib {
                      (run tools/fetch-ffmpeg.ps1)"
                 )
             })?;
+        // Process-wide: every later LoadLibrary (FFmpeg's own, the oneVPL runtime's) searches
+        // only the system directories and explicitly added ones, never the current directory.
+        // SAFETY: a plain flag setter.
+        unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) }
+            .map_err(|e| format!("SetDefaultDllDirectories: {e}"))?;
         let util = load_dll(&dir.join(AVUTIL_DLL))?;
         let codec = load_dll(&dir.join(AVCODEC_DLL))?;
         let avutil_version: unsafe extern "C" fn() -> u32 = sym!(util, avutil_version);
@@ -351,7 +357,6 @@ impl Lib {
                 framerate: 0,
                 hw_frames_ctx: 0,
             },
-            dir,
         };
         let get_pix_fmt = lib.av_get_pix_fmt;
         let pix = |name: &CStr| {

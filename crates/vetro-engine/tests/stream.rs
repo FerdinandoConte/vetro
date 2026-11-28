@@ -104,9 +104,9 @@ async fn start_stream(c: &mut ClientSession) {
 
 /// Receives `FRAMES` complete frames, checking every byte; asks for a keyframe halfway and
 /// expects one. With `fresh` the stream just opened: if its first complete frame is not a
-/// keyframe (frame 0 was dropped or lost, both allowed, ARCHITECTURE section 10) the client asks
-/// for one on every frame until a keyframe arrives, as a real client does; see `assert_opens_with_keyframe` for the check. Returns
-/// `(frame_id, len, keyframe)` of each.
+/// keyframe (frame 0 was lost on the network, allowed, ARCHITECTURE section 10) the client asks
+/// for one on every frame until a keyframe arrives, as a real client does; see
+/// `assert_opens_with_keyframe` for the check. Returns `(frame_id, len, keyframe)` of each.
 async fn receive(c: &mut ClientSession, fresh: bool) -> Vec<(u32, usize, bool)> {
     let mut reassembler = Reassembler::new(ReassemblerConfig {
         frame_timeout_us: 10_000_000,
@@ -215,24 +215,19 @@ fn assert_logged(lines: &[String], session: u64, received: &[(u32, usize, bool)]
     }
 }
 
-/// The host logged frame 0 of `session` as a keyframe (when it was not dropped from the mailbox),
-/// and the client got a keyframe within its first `KEYFRAME_WINDOW` complete frames. On failure the
-/// message says which loss it was: no frame 0 line = mailbox drop, a line = network loss.
+/// The host sent frame 0 of `session` as a keyframe (the pump never drops a made frame,
+/// ARCHITECTURE section 5.5), and the client got a keyframe within its first `KEYFRAME_WINDOW`
+/// complete frames; frame 0 itself may be lost on the network.
 fn assert_opens_with_keyframe(lines: &[String], session: u64, received: &[(u32, usize, bool)]) {
     let frame0 = lines
         .iter()
-        .find(|l| field(l, "session") == session && field(l, "frame_id") == 0);
-    if let Some(l) = frame0 {
-        assert!(
-            l.contains("\"keyframe\":true"),
-            "session {session} frame 0 is not flagged as a keyframe: {l}"
-        );
-    }
-    let cause = if frame0.is_some() {
-        "frame 0 is in the telemetry: lost on the network"
-    } else {
-        "frame 0 not sent (mailbox drop); the later keyframe did not arrive either"
-    };
+        .find(|l| field(l, "session") == session && field(l, "frame_id") == 0)
+        .unwrap_or_else(|| panic!("session {session}: frame 0 not sent"));
+    assert!(
+        frame0.contains("\"keyframe\":true"),
+        "session {session} frame 0 is not flagged as a keyframe: {frame0}"
+    );
+    let cause = "frame 0 was sent, so it was lost on the network";
     let ids: Vec<u32> = received.iter().map(|r| r.0).collect();
     assert!(
         received.iter().take(KEYFRAME_WINDOW).any(|r| r.2),

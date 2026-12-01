@@ -305,13 +305,15 @@ async fn frames_arrive_in_order_with_telemetry_and_clock_sync_then_stop() {
         }
     }
     let mut telemetry = telemetry.expect("client telemetry stream");
-    // The accepted clock samples (protocol minor 1) are interleaved with the frame records.
+    // The accepted clock samples (protocol minor 1) and link reports are interleaved with the
+    // frame records.
     let mut samples = Vec::new();
     let mut next_frame = async || loop {
         match within(telemetry.recv()).await.unwrap() {
             Some(TelemetryMessage::ClientFrame(t)) => return t,
             Some(TelemetryMessage::ClockSample(s)) => samples.push(s),
-            other => panic!("unexpected {other:?}"),
+            Some(_) => {}
+            None => panic!("telemetry stream ended"),
         }
     };
     for want in 0..FRAMES {
@@ -332,7 +334,8 @@ async fn frames_arrive_in_order_with_telemetry_and_clock_sync_then_stop() {
     while samples.is_empty() {
         match within(telemetry.recv()).await.unwrap() {
             Some(TelemetryMessage::ClockSample(s)) => samples.push(s),
-            other => panic!("unexpected {other:?}"),
+            Some(_) => {}
+            None => panic!("telemetry stream ended"),
         }
     }
     // Every sample the estimate can come from was reported, with the RTT/2 bound.

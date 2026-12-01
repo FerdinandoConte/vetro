@@ -1,0 +1,292 @@
+//! The client's `LinkFeedback` for delay-based rate control (ARCHITECTURE section 7), one report
+//! every [`LINK_FEEDBACK_INTERVAL_US`].
+//!
+//! - **Delay gradient:** each complete frame gives a one-way delay sample, its completion time
+//!   (client clock) minus its `capture_ts_us` (host clock). The unknown clock offset cancels in
+//!   the difference. The interval's sample is the *minimum* over its frames, which drops the
+//!   positive noise of encode time and of large frames (keyframes) taking longer to arrive;
+//!   queueing raises every sample, the minimum too. The gradient is this interval's minimum
+//!   minus the previous one's (0 when either interval had no frame).
+//! - **Received rate:** fragment payload bytes received in the interval, scaled by each frame's
+//!   data share (`data ÷ frag_count`), so it is in the encoder's units (no parity, no headers)
+//!   and directly comparable with its bitrate. Fragments count whether or not their frame
+//!   completes: under loss the link still delivered them, and counting only complete frames
+//!   would read a congested link as far slower than it is.
+//! - **Loss before FEC:** fragments received ÷ `frag_count` (data + parity) per frame. A frame
+//!   is counted once [`SLOTS`] newer frames have started, so its late parity is in, and it
+//!   counts in the interval where that happens. Frames of which no fragment arrived are not
+//!   seen here; they are in `frames_lost`.
+//!
+//! Fixed size, allocation-free: it runs on the datagram path (section 10).
+
+use vetro_protocol::datagram::FragmentHeader;
+use vetro_protocol::messages::{LINK_FEEDBACK_INTERVAL_US, LinkFeedback};
+
+/// Frames whose fragments are still being counted: the reassembler keeps 4 in flight too, and
+/// more slots only delay the loss signal (8 cost one more cut in the end-to-end test).
+const SLOTS: usize = 4;
+/// A frame id this much older than a slot's is a numbering restart, not a late fragment (the
+/// reassembler's rule, ARCHITECTURE section 7.1).
+const RESTART_BACKWARDS: i32 = 64;
+
+/// The report interval as a timer period.
+pub(crate) const INTERVAL: std::time::Duration =
+    std::time::Duration::from_micros(LINK_FEEDBACK_INTERVAL_US as u64);
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Slot {
+    id: u32,
+    count: u16,
+    got: u16,
+    live: bool,
+}
+
+#[derive(Debug)]
+pub(crate) struct LinkMeter {
+    since_us: u64,
+    bytes: u64,
+    min_delay: Option<i64>,
+    prev_min_delay: Option<i64>,
+    lost_before: u64,
+    expected: u64,
+    received: u64,
+    slots: [Slot; SLOTS],
+}
+
+impl LinkMeter {
+    /// Starts the first interval at `now_us`.
+    pub(crate) fn new(now_us: u64) -> Self {
+        Self {
+            since_us: now_us,
+            bytes: 0,
+            min_delay: None,
+            prev_min_delay: None,
+            lost_before: 0,
+            expected: 0,
+            received: 0,
+            slots: [Slot::default(); SLOTS],
+        }
+    }
+
+    /// A fragment the reassembler accepted (also one it ignored as no longer needed), with
+    /// `payload` bytes.
+    pub(crate) fn fragment(&mut self, h: &FragmentHeader, payload: usize) {
+        let count = u64::from(h.frag_count.max(1));
+        self.bytes += payload as u64 * u64::from(h.data_count()) / count;
+        let s = &mut self.slots[h.frame_id as usize % SLOTS];
+        if s.live && s.id == h.frame_id {
+            s.got = s.got.saturating_add(1).min(s.count);
+            return;
+        }
+        // Reinterpreting the wrapped difference as signed gives the direction.
+        let ahead = h.frame_id.wrapping_sub(s.id) as i32;
+        if s.live && (-RESTART_BACKWARDS..=0).contains(&ahead) {
+            // A late fragment of a frame already counted.
+            return;
+        }
+        if s.live {
+            self.expected += u64::from(s.count);
+            self.received += u64::from(s.got);
+        }
+        *s = Slot {
+            id: h.frame_id,
+            count: h.frag_count.max(1),
+            got: 1,
+            live: true,
+        };
+    }
+
+    /// A frame completed at `received_us` (client clock).
+    pub(crate) fn frame(&mut self, received_us: u64, capture_ts_us: u64) {
+        // Two clocks: only differences of this value mean anything. Both fit an i64 for
+        // 290 000 years of uptime.
+        let delay = received_us as i64 - capture_ts_us as i64;
+        self.min_delay = Some(self.min_delay.map_or(delay, |m| m.min(delay)));
+    }
+
+    /// Closes the interval at `now_us`; `lost_frames` is the reassembler's running count.
+    pub(crate) fn report(&mut self, now_us: u64, lost_frames: u64) -> LinkFeedback {
+        let interval_us = now_us.saturating_sub(self.since_us).max(1);
+        let delay_gradient_us = match (self.min_delay, self.prev_min_delay) {
+            (Some(now), Some(before)) => (now - before).clamp(i32::MIN.into(), i32::MAX.into()),
+            _ => 0,
+        };
+        let loss_permille = (self.expected - self.received)
+            .saturating_mul(1000)
+            .checked_div(self.expected)
+            .unwrap_or(0);
+        let fb = LinkFeedback {
+            interval_us: u32::try_from(interval_us).unwrap_or(u32::MAX),
+            // Clamped to the i32 range above.
+            delay_gradient_us: delay_gradient_us as i32,
+            // received <= expected, so at most 1000.
+            loss_permille: loss_permille as u16,
+            received_kbps: u32::try_from(self.bytes.saturating_mul(8_000) / interval_us)
+                .unwrap_or(u32::MAX),
+            frames_lost: u32::try_from(lost_frames.saturating_sub(self.lost_before))
+                .unwrap_or(u32::MAX),
+        };
+        if self.min_delay.is_some() {
+            self.prev_min_delay = self.min_delay.take();
+        }
+        self.since_us = now_us;
+        self.bytes = 0;
+        self.lost_before = lost_frames;
+        (self.expected, self.received) = (0, 0);
+        fb
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+    use vetro_protocol::datagram::FrameFlags;
+    use vetro_protocol::messages::{StreamMessage, TelemetryMessage};
+
+    fn header(frame_id: u32, frag_count: u16) -> FragmentHeader {
+        FragmentHeader {
+            frame_id,
+            frag_index: 0,
+            frag_count,
+            fec_parity: 0,
+            flags: FrameFlags::empty(),
+            capture_ts_us: 0,
+        }
+    }
+
+    /// Frame `id` with `got` of `count` fragments.
+    fn frags(m: &mut LinkMeter, id: u32, count: u16, got: u16) {
+        for _ in 0..got {
+            m.fragment(&header(id, count), 0);
+        }
+    }
+
+    #[test]
+    fn rate_is_data_bytes_received_over_the_interval() {
+        let mut m = LinkMeter::new(1_000);
+        // 10 frames of 10 fragments of 1 250 bytes, 2 of them parity, one fragment of each
+        // lost: 8/10 of 9 × 1 250 bytes per frame is data, 90 000 bytes in all.
+        for id in 0..10 {
+            let h = FragmentHeader {
+                fec_parity: 2,
+                ..header(id, 10)
+            };
+            for _ in 0..9 {
+                m.fragment(&h, 1_250);
+            }
+        }
+        // 90 000 bytes in 100 ms = 7.2 Mbit/s.
+        let r = m.report(101_000, 0);
+        assert_eq!((r.interval_us, r.received_kbps), (100_000, 7_200));
+        assert_eq!(m.report(201_000, 0).received_kbps, 0, "a new interval");
+    }
+
+    #[test]
+    fn gradient_is_the_change_of_the_minimum_delay_whatever_the_clock_offset() {
+        // Host clock 5 000 s ahead of ours.
+        const AHEAD: u64 = 5_000_000_000;
+        let mut m = LinkMeter::new(0);
+        // Interval 1: 10 ms base delay, one slow frame (encode-time noise).
+        for (cap, delay) in [(0, 10_000), (16_000, 25_000), (33_000, 10_000)] {
+            m.frame(cap + delay, AHEAD + cap);
+        }
+        assert_eq!(
+            m.report(100_000, 0).delay_gradient_us,
+            0,
+            "no previous interval"
+        );
+        // Interval 2: a queue builds 3 ms.
+        for (cap, delay) in [(100_000, 13_000), (116_000, 14_000), (133_000, 30_000)] {
+            m.frame(cap + delay, AHEAD + cap);
+        }
+        assert_eq!(m.report(200_000, 0).delay_gradient_us, 3_000);
+        // Interval 3: no frame (still screen), then interval 4 drains 2 ms against interval 2.
+        assert_eq!(m.report(300_000, 0).delay_gradient_us, 0);
+        m.frame(400_000 + 11_000, AHEAD + 400_000);
+        assert_eq!(m.report(500_000, 0).delay_gradient_us, -2_000);
+    }
+
+    #[test]
+    fn loss_counts_fragments_before_fec_once_a_frame_is_closed() {
+        let mut m = LinkMeter::new(0);
+        // Frame 0: 8 of 10 fragments; frame 1: 10 of 10. Not closed yet.
+        frags(&mut m, 0, 10, 8);
+        frags(&mut m, 1, 10, 10);
+        assert_eq!(m.report(100_000, 0).loss_permille, 0);
+        // Frames 8 and 9 reuse the slots of 0 and 1: they close 20 fragments, 2 missing.
+        frags(&mut m, 8, 10, 10);
+        frags(&mut m, 9, 10, 10);
+        // A late fragment of the closed frame 1 changes nothing; duplicates cap at the count.
+        frags(&mut m, 1, 10, 1);
+        frags(&mut m, 8, 10, 5);
+        assert_eq!(m.report(200_000, 0).loss_permille, 100);
+        // Frames 16 and 17 close 8 and 9 (and their duplicates) without loss.
+        frags(&mut m, 16, 10, 1);
+        frags(&mut m, 17, 10, 1);
+        assert_eq!(m.report(300_000, 0).loss_permille, 0);
+    }
+
+    #[test]
+    fn a_numbering_restart_is_not_a_late_fragment() {
+        let mut m = LinkMeter::new(0);
+        frags(&mut m, 1_000, 4, 2);
+        // 1000 frames back: the host restarted, the slot is taken over and frame 1000 closed.
+        frags(&mut m, 0, 4, 4);
+        assert_eq!(m.report(100_000, 0).loss_permille, 500);
+    }
+
+    #[test]
+    fn frames_lost_is_per_interval() {
+        let mut m = LinkMeter::new(0);
+        assert_eq!(m.report(100_000, 3).frames_lost, 3);
+        assert_eq!(m.report(200_000, 3).frames_lost, 0);
+        assert_eq!(m.report(300_000, 5).frames_lost, 2);
+    }
+
+    /// Cost on the datagram path: `cargo test --release -p vetro-client --lib bench -- --ignored
+    /// --nocapture`.
+    #[test]
+    #[ignore = "micro-benchmark"]
+    #[allow(clippy::print_stderr)] // the result is the printout
+    fn bench_meter_cost() {
+        let mut m = LinkMeter::new(0);
+        let n: u32 = 20_000_000;
+        let t = std::time::Instant::now();
+        for i in 0..n {
+            // 40 fragments per frame, one completion per frame, a report every 600 frames.
+            let id = i / 40;
+            m.fragment(std::hint::black_box(&header(id, 40)), 1_200);
+            if i % 40 == 39 {
+                m.frame(u64::from(i), u64::from(id));
+            }
+            if i % 24_000 == 0 {
+                std::hint::black_box(m.report(u64::from(i), 0));
+            }
+        }
+        let ns = t.elapsed().as_nanos() as f64 / f64::from(n);
+        eprintln!("LinkMeter: {ns:.2} ns per fragment, all calls included");
+    }
+
+    proptest! {
+        /// Whatever arrives, in any order, the report is one the host accepts.
+        #[test]
+        fn any_input_gives_a_valid_report(
+            events in proptest::collection::vec(
+                (any::<u32>(), any::<u16>(), any::<u64>(), any::<u64>(), 0usize..10_000_000),
+                0..300,
+            ),
+            lost in any::<u64>(),
+            now in any::<u64>(),
+        ) {
+            let mut m = LinkMeter::new(0);
+            for (id, count, rx, cap, bytes) in events {
+                m.fragment(&header(id, count), bytes);
+                m.frame(rx >> 1, cap >> 1);
+            }
+            let fb = m.report(now, lost);
+            prop_assert!(fb.loss_permille <= 1000);
+            prop_assert!(TelemetryMessage::LinkFeedback(fb).validate().is_ok());
+        }
+    }
+}

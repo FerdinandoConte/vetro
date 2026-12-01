@@ -245,7 +245,12 @@ async fn gpu_bars_stream_real_hevc_and_follow_rate_control() {
     for _ in 0..3 {
         e.feedback(8_000, 1_500).await;
     }
-    let later = e.frames(120, Duration::from_secs(3), true).await;
+    // Then calm reports, as a live client keeps sending: silence would back off further.
+    let mut later = Vec::new();
+    for _ in 0..12 {
+        later.extend(e.frames(10, Duration::from_secs(1), true).await);
+        e.feedback(0, 1_275).await;
+    }
     assert!(
         later.iter().any(|f| f.1),
         "the retargeted encoder starts with an IDR"

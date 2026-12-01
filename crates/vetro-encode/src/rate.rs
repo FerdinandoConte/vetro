@@ -28,8 +28,13 @@
 //! encoder unless it reaches a bound. An encoder that cannot retarget live (each change is a
 //! new encoder and an IDR) takes increases only every [`SLOW_INCREASE_INTERVAL_US`], in steps
 //! of at least [`SLOW_MIN_INCREASE`] (or up to a bound or the ceiling).
+//!
+//! The client reports every [`LINK_FEEDBACK_INTERVAL_US`]. A client that stops reporting after
+//! its first report (its uplink or telemetry stream stalled) gets a back-off to [`BACKOFF`] ×
+//! the target every [`FEEDBACK_TIMEOUT_US`] of silence ([`RateController::on_silence`]); one
+//! that never reported keeps the cap, since there is nothing to judge the link by.
 
-use vetro_protocol::messages::LinkFeedback;
+use vetro_protocol::messages::{LINK_FEEDBACK_INTERVAL_US, LinkFeedback};
 
 /// Queue growth over one report that counts as congestion.
 pub const OVERUSE_US: i32 = 2_000;
@@ -58,6 +63,9 @@ pub const MIN_CHANGE: f64 = 0.05;
 pub const SLOW_MIN_INCREASE: f64 = 0.15;
 /// …and the shortest time between two applied changes before an increase.
 pub const SLOW_INCREASE_INTERVAL_US: u64 = 5_000_000;
+/// No report for this long (five report intervals) after the first one: back off. Long enough
+/// that one late report on a busy Wi-Fi uplink does not cut.
+pub const FEEDBACK_TIMEOUT_US: u64 = 5 * LINK_FEEDBACK_INTERVAL_US as u64;
 /// FEC parity bounds on Wi-Fi (section 7).
 pub const FEC_MIN: u8 = 5;
 pub const FEC_MAX: u8 = 25;
@@ -91,6 +99,8 @@ pub struct RateController {
     ceiling: Option<(f64, u64)>,
     last_overuse: bool,
     fec_percent: u8,
+    /// When the last report arrived (or the last silence back-off); `None` before the first.
+    last_report_us: Option<u64>,
 }
 
 impl RateController {
@@ -111,6 +121,7 @@ impl RateController {
             ceiling: None,
             last_overuse: false,
             fec_percent: 10,
+            last_report_us: None,
         }
     }
 
@@ -134,6 +145,7 @@ impl RateController {
     /// Takes one client report, received at `now_us` (host clock); `sent_kbps` is what the
     /// host sent over the same interval.
     pub fn on_feedback(&mut self, fb: &LinkFeedback, now_us: u64, sent_kbps: u32) -> Decision {
+        self.last_report_us = Some(now_us);
         self.fec_percent = fec_percent(fb.loss_permille);
         let decision = |s: &Self, b| Decision {
             bitrate_kbps: b,
@@ -205,6 +217,26 @@ impl RateController {
             self.applied_us = now_us;
         }
         decision(self, apply.then_some(next))
+    }
+
+    /// Call often (the engine calls it per sent frame). After [`FEEDBACK_TIMEOUT_US`] without a
+    /// report, and again after each further timeout, backs off to [`BACKOFF`] × the target and
+    /// starts a hold; returns the new bitrate when it changed. Before the first report: `None`.
+    pub fn on_silence(&mut self, now_us: u64) -> Option<u32> {
+        let last = self.last_report_us?;
+        if now_us < last.saturating_add(FEEDBACK_TIMEOUT_US) {
+            return None;
+        }
+        self.last_report_us = Some(now_us);
+        self.hold_until_us = now_us.saturating_add(HOLD_US);
+        let base = self.target.min(f64::from(self.applied));
+        self.target = (base * BACKOFF).max(f64::from(self.min));
+        // Inside [min, max], so it fits a u32.
+        let next = self.target as u32;
+        (next < self.applied).then(|| {
+            (self.applied, self.applied_us) = (next, now_us);
+            next
+        })
     }
 }
 
@@ -394,6 +426,46 @@ mod tests {
         assert_eq!(rc.on_feedback(&zero, 10 * HOLD_US, MAX).bitrate_kbps, None);
         // A tiny cap still has a usable floor.
         assert_eq!(RateController::new(10, true).bitrate_kbps(), FLOOR_KBPS);
+    }
+
+    #[test]
+    fn no_report_ever_holds_the_cap() {
+        // An old client, or one whose reports never get through: nothing to judge the link by.
+        let mut rc = RateController::new(MAX, true);
+        for t in 0..1_000u64 {
+            assert_eq!(rc.on_silence(t * 10_000), None);
+        }
+        assert_eq!(rc.bitrate_kbps(), MAX);
+    }
+
+    #[test]
+    fn silence_after_a_report_backs_off_once_per_timeout() {
+        let mut rc = RateController::new(MAX, true);
+        rc.on_feedback(&fb(0, 0, MAX), 100_000, MAX);
+        let last = 100_000 + FEEDBACK_TIMEOUT_US;
+        assert_eq!(rc.on_silence(last - 1), None, "not yet");
+        assert_eq!(rc.on_silence(last), Some(42_500), "0.85 × 50 000");
+        assert_eq!(rc.on_silence(last + FEEDBACK_TIMEOUT_US - 1), None);
+        assert_eq!(rc.on_silence(last + FEEDBACK_TIMEOUT_US), Some(36_125));
+        // Down to the floor and no further.
+        for i in 2..100 {
+            rc.on_silence(last + i * FEEDBACK_TIMEOUT_US);
+        }
+        assert_eq!(rc.bitrate_kbps(), MAX / 20);
+        // A report restarts the timer.
+        let back = last + 99 * FEEDBACK_TIMEOUT_US + HOLD_US;
+        rc.on_feedback(&fb(0, 0, MAX / 20), back, MAX / 20);
+        assert_eq!(rc.on_silence(back + FEEDBACK_TIMEOUT_US - 1), None);
+        // Calm reports probe back up from the floor.
+        let mut now = back;
+        for _ in 0..100 {
+            now += u64::from(TICK);
+            let sent = rc.bitrate_kbps();
+            if let Some(b) = rc.on_feedback(&fb(0, 0, sent), now, sent).bitrate_kbps {
+                rc.set_live(b, now);
+            }
+        }
+        assert!(rc.bitrate_kbps() > MAX / 10, "{}", rc.bitrate_kbps());
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //!
 //! - [`session::run`]: the platform-neutral session (connect with the pinned host fingerprint,
 //!   `Capabilities`, `Configure`, reassembly and FEC, keyframe requests, clock sync,
-//!   telemetry), driving any [`Decoder`].
+//!   telemetry, `LinkFeedback` for the host's rate control), driving any [`Decoder`].
 //! - [`clock`]: the session clock and NTP-style host clock alignment.
 //! - [`discovery`]: mDNS browse for hosts on the LAN (M1-13).
 //! - [`telemetry`]: per-frame stage times and lock-free session counters.
@@ -19,6 +19,7 @@ mod android;
 pub mod clock;
 mod decoder;
 pub mod discovery;
+mod feedback;
 pub mod session;
 pub mod telemetry;
 

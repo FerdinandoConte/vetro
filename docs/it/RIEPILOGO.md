@@ -1,10 +1,10 @@
 # Riepilogo del progetto: a che punto siamo (1 dicembre 2026)
 
-Questo file racconta in parole semplici cosa è stato fatto, cosa manca e cosa serve da te. Lo stato ufficiale resta su GitHub (issue e PR) e in `docs/milestones/`.
+Questo file racconta in parole semplici cosa è stato fatto, cosa manca e cosa serve da te. Lo stato ufficiale resta su GitHub (issue e PR) e in `docs/milestones/`. Le righe di M0-5 e M0-7 in `docs/milestones/M0.md` si aggiornano quando viene unita la PR #33.
 
 ## In breve
 - **M0 (misure di partenza):** quasi finita. Manca una prova valida del codificatore (soak di 30 minuti) e poi la decisione finale (M0-8), che devi approvare tu.
-- **M1 (prima versione dell'app):** 7 parti su 16 sono finite e unite in `main`. Il PC sa già mandare video vero codificato in HEVC. L'app Android esiste ma non è ancora stata provata sul tablet.
+- **M1 (prima versione dell'app):** 7 parti su 16 sono finite e unite in `main`. Il PC sa già mandare un'immagine di prova (barre colorate) codificata davvero in HEVC; la cattura dello schermo vero arriva con M1-9. L'app Android esiste ma non è ancora stata provata sul tablet.
 
 ## M0: cosa sappiamo
 | Parte | Stato | Risultato |
@@ -37,7 +37,7 @@ Questo file racconta in parole semplici cosa è stato fatto, cosa manca e cosa s
 | M1-7 | codificatore vero (FFmpeg, QSV) e regolazione automatica della qualità | #41 |
 | M1-13 | PC e tablet si trovano da soli sul Wi-Fi (mDNS) | #38 |
 
-**In corso:** M1-12 parte A, cioè il collegamento sicuro tra la tray e il motore e il salvataggio dei tablet abbinati (PR #45). Manca l'ultima piccola correzione chiesta dalla revisione.
+**In corso:** M1-12 parte A, cioè il collegamento sicuro tra la tray e il motore e il salvataggio dei tablet abbinati (PR #45). L'ultima correzione chiesta dalla revisione è scritta solo a metà: va finita, provata e rivista una terza volta.
 
 **Da fare, senza bisogno di te:**
 - M1-12 parte B, la tray (l'icona vicino all'orologio);
@@ -54,7 +54,7 @@ Questo file racconta in parole semplici cosa è stato fatto, cosa manca e cosa s
 3. **Misure "pulite" del codificatore**: vanno fatte con il caricatore collegato, come il punto 1. Si possono fare nella stessa sessione.
 4. **Decisioni brevi:**
    - porta fissa 47800 per il motore (consiglio: sì);
-   - per M1-6, provare adesso abbinamento e 120 Hz e lasciare l'immagine vera a dopo M1-7 (consiglio: sì);
+   - per M1-6, nella prova sul tablet puoi già vedere le barre colorate avviando il motore con `--test-pattern gpu-bars`;
    - M0-8: puntare a 60 Hz (consiglio: sì).
 5. **Approvazione finale di M0**, dopo M0-8.
 

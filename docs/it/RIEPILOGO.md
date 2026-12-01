@@ -36,15 +36,15 @@ Questo file racconta in parole semplici cosa è stato fatto, cosa manca e cosa s
 | M1-6 | app Android: abbinamento, schermata video a 120 Hz | #39 (manca la tua prova sul tablet) |
 | M1-7 | codificatore vero (FFmpeg, QSV) e regolazione automatica della qualità | #41 |
 | M1-7 (seguito) | il tablet manda al PC le informazioni sulla rete, così la qualità scende e risale da sola; messaggio "PC error" sul tablet | #47 |
-| M1-12 parte A | collegamento sicuro tray ↔ motore, tablet abbinati salvati, "scollega" chiude subito lo stream | #45 |
+| M1-12 parte A | collegamento sicuro tra la tray (l'icona vicino all'orologio) e il motore, tablet abbinati salvati, "scollega" chiude subito lo stream | #45 |
 | M1-6 (seguito) | lista dei PC trovati nell'app; l'indirizzo nuovo si salva solo dopo una connessione verificata | #48, #51 |
 | M1-13 | PC e tablet si trovano da soli sul Wi-Fi (mDNS) | #38 |
 
 ## Cosa è successo stanotte (1 dicembre)
 - **Unite in `main`:** #45 (tray ↔ motore, al terzo giro di revisione: i primi due erano falliti), #47 (informazioni sulla rete dal tablet), #48 e #51 (lista dei PC nell'app).
 - **Pronte ma ancora in revisione:**
-  - #49, la tray (l'icona vicino all'orologio): il primo giro di revisione ha trovato 5 problemi piccoli, in correzione;
-  - #50, il programma che misura i ritardi in automatico (M1-11): il primo giro ha trovato 2 problemi che avrebbero falsato le misure, in correzione.
+  - #49, la tray (l'icona vicino all'orologio): il primo giro di revisione ha chiesto 5 correzioni piccole (scritte nella PR), in corso;
+  - #50, il programma che misura i ritardi in automatico (M1-11): il primo giro ha chiesto 2 correzioni che avrebbero falsato le misure (scritte nella PR), in corso.
 - **Bloccata, serve te:** M1-8 (schermo virtuale). Creare e togliere lo schermo virtuale cambia la configurazione degli schermi, e la cartella `C:\VirtualDisplayDriver` oggi può essere modificata da qualsiasi programma: va protetta con un comando da amministratore. I passi sono nella issue #22.
 - **Nuova issue #52:** piccoli miglioramenti alla regolazione della qualità trovati in revisione (non urgenti).
 - Ogni revisione ha trovato qualcosa di vero (sicurezza dell'abbinamento, test instabili, misure falsate): per questo nessuna PR è entrata al primo giro.
@@ -59,11 +59,11 @@ Questo file racconta in parole semplici cosa è stato fatto, cosa manca e cosa s
 3. **Schermo virtuale** (M1-8): una sessione con te presente, circa 30 minuti: un comando da amministratore per proteggere la cartella e qualche cambio di schermo da guardare. Passi nella issue #22.
 4. **Decisioni brevi:**
    - porta fissa 47800 per il motore (consiglio: sì);
-   - ridefinire #20 (M1-6) come "prova sul tablet" (consiglio: sì);
+   - chiudere #20 (M1-6) solo dopo la tua prova sul tablet, invece di aspettare altro lavoro (consiglio: sì);
    - M0-8: puntare a 2960×1848 a 60 Hz (consiglio: sì);
-   - più avanti, prima delle prime misure di riferimento: una regola nuova per decidere quando un peggioramento è "troppo" (nuovo ADR, issue #25).
+   - più avanti, prima delle prime misure di riferimento: una regola nuova per decidere quando un peggioramento è "troppo" (una nuova decisione scritta, cioè un ADR; issue #25).
 5. **Approvazione finale di M0**, dopo M0-8.
-6. Facoltativo: `cargo install cargo-deny --locked` per avere anche in locale un controllo che oggi gira solo su GitHub.
+6. Facoltativo: `cargo install cargo-deny --locked` per avere anche sul portatile il controllo delle licenze e delle librerie con problemi noti, che oggi gira solo su GitHub.
 
 ## Cose imparate per lavorare bene
 - I comandi lanciati nel tuo terminale aspettano un tuo clic: vanno avviati prima che tu ti allontani.

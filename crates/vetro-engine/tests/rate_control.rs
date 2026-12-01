@@ -22,10 +22,13 @@ const CAP_KBPS: u32 = 8_000;
 /// Link capacity during the drop, on the wire (video + FEC + headers).
 const DROP_KBPS: u32 = 4_000;
 const OPEN_KBPS: u32 = 1_000_000;
-/// When the capacity drops and comes back, and when the run ends (test clock).
+/// When the capacity drops and comes back (test clock).
 const DROP_AT: Duration = Duration::from_secs(3);
 const BACK_AT: Duration = Duration::from_secs(8);
-const END_AT: Duration = Duration::from_secs(38);
+/// The run ends once the bitrate has recovered, or at this deadline. Recovery takes about 35 s
+/// (the 20 s congestion ceiling, then +8 %/s); on a loaded machine a CPU stall can read as one
+/// more overuse after the link reopened, whose new 20 s ceiling pushes it to about 60 s.
+const DEADLINE: Duration = Duration::from_secs(80);
 
 /// Takes every access unit; nothing to show.
 struct NullDecoder;
@@ -136,6 +139,35 @@ impl Relay {
     }
 }
 
+/// `(send time, bitrate)` of every complete line of the engine's JSONL (it is flushed every
+/// 10 ms, so it can be read while the engine runs).
+fn rates(path: &std::path::Path) -> Vec<(Duration, u32)> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.ends_with('}'))
+        .map(|l| {
+            let at = Duration::from_micros(field(l, "send_us"));
+            (at, u32::try_from(field(l, "bitrate_kbps")).unwrap())
+        })
+        .collect()
+}
+
+/// The bitrates once settled at the dropped capacity.
+fn settled(rates: &[(Duration, u32)]) -> Vec<u32> {
+    let window = DROP_AT + Duration::from_secs(2)..BACK_AT;
+    rates
+        .iter()
+        .filter(|(t, _)| window.contains(t))
+        .map(|r| r.1)
+        .collect()
+}
+
+/// Back above the dropped capacity and at least twice the settled rate.
+fn recovered(end: u32, settled_max: u32) -> bool {
+    end > DROP_KBPS && end >= 2 * settled_max
+}
+
 fn field(line: &str, name: &str) -> u64 {
     let key = format!("\"{name}\":");
     let start = line.find(&key).unwrap() + key.len();
@@ -200,7 +232,14 @@ async fn bitrate_follows_a_capacity_drop_and_recovery() {
         tokio::time::sleep_until((t0 + at).into()).await;
         relay.kbps.store(kbps, Relaxed);
     }
-    tokio::time::sleep_until((t0 + END_AT).into()).await;
+    loop {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let r = rates(&tele);
+        let hi = settled(&r).into_iter().max().unwrap_or(u32::MAX / 2);
+        if r.last().is_some_and(|l| recovered(l.1, hi)) || t0.elapsed() >= DEADLINE {
+            break;
+        }
+    }
     stop_client.send(()).unwrap();
     let (r, stats) = session.await.unwrap();
     assert!(r.is_ok(), "{r:?}");
@@ -208,29 +247,14 @@ async fn bitrate_follows_a_capacity_drop_and_recovery() {
     engine.await.unwrap().unwrap();
     relay.stop();
 
-    let text = std::fs::read_to_string(&tele).unwrap();
-    let rates: Vec<(Duration, u32)> = text
-        .lines()
-        .map(|l| {
-            let at = Duration::from_micros(field(l, "send_us"));
-            (at, u32::try_from(field(l, "bitrate_kbps")).unwrap())
-        })
-        .collect();
-    let during = |from: Duration, to: Duration| -> Vec<u32> {
-        rates
-            .iter()
-            .filter(|(t, _)| (from..to).contains(t))
-            .map(|r| r.1)
-            .collect()
-    };
-    let at = |t: Duration| during(Duration::ZERO, t).last().copied().unwrap();
-    let before = at(DROP_AT);
-    let settled = during(DROP_AT + Duration::from_secs(2), BACK_AT);
+    let rates = rates(&tele);
+    let before = rates.iter().rev().find(|r| r.0 < DROP_AT).unwrap().1;
+    let settled = settled(&rates);
     let (lo, hi) = (
         *settled.iter().min().unwrap(),
         *settled.iter().max().unwrap(),
     );
-    let end = rates.last().unwrap().1;
+    let (end_at, end) = *rates.last().unwrap();
     let changes: Vec<String> = rates
         .windows(2)
         .filter(|w| w[0].1 != w[1].1)
@@ -238,7 +262,8 @@ async fn bitrate_follows_a_capacity_drop_and_recovery() {
         .collect();
     eprintln!(
         "bitrate kbit/s: {before} before the drop, {lo}..={hi} at {DROP_KBPS} capacity, {end} \
-         at the end; changes {changes:?}; client: {stats:?}"
+         at {:.1} s; changes {changes:?}; client: {stats:?}",
+        end_at.as_secs_f64()
     );
     assert!(
         before * 10 >= CAP_KBPS * 8,
@@ -246,9 +271,12 @@ async fn bitrate_follows_a_capacity_drop_and_recovery() {
     );
     assert!(hi < DROP_KBPS, "under the dropped capacity: {hi}");
     assert!(lo * 4 >= DROP_KBPS, "not collapsed: {lo}");
+    // Relative to where it settled: one cut more or less during the drop (scheduling noise)
+    // moves the whole recovery, not its shape.
     assert!(
-        end * 4 >= DROP_KBPS * 5,
-        "back above the dropped capacity: {end}"
+        recovered(end, hi),
+        "back above the dropped capacity and at least twice the settled rate by {DEADLINE:?}: \
+         {end} vs {hi}"
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }

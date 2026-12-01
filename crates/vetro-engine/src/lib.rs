@@ -11,8 +11,8 @@
 //! stream: the engine negotiates the codec (AV1 > HEVC > H.264), answers `Configure` and starts
 //! the source; the client's `LinkFeedback` drives the encoder bitrate and the FEC share
 //! (`vetro_encode::rate`), and a client that stops reporting gets a back-off;
-//! `KeyframeRequest` forces the next frame to be a keyframe; `ClockSyncRequest` is answered on the host clock that also
-//! stamps every frame. Every client stream is read for the whole session (section 8, flow
+//! `KeyframeRequest` forces the next frame to be a keyframe; `ClockSyncRequest` is answered
+//! on the host clock that also stamps every frame. Every client stream is read for the whole session (section 8, flow
 //! control). A newly established session replaces the running one (fresh beats complete).
 #![forbid(unsafe_code)]
 

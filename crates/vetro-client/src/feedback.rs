@@ -6,7 +6,10 @@
 //!   the difference. The interval's sample is the *minimum* over its frames, which drops the
 //!   positive noise of encode time and of large frames (keyframes) taking longer to arrive;
 //!   queueing raises every sample, the minimum too. The gradient is this interval's minimum
-//!   minus the previous one's (0 when either interval had no frame).
+//!   minus the previous one's, which is used for at most [`MAX_REFERENCE_AGE_US`]: after a
+//!   longer still screen the gradient is 0 and the new minimum becomes the reference, because
+//!   clock drift between the two devices (up to hundreds of ppm when Android slews its clock)
+//!   would otherwise add up to a false overuse.
 //! - **Received rate:** fragment payload bytes received in the interval, scaled by each frame's
 //!   data share (`data ÷ frag_count`), so it is in the encoder's units (no parity, no headers)
 //!   and directly comparable with its bitrate. Fragments count whether or not their frame
@@ -29,6 +32,10 @@ const SLOTS: usize = 4;
 /// reassembler's rule, ARCHITECTURE section 7.1).
 const RESTART_BACKWARDS: i32 = 64;
 
+/// The oldest previous minimum a gradient is taken against: 10 intervals. Drift over 1 s stays
+/// well under a millisecond even at 500 ppm, below the host's 2 ms overuse threshold.
+const MAX_REFERENCE_AGE_US: u64 = 10 * LINK_FEEDBACK_INTERVAL_US as u64;
+
 /// The report interval as a timer period.
 pub(crate) const INTERVAL: std::time::Duration =
     std::time::Duration::from_micros(LINK_FEEDBACK_INTERVAL_US as u64);
@@ -46,7 +53,8 @@ pub(crate) struct LinkMeter {
     since_us: u64,
     bytes: u64,
     min_delay: Option<i64>,
-    prev_min_delay: Option<i64>,
+    /// The last interval's minimum that had a frame, and when that interval closed.
+    prev_min_delay: Option<(i64, u64)>,
     lost_before: u64,
     expected: u64,
     received: u64,
@@ -98,9 +106,9 @@ impl LinkMeter {
 
     /// A frame completed at `received_us` (client clock).
     pub(crate) fn frame(&mut self, received_us: u64, capture_ts_us: u64) {
-        // Two clocks: only differences of this value mean anything. Both fit an i64 for
-        // 290 000 years of uptime.
-        let delay = received_us as i64 - capture_ts_us as i64;
+        // Two clocks: only differences of this value mean anything. Saturating, so a host bug
+        // (a timestamp past i64::MAX wraps negative) cannot overflow.
+        let delay = (received_us as i64).saturating_sub(capture_ts_us as i64);
         self.min_delay = Some(self.min_delay.map_or(delay, |m| m.min(delay)));
     }
 
@@ -108,7 +116,12 @@ impl LinkMeter {
     pub(crate) fn report(&mut self, now_us: u64, lost_frames: u64) -> LinkFeedback {
         let interval_us = now_us.saturating_sub(self.since_us).max(1);
         let delay_gradient_us = match (self.min_delay, self.prev_min_delay) {
-            (Some(now), Some(before)) => (now - before).clamp(i32::MIN.into(), i32::MAX.into()),
+            (Some(now), Some((before, at)))
+                if now_us.saturating_sub(at) <= MAX_REFERENCE_AGE_US =>
+            {
+                now.saturating_sub(before)
+                    .clamp(i32::MIN.into(), i32::MAX.into())
+            }
             _ => 0,
         };
         let loss_permille = (self.expected - self.received)
@@ -126,8 +139,8 @@ impl LinkMeter {
             frames_lost: u32::try_from(lost_frames.saturating_sub(self.lost_before))
                 .unwrap_or(u32::MAX),
         };
-        if self.min_delay.is_some() {
-            self.prev_min_delay = self.min_delay.take();
+        if let Some(m) = self.min_delay.take() {
+            self.prev_min_delay = Some((m, now_us));
         }
         self.since_us = now_us;
         self.bytes = 0;
@@ -208,6 +221,25 @@ mod tests {
     }
 
     #[test]
+    fn after_a_long_still_screen_the_old_minimum_is_not_a_reference() {
+        let mut m = LinkMeter::new(0);
+        m.frame(10_000, 0);
+        m.report(100_000, 0);
+        // 5 s without a frame, then the delay reads 3 ms higher: clock drift, not a queue.
+        let mut now = 100_000;
+        for _ in 0..50 {
+            now += 100_000;
+            assert_eq!(m.report(now, 0).delay_gradient_us, 0);
+        }
+        m.frame(now + 13_000, now);
+        now += 100_000;
+        assert_eq!(m.report(now, 0).delay_gradient_us, 0, "stale reference");
+        // That frame is the new reference.
+        m.frame(now + 15_000, now);
+        assert_eq!(m.report(now + 100_000, 0).delay_gradient_us, 2_000);
+    }
+
+    #[test]
     fn loss_counts_fragments_before_fec_once_a_frame_is_closed() {
         let mut m = LinkMeter::new(0);
         // Frame 0: 8 of 10 fragments; frame 1: 10 of 10. Not closed yet.
@@ -273,20 +305,30 @@ mod tests {
         #[test]
         fn any_input_gives_a_valid_report(
             events in proptest::collection::vec(
-                (any::<u32>(), any::<u16>(), any::<u64>(), any::<u64>(), 0usize..10_000_000),
+                (
+                    any::<u32>(),
+                    any::<u16>(),
+                    any::<u64>(),
+                    any::<u64>(),
+                    0usize..10_000_000,
+                    any::<bool>(),
+                    any::<u64>(),
+                    any::<u64>(),
+                ),
                 0..300,
             ),
-            lost in any::<u64>(),
-            now in any::<u64>(),
         ) {
+            // Timestamps over the whole u64 range (a buggy host): nothing may overflow.
             let mut m = LinkMeter::new(0);
-            for (id, count, rx, cap, bytes) in events {
+            for (id, count, rx, cap, bytes, report, now, lost) in events {
                 m.fragment(&header(id, count), bytes);
-                m.frame(rx >> 1, cap >> 1);
+                m.frame(rx, cap);
+                if report {
+                    let fb = m.report(now, lost);
+                    prop_assert!(fb.loss_permille <= 1000);
+                    prop_assert!(TelemetryMessage::LinkFeedback(fb).validate().is_ok());
+                }
             }
-            let fb = m.report(now, lost);
-            prop_assert!(fb.loss_permille <= 1000);
-            prop_assert!(TelemetryMessage::LinkFeedback(fb).validate().is_ok());
         }
     }
 }

@@ -15,12 +15,11 @@ object Discovery {
     fun showNoHostsHint(timedOut: Boolean, list: List<BrowseEvent.Found>) = timedOut && list.isEmpty()
 
     /**
-     * Whether [host] (the address a session just used) goes into the store. Only after
-     * `nativePaired()` proved the pinned connection: a first pairing ([token] set), or a stored
+     * Whether [host] (the address a session just used) goes into the store. The caller asks only
+     * after `nativePaired()` proved the pinned connection: a first pairing ([token] set), or a stored
      * host reached at a new address or port. Never from the advertisement alone.
      */
-    fun shouldSave(paired: Boolean, token: ByteArray?, host: PairedHost, stored: List<PairedHost>): Boolean {
-        if (!paired) return false
+    fun shouldSave(token: ByteArray?, host: PairedHost, stored: List<PairedHost>): Boolean {
         if (token != null) return true
         val old = stored.firstOrNull { it.fingerprint.contentEquals(host.fingerprint) } ?: return false
         return old != host

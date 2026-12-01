@@ -93,17 +93,19 @@ class MainActivity : ComponentActivity() {
     /** The lock goes first (the Wi-Fi chip drops multicast replies without it) and is released last. */
     private fun startBrowse() {
         if (browse != null) return
-        val lock = applicationContext.getSystemService(WifiManager::class.java)
+        // No Wi-Fi service (no Wi-Fi chip): no browse, the app stays usable.
+        val lock = (applicationContext.getSystemService(WifiManager::class.java) ?: return)
             .createMulticastLock("vetro").apply { setReferenceCounted(false); acquire() }
+        discovered = emptyList()
+        timedOut = false
         val handle = VetroCore.nativeBrowseStart()
         if (handle == 0L) {
             lock.release()
+            timedOut = true // nothing can be found: show the hint now
             return
         }
         val b = Browse(handle, lock)
         browse = b
-        discovered = emptyList()
-        timedOut = false
         main.postDelayed(hint, Discovery.HINT_AFTER_MS)
         // nativeBrowseNext blocks: its own thread, like the QR analyser. It ends on Ended or a bad line.
         Thread {
@@ -113,6 +115,8 @@ class MainActivity : ComponentActivity() {
                 if (event == BrowseEvent.Ended) break
                 main.post { if (b.open) discovered = Discovery.apply(discovered, event) }
             }
+            // Ended or a bad line: free the handle and the lock now, not at onPause.
+            main.post { if (browse === b) stopBrowse() }
         }.start()
     }
 

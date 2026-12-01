@@ -37,16 +37,13 @@ class DiscoveryTest {
         val stored = PairedHost(fp, "10.0.0.2", 47800)
         val moved = PairedHost(fp, "10.0.0.9", 47800)
         val token = ByteArray(16)
-        // not proven: never, whatever the token or the address
-        assertFalse(Discovery.shouldSave(false, token, moved, listOf(stored)))
-        assertFalse(Discovery.shouldSave(false, null, moved, listOf(stored)))
         // first pairing
-        assertTrue(Discovery.shouldSave(true, token, moved, emptyList()))
+        assertTrue(Discovery.shouldSave(token, moved, emptyList()))
         // stored host seen at a new address, or a new port
-        assertTrue(Discovery.shouldSave(true, null, moved, listOf(stored)))
-        assertTrue(Discovery.shouldSave(true, null, PairedHost(fp, "10.0.0.2", 47801), listOf(stored)))
+        assertTrue(Discovery.shouldSave(null, moved, listOf(stored)))
+        assertTrue(Discovery.shouldSave(null, PairedHost(fp, "10.0.0.2", 47801), listOf(stored)))
         // unchanged, or forgotten meanwhile: nothing to write
-        assertFalse(Discovery.shouldSave(true, null, stored, listOf(stored)))
-        assertFalse(Discovery.shouldSave(true, null, moved, emptyList()))
+        assertFalse(Discovery.shouldSave(null, stored, listOf(stored)))
+        assertFalse(Discovery.shouldSave(null, moved, emptyList()))
     }
 }

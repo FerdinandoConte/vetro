@@ -203,8 +203,8 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
      */
     private fun savePairing() {
         if (addressChecked || !VetroCore.nativePaired(handle)) return
-        addressChecked = true // decide once per session
-        if (Discovery.shouldSave(true, token, host, store.all())) store.save(host)
+        addressChecked = true // decide once per activity
+        if (Discovery.shouldSave(token, host, store.all())) store.save(host)
         token = null
         intent.removeExtra(EXTRA_TOKEN)
     }

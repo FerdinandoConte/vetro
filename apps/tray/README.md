@@ -59,7 +59,7 @@ src/app.rs    Tauri shell, Windows only (tray icon, window, commands)
 ui/           plain HTML/JS/CSS, no bundler; draws the View, forwards clicks
 ```
 
-Build and run on Windows: `cargo build -p vetro-tray` (or `cargo tauri dev` from this folder), then `target\debug\Vetro.exe`. Tests: `cargo test -p vetro-tray` (any OS). On the GNU Windows toolchain with cargo's new build-dir layout, `tauri-build` looks for `target\debug\build\build` and fails with "path not found" (it assumes the old layout); create that empty folder once, and copy `WebView2Loader.dll` from `target\debug\build\webview2-com-sys\<hash>\out\x64` next to `Vetro.exe`. The MSVC toolchain (CI, the installer) needs neither. The tray quits with its menu item "Quit tray"; the engine keeps running either way.
+Build and run on Windows: `powershell -NoProfile -ExecutionPolicy Bypass -File tools\run-tray.ps1` (debug build; it also copies `WebView2Loader.dll` next to `Vetro.exe`, which the GNU toolchain needs and MSVC does not). Or `cargo build -p vetro-tray` and run `target\debug\Vetro.exe`. Tests: `cargo test -p vetro-tray` (any OS). `build.rs` creates `target\<profile>\build\build`, because tauri-build 2.6 expects it and cargo's new build-dir layout makes its guess of the target dir one level off (it fails with "path not found" otherwise). The tray quits with its menu item "Quit tray"; the engine keeps running either way.
 
 ### Still open for the tray half
 - Quitting the engine from the tray: there is no `engine.stop` method yet. Add one to the contract (`vetro-ipc`, ARCHITECTURE section 5.6) rather than killing the process.

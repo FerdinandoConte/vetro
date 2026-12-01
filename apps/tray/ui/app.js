@@ -10,7 +10,7 @@ let confirming = null; // fingerprint whose "Unpair" is waiting for its confirma
 
 function showTab(name) {
   // Leaving the Pair tab hides the QR, so the token must die with it.
-  if (tab === "pair" && name !== "pair" && view && view.qr_svg) invoke("pair_stop");
+  if (tab === "pair" && name !== "pair" && view && (view.qr_svg || view.qr_starting)) invoke("pair_stop");
   tab = name;
   for (const b of document.querySelectorAll("#tabs button")) {
     b.setAttribute("aria-selected", String(b.dataset.tab === name));

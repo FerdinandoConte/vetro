@@ -146,10 +146,8 @@ impl Core {
                 self.qr = QrState::Hidden;
                 vec![Request::PairingStop]
             }
-            QrState::Shown { .. } | QrState::Starting => vec![],
-            // A window nobody shows: a tray that crashed or quit with the QR up.
-            QrState::Hidden if pairing => vec![Request::PairingStop],
-            QrState::Hidden => vec![],
+            // A window the tray did not open (`vetro-engine --pair`, another tray) is not ours to stop.
+            QrState::Shown { .. } | QrState::Starting | QrState::Hidden => vec![],
         }
     }
 
@@ -511,10 +509,10 @@ mod tests {
     }
 
     #[test]
-    fn a_window_nobody_shows_is_stopped() {
-        // Tray crashed with the QR up, or a start is in flight: only the first is stopped.
+    fn a_window_the_tray_did_not_open_is_left_alone() {
+        // `vetro-engine --pair` or another tray opened it: no QR here, so nothing to stop.
         let mut c = up(Instant::now());
-        assert_eq!(c.on_status(status(true, None)), [Request::PairingStop]);
+        assert!(c.on_status(status(true, None)).is_empty());
         c.user(UserAction::PairStart);
         assert!(c.on_status(status(true, None)).is_empty());
     }

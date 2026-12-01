@@ -569,4 +569,26 @@ mod tests {
         rig.view(|v| v.mode == Mode::Idle && v.bitrate_kbps.is_some())
             .await;
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_line_over_the_size_limit_drops_the_connection() {
+        let mut rig = rig();
+        // No newline, ever: the reader must give up after MAX_MESSAGE + 1 bytes, not buffer on.
+        let mut e = rig.connect();
+        e.method("subscribe").await;
+        e.wr.write_all(&vec![b'a'; MAX_MESSAGE * 2]).await.unwrap();
+        rig.view(|v| v.mode == Mode::Stopped).await;
+        // A complete line that is one byte too long (newline included).
+        let mut e = rig.connect();
+        e.method("subscribe").await;
+        let mut line = vec![b' '; MAX_MESSAGE];
+        line.push(b'\n');
+        e.wr.write_all(&line).await.unwrap();
+        rig.view(|v| v.mode == Mode::Stopped).await;
+        // And the tray still works afterwards.
+        let mut e = rig.connect();
+        e.handshake(status(false, None)).await;
+        rig.view(|v| v.mode == Mode::Idle && v.bitrate_kbps.is_some())
+            .await;
+    }
 }

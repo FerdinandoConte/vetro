@@ -49,8 +49,21 @@ Engine → tray:
 {"error":{"code":-32601,"message":"unknown method"},"id":4,"jsonrpc":"2.0"}
 ```
 
+## The app (M1-12 part B)
+
+```text
+src/core.rs   state machine, no I/O: replies and notifications in, requests and a View out
+src/conn.rs   the pipe task (generic over the stream), reconnect, request/reply queue
+src/qr.rs     pairing URI to SVG        src/settings.rs  bitrate check     src/icon.rs  tray icon pixels
+src/app.rs    Tauri shell, Windows only (tray icon, window, commands)
+ui/           plain HTML/JS/CSS, no bundler; draws the View, forwards clicks
+```
+
+Build and run on Windows: `powershell -NoProfile -ExecutionPolicy Bypass -File tools\run-tray.ps1` (debug build; it also copies `WebView2Loader.dll` next to `Vetro.exe`, which the GNU toolchain needs and MSVC does not). Or `cargo build -p vetro-tray` and run `target\debug\Vetro.exe`. Tests: `cargo test -p vetro-tray` (any OS). `build.rs` creates `target\<profile>\build\build`, because tauri-build 2.6 expects it and cargo's new build-dir layout makes its guess of the target dir one level off (it fails with "path not found" otherwise). The tray quits with its menu item "Quit tray"; the engine keeps running either way.
+
 ### Still open for the tray half
 - Quitting the engine from the tray: there is no `engine.stop` method yet. Add one to the contract (`vetro-ipc`, ARCHITECTURE section 5.6) rather than killing the process.
 - The QR's `a=` lists one address. Several addresses, and re-registering mDNS on a network change (ARCHITECTURE section 5.5), belong to the tray work.
 - Device names: the protocol carries none, so the tray shows fingerprints.
-- Autostart (per-user Run key) and starting the engine when the tray finds no pipe.
+- Autostart (per-user Run key) and starting the engine when the tray finds no pipe: M1-15 (installer).
+- The window text is English only; a second tray instance is allowed (the engine serves up to 4).

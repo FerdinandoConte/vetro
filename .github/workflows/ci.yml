@@ -51,6 +51,9 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      # clippy only checks; this links Vetro.exe (Tauri, resources, WebView2) so a link failure shows up here.
+      - if: runner.os == 'Windows'
+        run: cargo build -p vetro-tray
 
   supply-chain:
     name: supply-chain (${{ matrix.os }})

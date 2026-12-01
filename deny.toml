@@ -21,6 +21,12 @@ allow = [
 ]
 confidence-threshold = 0.9
 
+# target-lexicon comes through system-deps from the GTK -sys crates that Tauri brings on Linux:
+# Apache-2.0 plus a permissive LLVM linking exception, so it gets an exception, not a global allow.
+[[licenses.exceptions]]
+name = "target-lexicon"
+allow = ["Apache-2.0 WITH LLVM-exception"]
+
 [advisories]
 ignore = []
 

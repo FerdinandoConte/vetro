@@ -1,0 +1,32 @@
+[package]
+name = "vetro-tray"
+description = "Vetro tray UI (Tauri 2): status, pairing QR, devices, settings; talks to the engine over the per-user pipe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "Vetro"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+vetro-ipc = { path = "../../crates/vetro-ipc" }
+tokio = { version = "1.54.1", default-features = false, features = ["io-util", "macros", "rt", "sync", "time"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.145"
+qrcode = { version = "0.14.1", default-features = false, features = ["svg"] }
+
+# Tauri (WebView2 here, GTK on Linux) is Windows-only: the pure logic above builds and is tested
+# on every OS, so CI on ubuntu needs no webkit2gtk and cargo-deny never sees the GTK3 tree.
+[target.'cfg(windows)'.dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+
+[target.'cfg(windows)'.build-dependencies]
+tauri-build = "2"
+
+[dev-dependencies]
+tokio = { version = "1.54.1", default-features = false, features = ["io-util", "macros", "rt", "sync", "time", "test-util"] }

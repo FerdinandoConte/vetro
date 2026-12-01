@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Vetro</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <nav id="tabs" role="tablist">
+    <button role="tab" data-tab="status" aria-selected="true">Status</button>
+    <button role="tab" data-tab="pair" aria-selected="false">Pair</button>
+    <button role="tab" data-tab="devices" aria-selected="false">Devices</button>
+    <button role="tab" data-tab="settings" aria-selected="false">Settings</button>
+  </nav>
+  <p id="error" role="alert" hidden></p>
+
+  <main>
+    <section id="status" role="tabpanel">
+      <div class="headline"><span id="dot" class="dot stopped"></span><h1 id="headline">Engine stopped</h1></div>
+      <p id="note" class="muted"></p>
+      <p id="summary" class="muted"></p>
+    </section>
+
+    <section id="pair" role="tabpanel" hidden>
+      <p>Open Vetro on the tablet and scan this code. It works once and expires after 5 minutes.</p>
+      <div id="qr-box" class="qr-box" hidden><img id="qr" alt="Pairing QR code" width="256" height="256"></div>
+      <p id="qr-wait" class="muted" hidden>Preparing the code...</p>
+      <div class="row">
+        <button id="pair-start" class="primary">Show pairing code</button>
+        <button id="pair-hide" hidden>Hide code</button>
+      </div>
+    </section>
+
+    <section id="devices" role="tabpanel" hidden>
+      <p id="no-devices" class="muted">No tablet is paired yet.</p>
+      <ul id="device-list"></ul>
+    </section>
+
+    <section id="settings" role="tabpanel" hidden>
+      <label for="bind">Listening address</label>
+      <input id="bind" type="text" readonly>
+      <p class="muted">Read-only. Start the engine with <code>--bind</code> to change it, then restart it.</p>
+
+      <label for="bitrate">Maximum bitrate (kbit/s)</label>
+      <div class="row">
+        <input id="bitrate" type="number" step="1000" inputmode="numeric">
+        <button id="bitrate-save" class="primary">Save</button>
+      </div>
+      <p class="muted" id="bitrate-hint"></p>
+    </section>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>

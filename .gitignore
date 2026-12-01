@@ -10,6 +10,7 @@ android/local.properties
 android/app/src/main/jniLibs/
 apps/tray/node_modules/
 apps/tray/dist/
+apps/tray/gen/
 bench/**/raw/
 *.jsonl
 .DS_Store

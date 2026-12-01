@@ -3,6 +3,7 @@ package dev.vetro.app
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.wifi.WifiManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -42,6 +43,8 @@ class MainActivity : ComponentActivity() {
     private val main = Handler(Looper.getMainLooper())
     private lateinit var store: HostStore
     private var hosts by mutableStateOf(emptyList<PairedHost>())
+    private var discovered by mutableStateOf(emptyList<BrowseEvent.Found>())
+    private var timedOut by mutableStateOf(false)
     private var pairing by mutableStateOf(false)
     private var link by mutableStateOf("")
     private var error by mutableStateOf<String?>(null)
@@ -71,6 +74,55 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         starting = false
         hosts = store.all()
+        startBrowse()
+    }
+
+    override fun onPause() {
+        stopBrowse()
+        super.onPause()
+    }
+
+    /** One browse: its native handle, the multicast lock held around it, and a flag that drops late events. */
+    private class Browse(val handle: Long, val lock: WifiManager.MulticastLock) {
+        @Volatile var open = true
+    }
+
+    private var browse: Browse? = null
+    private val hint = Runnable { timedOut = true }
+
+    /** The lock goes first (the Wi-Fi chip drops multicast replies without it) and is released last. */
+    private fun startBrowse() {
+        if (browse != null) return
+        val lock = applicationContext.getSystemService(WifiManager::class.java)
+            .createMulticastLock("vetro").apply { setReferenceCounted(false); acquire() }
+        val handle = VetroCore.nativeBrowseStart()
+        if (handle == 0L) {
+            lock.release()
+            return
+        }
+        val b = Browse(handle, lock)
+        browse = b
+        discovered = emptyList()
+        timedOut = false
+        main.postDelayed(hint, Discovery.HINT_AFTER_MS)
+        // nativeBrowseNext blocks: its own thread, like the QR analyser. It ends on Ended or a bad line.
+        Thread {
+            while (b.open) {
+                val line = VetroCore.nativeBrowseNext(handle, 1000) ?: continue
+                val event = BrowseEvent.parse(line) ?: break
+                if (event == BrowseEvent.Ended) break
+                main.post { if (b.open) discovered = Discovery.apply(discovered, event) }
+            }
+        }.start()
+    }
+
+    private fun stopBrowse() {
+        val b = browse ?: return
+        browse = null
+        b.open = false
+        main.removeCallbacks(hint)
+        VetroCore.nativeBrowseStop(b.handle)
+        b.lock.release()
     }
 
     /** `vetro://pair?...` opened from outside (adb, a link) only fills the field: the owner confirms. */
@@ -121,6 +173,26 @@ class MainActivity : ComponentActivity() {
                     Row {
                         TextButton(onClick = { store.remove(h); hosts = store.all() }) { Text("Forget") }
                         Button(onClick = { startStream(h.address, h.port, h.fingerprint, null) }) { Text("Connect") }
+                    }
+                }
+            }
+            Text("PCs on this Wi-Fi", style = MaterialTheme.typography.titleMedium)
+            if (Discovery.showNoHostsHint(timedOut, discovered)) {
+                Text("No PC found. Check that the tablet and the PC are on the same Wi-Fi and that the PC network is set to Private.")
+            }
+            for (f in discovered) {
+                // A stored pin seen at its current address: connect with the pin. Unknown hosts are for information only.
+                val known = f.refresh(hosts)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Column {
+                        Text(f.name)
+                        Text(
+                            if (known != null) "${known.address}:${known.port}" else "Not paired: use Pair a new PC",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                    if (known != null) {
+                        Button(onClick = { startStream(known.address, known.port, known.fingerprint, null) }) { Text("Connect") }
                     }
                 }
             }

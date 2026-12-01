@@ -41,6 +41,7 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var store: HostStore
     private lateinit var host: PairedHost
     private var token: ByteArray? = null // first connection only; dropped once the pairing is confirmed
+    private var addressChecked = false
     private var handle = 0L
     private var hudVisible = true
     private var vsyncCount = 0
@@ -196,13 +197,16 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
         handle = 0L
     }
 
-    /** Persist the host only once the host confirmed the pairing, never before. */
+    /**
+     * Persist the host only once the pinned connection proved it (`nativePaired`), never before:
+     * a first pairing, or a stored host that answered at a new address (see [Discovery.shouldSave]).
+     */
     private fun savePairing() {
-        if (token != null && VetroCore.nativePaired(handle)) {
-            store.save(host)
-            token = null
-            intent.removeExtra(EXTRA_TOKEN)
-        }
+        if (addressChecked || !VetroCore.nativePaired(handle)) return
+        addressChecked = true // decide once per session
+        if (Discovery.shouldSave(true, token, host, store.all())) store.save(host)
+        token = null
+        intent.removeExtra(EXTRA_TOKEN)
     }
 
     private fun refresh() {

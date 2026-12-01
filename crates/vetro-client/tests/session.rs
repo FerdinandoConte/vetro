@@ -299,14 +299,19 @@ async fn frames_arrive_in_order_with_telemetry_and_clock_sync_then_stop() {
 
     // Telemetry: one ClientFrameTimes per frame, in order, stage times monotonic.
     let mut telemetry = client_telemetry(&mut h).await;
+    // The accepted clock samples (protocol minor 1) and link reports are interleaved with the
+    // frame records.
+    let mut samples = Vec::new();
+    let mut next_frame = async || loop {
+        match within(telemetry.recv()).await.unwrap() {
+            Some(TelemetryMessage::ClientFrame(t)) => return t,
+            Some(TelemetryMessage::ClockSample(s)) => samples.push(s),
+            Some(_) => {}
+            None => panic!("telemetry stream ended"),
+        }
+    };
     for want in 0..FRAMES {
-        let t = loop {
-            match within(telemetry.recv()).await.unwrap() {
-                Some(TelemetryMessage::ClientFrame(t)) => break t,
-                Some(TelemetryMessage::LinkFeedback(_)) => {}
-                other => panic!("expected ClientFrame, got {other:?}"),
-            }
-        };
+        let t = next_frame().await;
         let ClientFrameTimes {
             frame_id,
             received_us,
@@ -319,6 +324,25 @@ async fn frames_arrive_in_order_with_telemetry_and_clock_sync_then_stop() {
         assert!(received_us <= decode_in_us && decode_in_us <= decode_out_us);
         assert!(decode_out_us <= rendered_us && rendered_us > 0);
         assert_eq!(fec_recovered, 0);
+    }
+    while samples.is_empty() {
+        match within(telemetry.recv()).await.unwrap() {
+            Some(TelemetryMessage::ClockSample(s)) => samples.push(s),
+            Some(_) => {}
+            None => panic!("telemetry stream ended"),
+        }
+    }
+    // Every sample the estimate can come from was reported, with the RTT/2 bound.
+    assert!(
+        samples
+            .iter()
+            .any(|s| s.offset_us == clock.offset_us && s.rtt_us == clock.rtt_us)
+    );
+    for s in &samples {
+        assert!(
+            s.offset_us.abs_diff(HOST_AHEAD_US as i64) <= s.rtt_us / 2 + 1,
+            "{s:?}"
+        );
     }
 
     let s = run.stats.snapshot();

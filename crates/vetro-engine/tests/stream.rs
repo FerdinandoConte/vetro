@@ -12,8 +12,9 @@ use vetro_engine::source::moving_bars;
 use vetro_engine::{Config, Engine};
 use vetro_protocol::datagram::{Datagram, FrameFlags, decode_datagram};
 use vetro_protocol::messages::{
-    Bye, ByeReason, Capabilities, ClockSyncRequest, CodecSupport, Configure, ControlMessage,
-    Display, InputMessage, KeyframeRequest, LinkFeedback, PairToken, Profile, TelemetryMessage,
+    Bye, ByeReason, Capabilities, ClientFrameTimes, ClockSample, ClockSyncRequest, CodecSupport,
+    Configure, ControlMessage, Display, InputMessage, KeyframeRequest, LinkFeedback, PairToken,
+    Profile, TelemetryMessage,
 };
 use vetro_protocol::{PushOutcome, Reassembler, ReassemblerConfig};
 use vetro_transport::{Client, ClientSession, Error, Fingerprint, Identity};
@@ -100,6 +101,22 @@ async fn start_stream(c: &mut ClientSession) {
         frames_lost: 0,
     });
     c.telemetry_tx.send(&feedback).await.unwrap();
+    // What the client reports for the HIL harness goes to the JSONL too.
+    let times = TelemetryMessage::ClientFrame(ClientFrameTimes {
+        frame_id: 0,
+        received_us: 1,
+        decode_in_us: 2,
+        decode_out_us: 3,
+        rendered_us: 4,
+        fec_recovered: 0,
+    });
+    c.telemetry_tx.send(&times).await.unwrap();
+    let sample = TelemetryMessage::ClockSample(ClockSample {
+        client_us: 5,
+        offset_us: -6,
+        rtt_us: 7,
+    });
+    c.telemetry_tx.send(&sample).await.unwrap();
 }
 
 /// Receives `FRAMES` complete frames, checking every byte; asks for a keyframe halfway and
@@ -178,17 +195,22 @@ fn field(line: &str, name: &str) -> u64 {
     digits.parse().unwrap()
 }
 
-/// Every line is a whole host frame record; within a session frame ids go up, and capture
-/// timestamps (one host clock) never go down.
+/// The host frame records, after checking that every line is a whole record (host frames, or
+/// what the client reported); within a session frame ids go up, and capture timestamps (one host
+/// clock) never go down.
 fn telemetry(path: &Path) -> Vec<String> {
     let text = std::fs::read_to_string(path).unwrap();
     let mut last_id = HashMap::new();
     let mut last_capture = 0;
+    let host = |l: &&str| l.starts_with("{\"type\":\"host_frame\",\"session\":");
     for l in text.lines() {
-        assert!(
-            l.starts_with("{\"type\":\"host_frame\",\"session\":") && l.ends_with('}'),
-            "{l}"
-        );
+        let client = ["client_frame", "clock_sample", "link_feedback"]
+            .iter()
+            .any(|t| l.starts_with(&format!("{{\"type\":\"{t}\",\"session\":")));
+        assert!((host(&l) || client) && l.ends_with('}'), "{l}");
+        if !host(&l) {
+            continue;
+        }
         let (session, id, cap) = (
             field(l, "session"),
             field(l, "frame_id"),
@@ -201,7 +223,7 @@ fn telemetry(path: &Path) -> Vec<String> {
         assert!(cap >= last_capture, "capture timestamps are monotonic: {l}");
         last_capture = cap;
     }
-    text.lines().map(str::to_owned).collect()
+    text.lines().filter(host).map(str::to_owned).collect()
 }
 
 /// Every received frame of `session` has its line, with the received size.
@@ -296,6 +318,14 @@ async fn in_process_engine_streams_and_shuts_down_cleanly() {
     assert!(lines.len() >= FRAMES);
     assert_logged(&lines, 0, &received);
     assert_opens_with_keyframe(&lines, 0, &received);
+    let text = std::fs::read_to_string(&tele).unwrap();
+    for l in [
+        r#"{"type":"link_feedback","session":0,"#,
+        r#"{"type":"client_frame","session":0,"frame_id":0,"received_us":1,"decode_in_us":2,"decode_out_us":3,"rendered_us":4,"fec_recovered":0}"#,
+        r#"{"type":"clock_sample","session":0,"client_us":5,"offset_us":-6,"rtt_us":7}"#,
+    ] {
+        assert!(text.contains(l), "{l} is logged");
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

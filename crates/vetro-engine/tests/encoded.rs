@@ -260,7 +260,10 @@ async fn gpu_bars_stream_real_hevc_and_follow_rate_control() {
     e.stop().await;
 
     let text = std::fs::read_to_string(&tele).unwrap();
-    let lines: Vec<&str> = text.lines().collect();
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains("\"host_frame\""))
+        .collect();
     let rates: Vec<u64> = lines.iter().map(|l| field(l, "bitrate_kbps")).collect();
     assert_eq!(rates[0], u64::from(CAP));
     assert_eq!(
@@ -319,7 +322,11 @@ async fn bench_host_stages() {
         e.stop().await;
         let text = std::fs::read_to_string(&tele).unwrap();
         // The first second warms up (encoder open, first IDR).
-        let lines: Vec<&str> = text.lines().skip(hz as usize).collect();
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("\"host_frame\""))
+            .skip(hz as usize)
+            .collect();
         let col = |a: &str, b: &str| -> Vec<u64> {
             lines.iter().map(|l| field(l, b) - field(l, a)).collect()
         };

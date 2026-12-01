@@ -7,6 +7,7 @@ members = [
     "crates/vetro-engine",
     "crates/vetro-client",
     "crates/vetro-ipc",
+    "tools/hil",
 ]
 # apps/tray (Tauri 2) joins the workspace with the tray half of M1-12.
 # The cargo-fuzz crate needs nightly, so it is its own workspace.

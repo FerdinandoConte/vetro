@@ -1087,6 +1087,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "vetro-hil"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "serde_json",
+ "vetro-engine",
+ "vetro-protocol",
+]
+
+[[package]]
 name = "vetro-ipc"
 version = "0.0.0"
 dependencies = [

@@ -139,13 +139,13 @@ impl Relay {
     }
 }
 
-/// `(send time, bitrate)` of every complete line of the engine's JSONL (it is flushed every
-/// 10 ms, so it can be read while the engine runs).
+/// `(send time, bitrate)` of every complete host frame line of the engine's JSONL (it is flushed
+/// every 10 ms, so it can be read while the engine runs; client reports are skipped).
 fn rates(path: &std::path::Path) -> Vec<(Duration, u32)> {
     std::fs::read_to_string(path)
         .unwrap_or_default()
         .lines()
-        .filter(|l| l.ends_with('}'))
+        .filter(|l| l.contains("\"host_frame\"") && l.ends_with('}'))
         .map(|l| {
             let at = Duration::from_micros(field(l, "send_us"));
             (at, u32::try_from(field(l, "bitrate_kbps")).unwrap())

@@ -67,6 +67,14 @@ function Assert-Native([string]$What) {
     if ($LASTEXITCODE -ne 0) { Stop-Run 3 "$What non riuscito (codice $LASTEXITCODE). Scrivi a Claude cosa vedi qui sopra." }
 }
 
+# Runs a native tool and returns its stdout and stderr as text lines. Windows PowerShell 5.1 turns
+# a redirected stderr line into an error record, which 'Stop' would make fatal; adb and gh write
+# progress there. Check $LASTEXITCODE afterwards.
+function Invoke-Quiet([scriptblock]$Command) {
+    $ErrorActionPreference = 'Continue'
+    & $Command 2>&1 | ForEach-Object { "$_" }
+}
+
 function Get-Guard {
     $text = & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Repo 'tools\idle-guard.ps1') | Out-String
     [pscustomobject]@{ Text = $text; Value = ($text | ConvertFrom-Json) }
@@ -94,8 +102,9 @@ $adb = (Get-Command adb -ErrorAction SilentlyContinue).Source
 if (-not $adb -and $env:ANDROID_HOME) { $adb = Join-Path $env:ANDROID_HOME 'platform-tools\adb.exe' }
 if (-not $adb -or -not (Test-Path $adb)) { Stop-Run 3 'adb non trovato. Serve Android Studio (platform-tools): vedi GUIDA sezione 14.' }
 
-$devLines = @(& $adb devices | Select-Object -Skip 1 | Where-Object { $_ -match '\S' })
-$ready = @($devLines | Where-Object { $_ -match '^\S+\s+device$' })
+# "<serial><TAB><state>" lines only; skips the header and "* daemon started" notes.
+$devLines = @(Invoke-Quiet { & $adb devices } | Where-Object { $_ -match '^[^\s*]+\t\S+' })
+$ready = @($devLines | Where-Object { $_ -match '\tdevice$' })
 if ($devLines | Where-Object { $_ -match 'unauthorized' }) {
     Stop-Run 3 'Il tablet non ha ancora autorizzato questo PC: sbloccalo e premi Consenti sulla richiesta di debug USB, poi rilancia.'
 }
@@ -105,7 +114,7 @@ $serial = ($ready[0] -split '\s+')[0]   # used for adb -s only; never printed or
 function Invoke-Adb { & $adb -s $serial @args }
 
 if (-not $NoPost) {
-    & gh auth status *> $null
+    Invoke-Quiet { & gh auth status } | Out-Null
     if ($LASTEXITCODE -ne 0) { Stop-Run 3 'gh non e'' collegato a GitHub: esegui "gh auth login" oppure usa -NoPost.' }
 }
 
@@ -143,12 +152,12 @@ foreach ($f in @($EngineExe, $HilExe, $HostBench, $TabletBench, $Apk)) {
 
 # ---- 3. Install ---------------------------------------------------------------------------
 Say "Installo l'app sul tablet."
-$out = Invoke-Adb install -r $Apk 2>&1 | Out-String
+$out = Invoke-Quiet { Invoke-Adb install -r $Apk } | Out-String
 if ($out -match 'INSTALL_FAILED_UPDATE_INCOMPATIBLE') {
     Stop-Run 3 'Sul tablet c''e'' una Vetro firmata in un altro modo. Una volta sola: "adb uninstall dev.vetro.app" (cancella gli abbinamenti salvati nel tablet), poi rilancia.'
 }
 if ($out -notmatch 'Success') { Stop-Run 3 "Installazione dell'app non riuscita. Sblocca il tablet e accetta eventuali richieste, poi rilancia." }
-Invoke-Adb push $TabletBench $DeviceBench *> $null; Assert-Native 'La copia del banco di prova sul tablet'
+Invoke-Quiet { Invoke-Adb push $TabletBench $DeviceBench } | Out-Null; Assert-Native 'La copia del banco di prova sul tablet'
 Invoke-Adb shell chmod 755 $DeviceBench; Assert-Native 'Il permesso al banco di prova'
 $model = (Invoke-Adb shell getprop ro.product.model | Out-String).Trim()
 
@@ -174,8 +183,8 @@ $g.Text | Out-File -Encoding utf8 $guardStart
 Say 'Banco QUIC contro UDP sul PC e sul tablet (circa un minuto e mezzo).'
 $benchPc = Join-Path $runDir 'bench-pc.txt'
 $benchTablet = Join-Path $runDir 'bench-tablet.txt'
-& $HostBench $BenchFrames $BenchBytes 0 2>&1 | Out-File -Encoding utf8 $benchPc
-Invoke-Adb shell $DeviceBench $BenchFrames $BenchBytes 0 2>&1 | Out-File -Encoding utf8 $benchTablet
+Invoke-Quiet { & $HostBench $BenchFrames $BenchBytes 0 } | Out-File -Encoding utf8 $benchPc
+Invoke-Quiet { Invoke-Adb shell $DeviceBench $BenchFrames $BenchBytes 0 } | Out-File -Encoding utf8 $benchTablet
 
 # ---- 6. Engine session with the real encoder ----------------------------------------------
 $tele = Join-Path $runDir 'telemetry.jsonl'
@@ -224,7 +233,7 @@ if (-not $uriTask.Wait(15000) -or $null -eq $uriTask.Result) {
 $uri = $uriTask.Result.Trim()
 # Trust boundary: only the engine's own pairing URI goes to the tablet's shell.
 if ($uri -notmatch '^vetro://pair\?[A-Za-z0-9=&%._:-]+$') { Stop-Engine; Stop-Run 3 'Il motore ha stampato un codice di abbinamento inatteso.' }
-Invoke-Adb shell am start -a android.intent.action.VIEW -d "'$uri'" *> $null
+Invoke-Quiet { Invoke-Adb shell am start -a android.intent.action.VIEW -d "'$uri'" } | Out-Null
 $uri = $null
 Assert-Native "L'apertura di Vetro sul tablet"
 1..3 | ForEach-Object { [console]::Beep(880, 250) }

@@ -60,7 +60,7 @@ Questo file racconta in parole semplici cosa è stato fatto, cosa manca e cosa s
    - M0-8: puntare a 2960×1848 a 60 Hz (consiglio: sì);
    - più avanti, prima delle prime misure di riferimento: una regola nuova per decidere quando un peggioramento è "troppo" (una nuova decisione scritta, cioè un ADR; issue #25).
 5. **Approvazione finale di M0**, dopo M0-8.
-6. **Prova della tray:** `powershell -NoProfile -ExecutionPolicy Bypass -File toolsun-tray.ps1` (la prima volta compila per qualche minuto); controlla l'icona, il QR e "Confirm unpair".
+6. **Prova della tray:** `powershell -NoProfile -ExecutionPolicy Bypass -File tools\run-tray.ps1`, da una finestra PowerShell aperta nella cartella del progetto (la prima volta compila per qualche minuto); controlla l'icona, il QR e "Confirm unpair".
 7. Facoltativo: `cargo install cargo-deny --locked` per avere anche sul portatile il controllo delle licenze e delle librerie con problemi noti, che oggi gira solo su GitHub.
 
 ## Cose imparate per lavorare bene

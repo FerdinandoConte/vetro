@@ -36,7 +36,8 @@
 //!
 //! States: `0` connecting, `1` streaming (the host sent `Configure`), `2` ended (stopped, or the
 //! host said `Bye`), `3` not paired (wrong, used or expired token; also when the host closes with
-//! code 2 right after connecting), `4` failed (anything else, a panic included).
+//! code 2 right after connecting), `4` failed (anything else, a panic included), `5` host error
+//! (the host closed with code 4: its encoder kept failing; reconnecting may succeed).
 //!
 //! `nativeStart` returns 0 for: a non-IP `host`, port 0 or out of range, a fingerprint that is
 //! not 32 bytes, a token that is not null or 16 bytes, a path that is not valid UTF-8, a mode
@@ -72,6 +73,7 @@ const STATE_STREAMING: i32 = 1;
 const STATE_ENDED: i32 = 2;
 const STATE_NOT_PAIRED: i32 = 3;
 const STATE_FAILED: i32 = 4;
+const STATE_HOST_ERROR: i32 = 5;
 
 /// How long the session thread waits for the close packet to leave.
 const CLOSE_FLUSH: Duration = Duration::from_millis(100);
@@ -270,6 +272,7 @@ fn session_thread(
     match result {
         Ok(_) => STATE_ENDED,
         Err(Error::NotPaired) => STATE_NOT_PAIRED,
+        Err(Error::HostError) => STATE_HOST_ERROR,
         Err(_) => STATE_FAILED,
     }
 }

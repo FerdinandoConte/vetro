@@ -233,7 +233,7 @@ Questo è il controllo fisico della tappa M1-6: collegare il tablet al motore. S
    - **A mano:** apri Vetro sul tablet, premi **Pair a new PC** e scrivi la riga nel campo.
    Se hai un QR di quella riga, basta inquadrarlo con la camera (la prima volta Android chiede il permesso **Fotocamera**). Il QR va fatto solo con un programma che funziona senza internet, **mai** con un sito: il codice è un segreto.
 6. **Sul tablet premi Pair.** Sullo schermo intero compare "Connecting...", poi **Streaming**, e sotto `panel 120 Hz, vsync 120/s`. Nel terminale del motore compare `session with ... (newly paired)`.
-7. **Scrivi a Claude cosa hai visto**: le due righe del tablet (testo e Hz) e se il PC ha scritto `newly paired`. Se compare **Not paired**, il codice era scaduto o già usato: riavvia il motore (punto 3) e riprova dal punto 4. Per uscire dallo schermo intero usa il gesto "indietro". Tre dita insieme sullo schermo mostrano o nascondono la scritta.
+7. **Scrivi a Claude cosa hai visto**: le due righe del tablet (testo e Hz) e se il PC ha scritto `newly paired`. Se compare **Not paired**, il codice era scaduto o già usato: riavvia il motore (punto 3) e riprova dal punto 4. Se compare **PC error**, il PC non riesce più a codificare il video: torna indietro e riconnetti; se succede di nuovo, dillo a Claude. Per uscire dallo schermo intero usa il gesto "indietro". Tre dita insieme sullo schermo mostrano o nascondono la scritta.
 
 Il motore ora **si ricorda i tablet abbinati** anche dopo un riavvio: li tiene nel file `paired.json`, nella cartella `%LOCALAPPDATA%\Vetro` (accanto a `identity.bin`). Quindi abbini un tablet una volta sola. Un limite resta: la ricerca automatica del PC sul Wi-Fi (mDNS) non è ancora nell'app, quindi si usa il codice.
 

@@ -10,9 +10,9 @@
 //! Session flow (section 7): the client's `Capabilities` (with its display mode) starts the
 //! stream: the engine negotiates the codec (AV1 > HEVC > H.264), answers `Configure` and starts
 //! the source; the client's `LinkFeedback` drives the encoder bitrate and the FEC share
-//! (`vetro_encode::rate`); `KeyframeRequest` forces the
-//! next frame to be a keyframe; `ClockSyncRequest` is answered on the host clock that also
-//! stamps every frame. Every client stream is read for the whole session (section 8, flow
+//! (`vetro_encode::rate`), and a client that stops reporting gets a back-off;
+//! `KeyframeRequest` forces the next frame to be a keyframe; `ClockSyncRequest` is answered
+//! on the host clock that also stamps every frame. Every client stream is read for the whole session (section 8, flow
 //! control). A newly established session replaces the running one (fresh beats complete).
 #![forbid(unsafe_code)]
 
@@ -501,6 +501,10 @@ impl Engine {
             Ok(datagrams) => {
                 stream.sent_bytes += frame.data.len() as u64;
                 stream.rate.set_live(frame.meta.bitrate_kbps, send_us);
+                // A client that stopped reporting gets a back-off (section 7).
+                if let Some(kbps) = stream.rate.on_silence(send_us) {
+                    pump.set_bitrate(kbps);
+                }
                 // Host frame times go to the JSONL only (the HIL harness reads them there);
                 // sending them on the telemetry stream (`TelemetryMessage::HostFrame`) would put
                 // an awaited stream write in this loop.

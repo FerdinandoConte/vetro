@@ -13,11 +13,11 @@ use vetro_protocol::Fragmenter;
 use vetro_protocol::datagram::{FrameFlags, FrameInfo};
 use vetro_protocol::messages::{
     Bye, ByeReason, ClientFrameTimes, ClockSyncResponse, Configure, ControlMessage, Display,
-    PairToken, Profile, TelemetryMessage,
+    LINK_FEEDBACK_INTERVAL_US, PairToken, Profile, TelemetryMessage,
 };
 use vetro_transport::{
-    Client, Error as TransportError, Fingerprint, Host, HostSession, Identity, PeerStream,
-    close_code,
+    Client, Error as TransportError, Fingerprint, Host, HostSession, Identity, MsgReceiver,
+    PeerStream, close_code,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -298,13 +298,7 @@ async fn frames_arrive_in_order_with_telemetry_and_clock_sync_then_stop() {
     assert!(err <= clock.rtt_us / 2 + 1, "{clock:?}");
 
     // Telemetry: one ClientFrameTimes per frame, in order, stage times monotonic.
-    let mut telemetry = None;
-    for _ in 0..2 {
-        if let PeerStream::Telemetry(rx) = within(h.accept_stream()).await.unwrap() {
-            telemetry = Some(rx);
-        }
-    }
-    let mut telemetry = telemetry.expect("client telemetry stream");
+    let mut telemetry = client_telemetry(&mut h).await;
     // The accepted clock samples (protocol minor 1) and link reports are interleaved with the
     // frame records.
     let mut samples = Vec::new();
@@ -362,6 +356,62 @@ async fn frames_arrive_in_order_with_telemetry_and_clock_sync_then_stop() {
     run.stop.send(()).unwrap();
     assert_eq!(within(run.task).await.unwrap().unwrap(), End::Stopped);
     assert_eq!(close_code_of(h.closed().await), Some(close_code::NORMAL));
+}
+
+/// The client's telemetry stream (input comes first, section 7.1).
+async fn client_telemetry(h: &mut HostSession) -> MsgReceiver<TelemetryMessage> {
+    for _ in 0..2 {
+        if let PeerStream::Telemetry(rx) = within(h.accept_stream()).await.unwrap() {
+            return rx;
+        }
+    }
+    panic!("no client telemetry stream");
+}
+
+#[tokio::test]
+async fn link_feedback_is_sent_every_interval_with_the_received_rate() {
+    let rig = Rig::new(true);
+    let run = start(&rig, None, vec![]);
+    let mut h = configured(&rig, &run).await;
+    let mut telemetry = client_telemetry(&mut h).await;
+    // About 3 kB every 10 ms (2.5 Mbit/s) for 400 ms.
+    let mut frag = Fragmenter::new();
+    for id in 0..40 {
+        send(&h, &mut frag, id, 20);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let mut reports = Vec::new();
+    within(async {
+        while reports.len() < 3 {
+            if let Some(TelemetryMessage::LinkFeedback(f)) = telemetry.recv().await.unwrap() {
+                reports.push(f);
+            }
+        }
+    })
+    .await;
+    // Every LINK_FEEDBACK_INTERVAL_US, give or take the OS timer.
+    for f in &reports {
+        let i = f.interval_us;
+        assert!(
+            (LINK_FEEDBACK_INTERVAL_US / 2..=2 * LINK_FEEDBACK_INTERVAL_US).contains(&i),
+            "{f:?}"
+        );
+        assert!(f.loss_permille < 100 && f.frames_lost == 0, "{f:?}");
+    }
+    assert!(reports.iter().any(|f| f.received_kbps > 500), "{reports:?}");
+}
+
+#[tokio::test]
+async fn a_code_4_close_is_a_host_error() {
+    // The host gave up (its encoder kept failing): its own end state, not a generic failure.
+    let rig = Rig::new(true);
+    let run = start(&rig, None, vec![]);
+    let h = configured(&rig, &run).await;
+    h.close(close_code::HOST_ERROR);
+    assert!(matches!(
+        within(run.task).await.unwrap(),
+        Err(Error::HostError)
+    ));
 }
 
 #[tokio::test]

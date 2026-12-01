@@ -1052,6 +1052,7 @@ dependencies = [
  "libc",
  "mdns-sd",
  "ndk-sys",
+ "proptest",
  "quinn",
  "tokio",
  "vetro-protocol",

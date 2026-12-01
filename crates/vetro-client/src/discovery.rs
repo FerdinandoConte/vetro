@@ -108,11 +108,22 @@ impl Browser {
             }
         }
     }
+
+    /// Stops the browse now, also for a thread blocked in [`Self::next_event`]: it returns
+    /// `None` once the daemon has exited, and [`Self::is_stopped`] is then true. Idempotent.
+    pub fn stop(&self) {
+        let _ = self.daemon.shutdown();
+    }
+
+    /// The daemon has exited (stopped, or failed): [`Self::next_event`] will only return `None`.
+    pub fn is_stopped(&self) -> bool {
+        self.rx.is_disconnected()
+    }
 }
 
 impl Drop for Browser {
     fn drop(&mut self) {
-        let _ = self.daemon.shutdown();
+        self.stop();
     }
 }
 

@@ -1,0 +1,29 @@
+[package]
+name = "vetro-ipc"
+description = "Vetro tray <-> engine IPC: JSON-RPC contract and the per-user named pipe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.145", features = ["raw_value"] }
+
+[target.'cfg(windows)'.dependencies]
+tokio = { version = "1.54.1", default-features = false, features = ["net", "time"] }
+# Already in the tree (tokio, quinn); the plain bindings are enough for the six calls below.
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Pipes",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+proptest = { version = "1.11.0", default-features = false, features = ["std"] }
+tokio = { version = "1.54.1", default-features = false, features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }

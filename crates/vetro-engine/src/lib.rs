@@ -2,8 +2,9 @@
 //!
 //! M1-4 skeleton: command line, identity path, one session at a time, a synthetic
 //! [`source::VideoSource`] on its own thread, the per-frame send path and JSONL telemetry.
-//! Capture (M1-9), the encoder (M1-7), the virtual display (M1-8), input injection (M1-10) and
-//! the tray IPC (M1-12) slot in later. `--test-pattern gpu-bars` already runs the real encoder
+//! M1-12: the tray's [`Control`] handle (served over the pipe by [`ipc`]) and the paired
+//! devices on disk ([`paired`]). Capture (M1-9), the virtual display (M1-8) and input
+//! injection (M1-10) slot in later. `--test-pattern gpu-bars` already runs the real encoder
 //! (M1-7): bars drawn on the GPU, encoded zero-copy by the GPU's FFmpeg hardware encoder.
 //!
 //! Session flow (section 7): the client's `Capabilities` (with its display mode) starts the
@@ -17,6 +18,8 @@
 
 pub mod config;
 pub mod discovery;
+pub mod ipc;
+pub mod paired;
 mod pump;
 pub mod source;
 pub mod telemetry;
@@ -27,20 +30,24 @@ use pump::{EncodedFrame, Pump};
 use source::{Clock, MovingBars, VideoSource};
 use std::fmt;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use telemetry::{FrameRecord, Telemetry};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use vetro_encode::backend;
 use vetro_encode::rate::RateController;
+use vetro_ipc::{Device, PairingStarted, Settings, Status};
 use vetro_protocol::Fragmenter;
 use vetro_protocol::messages::{
     Capabilities, ClockSyncResponse, Configure, ControlMessage, PairToken, Profile,
     TelemetryMessage,
 };
 use vetro_transport::{
-    Error, Fingerprint, Host, HostSession, Identity, MsgReceiver, PeerStream, close_code,
+    Error, Fingerprint, Host, HostSession, Identity, MsgReceiver, PAIR_TOKEN_TTL, PeerStream,
+    close_code,
 };
 
 /// A control reply that cannot be queued in this time means the client stopped reading its
@@ -53,7 +60,7 @@ const CLOSE_WAIT: Duration = Duration::from_millis(500);
 /// Lowest refresh the engine streams at; protocol validation caps the top.
 const MIN_REFRESH_MHZ: u32 = 10_000;
 
-fn log(args: fmt::Arguments<'_>) {
+pub(crate) fn log(args: fmt::Arguments<'_>) {
     // Cold path only: session start/end and refused connections, never per frame.
     eprintln!("vetro-engine: {args}");
 }
@@ -81,12 +88,43 @@ impl Stream {
 
 /// The bound endpoint plus everything a session needs.
 pub struct Engine {
-    host: Arc<Host>,
-    fingerprint: Fingerprint,
+    shared: Arc<Shared>,
     clock: Clock,
     cfg: Config,
     telemetry: Telemetry,
+    /// The other end of `Shared::kick`; moved into the session loop by [`Engine::run`].
+    kick: Option<mpsc::Receiver<()>>,
 }
+
+/// What the session loop and the tray ([`Control`]) share. Nothing here is touched per frame.
+struct Shared {
+    host: Host,
+    fingerprint: Fingerprint,
+    bind: SocketAddr,
+    paired_file: Option<PathBuf>,
+    /// Read when a stream starts; `settings.set` changes it.
+    bitrate_kbps: AtomicU32,
+    /// What the tray sees. The session loop never polls it.
+    status: watch::Sender<Status>,
+    /// Unpair's wake-up for the session loop: capacity 1, filled with `try_send` (a full
+    /// channel already holds a wake-up). The loop polls the receiver up to once per pass, frame
+    /// passes included; with nothing queued that poll reads the queue and registers on an
+    /// atomic waker, so it takes no lock (section 10). Taking a wake-up (once per unpair) locks the channel's
+    /// own semaphore, which `try_send` never locks. The loop does not wait on `status`: a
+    /// pending `watch` `changed()` locks the waiter list the tray's subscribers share on every
+    /// poll.
+    kick: mpsc::Sender<()>,
+    /// Bumped whenever a pairing window opens or closes, so the expiry timer of an older
+    /// window does nothing.
+    pairing_gen: AtomicU64,
+    /// One `paired.json` writer at a time, each writing the current list.
+    save: Mutex<()>,
+}
+
+/// The tray's handle on a running engine (ARCHITECTURE section 5.6). Cheap to clone; every
+/// call is cold-path and never waits on the session loop.
+#[derive(Clone)]
+pub struct Control(Arc<Shared>);
 
 enum End {
     Replaced(Box<HostSession>),
@@ -95,71 +133,102 @@ enum End {
 }
 
 impl Engine {
-    /// Binds `cfg.bind` with `identity` and opens the telemetry file. Call inside a tokio
-    /// runtime.
+    /// Binds `cfg.bind` with `identity`, trusting the devices stored in `cfg.paired_file`, and
+    /// opens the telemetry file. Call inside a tokio runtime.
     pub fn bind(cfg: &Config, identity: &Identity) -> Result<Self, Error> {
+        let paired = match &cfg.paired_file {
+            Some(p) => paired::load(p)?,
+            None => Vec::new(),
+        };
         let telemetry = match &cfg.telemetry_out {
             Some(path) => Telemetry::to_file(path)?,
             None => Telemetry::disabled(),
         };
-        // shortcut: pairings live in memory only; M1-12 persists `Host::paired()` after every
-        // pairing and passes the stored list here.
-        let host = Host::bind(cfg.bind, identity, [])?;
+        let host = Host::bind(cfg.bind, identity, paired)?;
+        let bind = host.local_addr()?;
+        let fingerprint = identity.fingerprint();
+        let status = Status {
+            ipc_version: vetro_ipc::IPC_VERSION,
+            engine_version: env!("CARGO_PKG_VERSION").into(),
+            host_fingerprint: fingerprint.to_string(),
+            listen: bind.to_string(),
+            pairing: false,
+            session: None,
+            devices: devices(&host.paired()),
+        };
+        let (kick, kick_rx) = mpsc::channel(1);
         Ok(Self {
-            host: Arc::new(host),
-            fingerprint: identity.fingerprint(),
+            shared: Arc::new(Shared {
+                host,
+                fingerprint,
+                bind,
+                paired_file: cfg.paired_file.clone(),
+                bitrate_kbps: AtomicU32::new(cfg.bitrate_kbps),
+                status: watch::Sender::new(status),
+                kick,
+                pairing_gen: AtomicU64::new(0),
+                save: Mutex::new(()),
+            }),
             clock: Clock::new(),
             cfg: cfg.clone(),
             telemetry,
+            kick: Some(kick_rx),
         })
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr, Error> {
-        self.host.local_addr()
+        Ok(self.shared.bind)
     }
 
     pub fn fingerprint(&self) -> Fingerprint {
-        self.fingerprint
+        self.shared.fingerprint
+    }
+
+    /// The handle the tray IPC serves.
+    pub fn control(&self) -> Control {
+        Control(self.shared.clone())
     }
 
     /// Opens a pairing window (5 minutes, one use).
     pub fn start_pairing(&self) -> Result<PairToken, Error> {
-        self.host.start_pairing()
+        self.shared.start_pairing()
     }
 
     /// The pairing QR's content (ARCHITECTURE section 8), token as 32 lowercase hex digits.
     /// `a=` is the `--bind` address, or for a wildcard bind the first suitable LAN IPv4
     /// address ([`discovery::suitable`]); with none the call fails.
-    /// shortcut: one address; listing every interface address comes with the tray QR (M1-12).
+    /// shortcut: one address; listing every interface address is left to the tray half of
+    /// M1-12.
     pub fn pair_uri(&self, token: &PairToken) -> Result<String, Error> {
-        let addr = self.local_addr()?;
-        let ip = discovery::pair_ip(addr, &discovery::lan_ipv4s()).ok_or_else(|| {
-            Error::Io(std::io::Error::new(
-                std::io::ErrorKind::AddrNotAvailable,
-                "no LAN IPv4 address for the pairing URI: join a network or pass --bind <LAN IP>:47800",
-            ))
-        })?;
-        let t: String = token.0.iter().map(|b| format!("{b:02x}")).collect();
-        Ok(format!(
-            "vetro://pair?fp={}&t={t}&a={ip}&p={}",
-            self.fingerprint,
-            addr.port()
-        ))
+        self.shared.pair_uri(token)
     }
 
     /// Serves sessions until `shutdown` resolves, then closes the endpoint and flushes
     /// telemetry.
-    pub async fn run(self, shutdown: impl Future<Output = ()>) -> Result<(), Error> {
+    pub async fn run(mut self, shutdown: impl Future<Output = ()>) -> Result<(), Error> {
+        let mut kick = self.kick.take().expect("`run` consumes self");
         let advertiser = self.advertise();
         let (tx, mut sessions) = mpsc::channel::<HostSession>(1);
-        let host = self.host.clone();
+        let shared = self.shared.clone();
         let acceptor = tokio::spawn(async move {
-            while let Some(connecting) = host.accept().await {
+            while let Some(connecting) = shared.host.accept().await {
                 let tx = tx.clone();
+                let shared = shared.clone();
                 // Own task per setup, so a slow peer holds up nobody (transport docs).
                 tokio::spawn(async move {
                     match connecting.establish().await {
                         Ok(s) => {
+                            // Saved here, not in the session task, so the disk write never
+                            // delays a running stream.
+                            if s.newly_paired {
+                                if let Err(e) = shared.persist().await {
+                                    log(format_args!(
+                                        "pairing not saved, it lasts until the engine stops: {e}"
+                                    ));
+                                }
+                                // The token is used up.
+                                shared.close_pairing();
+                            }
                             let _ = tx.send(s).await;
                         }
                         Err(e) => log(format_args!("connection not set up: {e}")),
@@ -179,7 +248,7 @@ impl Engine {
                 },
             };
             match self
-                .serve(session, session_no, &mut sessions, &mut shutdown)
+                .serve(session, session_no, &mut sessions, &mut kick, &mut shutdown)
                 .await
             {
                 End::Replaced(s) => next = Some(*s),
@@ -194,8 +263,8 @@ impl Engine {
             // waits on a thread: not on an async worker.
             let _ = tokio::task::spawn_blocking(move || drop(a)).await;
         }
-        self.host.close();
-        let _ = tokio::time::timeout(CLOSE_WAIT, self.host.wait_idle()).await;
+        self.shared.host.close();
+        let _ = tokio::time::timeout(CLOSE_WAIT, self.shared.host.wait_idle()).await;
         let dropped = self.telemetry.dropped();
         if dropped > 0 {
             log(format_args!("{dropped} telemetry records dropped"));
@@ -217,7 +286,7 @@ impl Engine {
             ));
             return None;
         }
-        match discovery::Advertiser::start(&addrs, bound.port(), self.fingerprint) {
+        match discovery::Advertiser::start(&addrs, bound.port(), self.shared.fingerprint) {
             Ok(a) => {
                 log(format_args!("advertising _vetro._udp on {addrs:?}"));
                 Some(a)
@@ -234,6 +303,7 @@ impl Engine {
         mut s: HostSession,
         session_no: u32,
         sessions: &mut mpsc::Receiver<HostSession>,
+        kick: &mut mpsc::Receiver<()>,
         shutdown: &mut Pin<&mut F>,
     ) -> End {
         log(format_args!(
@@ -245,6 +315,17 @@ impl Engine {
                 ""
             }
         ));
+        let shared = &self.shared;
+        // Checked here, for an unpair before this session was handed over, and on every unpair
+        // wake-up below; `Control::unpair` revokes before it sends the wake-up, so no unpair
+        // falls between the two.
+        if !shared.is_paired(&s.peer) {
+            s.close(close_code::NOT_PAIRED);
+            log(format_args!("session with {} refused: unpaired", s.peer));
+            return End::Closed;
+        }
+        let peer = s.peer.to_string();
+        shared.publish(|st| st.session = Some(peer));
         let streams = s.stream_acceptor();
         let mut accepted = 0;
         let mut input = None;
@@ -258,6 +339,9 @@ impl Engine {
                 Some(newer) = sessions.recv() => {
                     break (End::Replaced(Box::new(newer)), close_code::NORMAL, "replaced by a newer session".into());
                 }
+                Some(()) = kick.recv() => if !shared.is_paired(&s.peer) {
+                    break (End::Closed, close_code::NOT_PAIRED, "unpaired".into());
+                },
                 msg = s.control_rx.recv() => match msg {
                     Ok(Some(m)) => match self.on_control(&mut s, m, &mut stream).await {
                         Ok(true) => {}
@@ -305,6 +389,7 @@ impl Engine {
             }
         };
         s.close(code);
+        shared.publish(|st| st.session = None);
         drop(streams);
         // Joining the source thread blocks up to `source::MAX_BLOCK`: not on an async worker.
         let _ = tokio::task::spawn_blocking(move || drop(stream)).await;
@@ -363,7 +448,9 @@ impl Engine {
         // The host's list is known only by opening encoders: candidates are the client's
         // profiles at this mode, best first (ADR-0005).
         let candidates = backend::candidates(None, &caps.codecs, d.width, d.height, d.refresh_mhz);
-        let (pattern, kbps) = (self.cfg.pattern, self.cfg.bitrate_kbps);
+        // The cap the tray can set (`settings.set`), read once per stream.
+        let kbps = self.shared.bitrate_kbps.load(Ordering::Relaxed);
+        let pattern = self.cfg.pattern;
         let (w, h, hz) = (d.width, d.height, d.refresh_mhz);
         // Opening a hardware encoder takes a few hundred ms: off the async workers.
         let (source, profile, live_retarget) =
@@ -433,6 +520,150 @@ impl Engine {
         };
         pump.mailbox.recycle(frame.data);
         out
+    }
+}
+
+impl Shared {
+    fn start_pairing(self: &Arc<Self>) -> Result<PairToken, Error> {
+        let token = self.host.start_pairing()?;
+        let generation = self.pairing_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        self.publish(|st| st.pairing = true);
+        let weak: Weak<Self> = Arc::downgrade(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(PAIR_TOKEN_TTL).await;
+            if let Some(s) = weak.upgrade()
+                && s.pairing_gen.load(Ordering::Relaxed) == generation
+            {
+                s.publish(|st| st.pairing = false);
+            }
+        });
+        Ok(token)
+    }
+
+    /// The window closed (stopped, or its token used): only the status changes.
+    fn close_pairing(&self) {
+        self.pairing_gen.fetch_add(1, Ordering::Relaxed);
+        self.publish(|st| st.pairing = false);
+    }
+
+    fn pair_uri(&self, token: &PairToken) -> Result<String, Error> {
+        let addr = self.bind;
+        let ip = discovery::pair_ip(addr, &discovery::lan_ipv4s()).ok_or_else(|| {
+            Error::Io(std::io::Error::new(
+                std::io::ErrorKind::AddrNotAvailable,
+                "no LAN IPv4 address for the pairing URI: join a network or pass --bind <LAN IP>:47800",
+            ))
+        })?;
+        let t: String = token.0.iter().map(|b| format!("{b:02x}")).collect();
+        Ok(format!(
+            "vetro://pair?fp={}&t={t}&a={ip}&p={}",
+            self.fingerprint,
+            addr.port()
+        ))
+    }
+
+    fn is_paired(&self, fp: &Fingerprint) -> bool {
+        self.host.paired().contains(fp)
+    }
+
+    /// Changes the status, refreshes its device list and wakes every subscriber.
+    fn publish(&self, f: impl FnOnce(&mut Status)) {
+        let list = devices(&self.host.paired());
+        self.status.send_modify(|st| {
+            f(st);
+            st.devices = list;
+        });
+    }
+
+    /// Writes the current paired list to `paired.json` (none configured: nothing to do). The
+    /// write, fsync and rename run on the blocking pool, never on an async worker.
+    async fn persist(self: &Arc<Self>) -> Result<(), Error> {
+        if self.paired_file.is_none() {
+            return Ok(());
+        }
+        let me = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _one_writer = me
+                .save
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let path = me.paired_file.as_deref().expect("checked above");
+            paired::save(path, &me.host.paired())
+        })
+        .await
+        .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+        .map_err(Error::Io)
+    }
+}
+
+fn devices(paired: &[Fingerprint]) -> Vec<Device> {
+    let mut list: Vec<Device> = paired
+        .iter()
+        .map(|f| Device {
+            fingerprint: f.to_string(),
+        })
+        .collect();
+    list.sort_by(|a, b| a.fingerprint.cmp(&b.fingerprint));
+    list
+}
+
+impl Control {
+    pub fn status(&self) -> Status {
+        self.0.status.borrow().clone()
+    }
+
+    /// Status changes from now on; the current value counts as seen.
+    pub fn subscribe(&self) -> watch::Receiver<Status> {
+        self.0.status.subscribe()
+    }
+
+    /// Opens a pairing window and returns the QR content. Without a LAN address for the URI
+    /// the window is closed again and the call fails.
+    pub fn start_pairing(&self) -> Result<PairingStarted, Error> {
+        let token = self.0.start_pairing()?;
+        match self.0.pair_uri(&token) {
+            Ok(uri) => Ok(PairingStarted {
+                uri,
+                expires_in_s: PAIR_TOKEN_TTL.as_secs(),
+            }),
+            Err(e) => {
+                self.stop_pairing();
+                Err(e)
+            }
+        }
+    }
+
+    pub fn stop_pairing(&self) {
+        self.0.host.stop_pairing();
+        self.0.close_pairing();
+    }
+
+    /// Forgets `fp`, closes its running session (close code 2) and saves the list. Returns
+    /// whether it was paired. On a save error the device stays revoked until the engine stops
+    /// and the error is returned, since the file still lists it.
+    pub async fn unpair(&self, fp: &Fingerprint) -> Result<bool, Error> {
+        // Revoked and published before the save, so the session closes without waiting on it.
+        let removed = self.0.host.unpair(fp);
+        self.0.publish(|_| {});
+        // After the revoke, so the loop's check sees it. The loop closes the session if its peer
+        // is `fp`; on `Full` a wake-up the loop has not taken yet will run that check.
+        let _ = self.0.kick.try_send(());
+        if removed {
+            self.0.persist().await?;
+        }
+        Ok(removed)
+    }
+
+    pub fn settings(&self) -> Settings {
+        Settings {
+            bind: self.0.bind.to_string(),
+            bitrate_kbps: self.0.bitrate_kbps.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Range-checked by the IPC parser; applies from the next stream.
+    pub fn set_bitrate(&self, kbps: u32) {
+        self.0.bitrate_kbps.store(kbps, Ordering::Relaxed);
     }
 }
 

@@ -106,9 +106,13 @@ struct Shared {
     bitrate_kbps: AtomicU32,
     /// What the tray sees. The session loop never polls it.
     status: watch::Sender<Status>,
-    /// Unpair's wake-up for the session loop (capacity 1, `try_send`, a full channel already
-    /// holds a wake-up). A bounded mpsc receiver waits on an atomic waker, so polling it every
-    /// frame takes no lock shared with the tray (section 10), unlike a `watch` receiver.
+    /// Unpair's wake-up for the session loop: capacity 1, filled with `try_send` (a full
+    /// channel already holds a wake-up). The loop polls the receiver up to once per pass, frame
+    /// passes included; with nothing queued that poll reads the queue and registers on an
+    /// atomic waker, so it takes no lock (section 10). Taking a wake-up (once per unpair) locks the channel's
+    /// own semaphore, which `try_send` never locks. The loop does not wait on `status`: a
+    /// pending `watch` `changed()` locks the waiter list the tray's subscribers share on every
+    /// poll.
     kick: mpsc::Sender<()>,
     /// Bumped whenever a pairing window opens or closes, so the expiry timer of an older
     /// window does nothing.
@@ -202,7 +206,7 @@ impl Engine {
     /// Serves sessions until `shutdown` resolves, then closes the endpoint and flushes
     /// telemetry.
     pub async fn run(mut self, shutdown: impl Future<Output = ()>) -> Result<(), Error> {
-        let mut kick = self.kick.take().expect("run is called once");
+        let mut kick = self.kick.take().expect("`run` consumes self");
         let advertiser = self.advertise();
         let (tx, mut sessions) = mpsc::channel::<HostSession>(1);
         let shared = self.shared.clone();
@@ -312,8 +316,9 @@ impl Engine {
             }
         ));
         let shared = &self.shared;
-        // Checked here and on every unpair kick, so an unpair that came before this session
-        // was handed over (or while it was set up) still refuses it.
+        // Checked here, for an unpair before this session was handed over, and on every unpair
+        // wake-up below; `Control::unpair` revokes before it sends the wake-up, so no unpair
+        // falls between the two.
         if !shared.is_paired(&s.peer) {
             s.close(close_code::NOT_PAIRED);
             log(format_args!("session with {} refused: unpaired", s.peer));
@@ -640,7 +645,8 @@ impl Control {
         // Revoked and published before the save, so the session closes without waiting on it.
         let removed = self.0.host.unpair(fp);
         self.0.publish(|_| {});
-        // Wakes the session loop, which closes a session with `fp`. Full: a wake-up is pending.
+        // After the revoke, so the loop's check sees it. The loop closes the session if its peer
+        // is `fp`; on `Full` a wake-up the loop has not taken yet will run that check.
         let _ = self.0.kick.try_send(());
         if removed {
             self.0.persist().await?;

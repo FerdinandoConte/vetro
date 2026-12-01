@@ -1,5 +1,6 @@
 //! The tray contract against a real engine: status, settings, errors, pairing through the
-//! tray, `paired.json` across a restart, unpair closing the running session, and streaming
+//! tray, `paired.json` across a restart, unpair closing the running session (and only that
+//! device's), and streaming
 //! that goes on when the tray disconnects. On Windows the tray talks over the real named pipe
 //! (`ipc::serve_pipe`, `pipe::connect`); elsewhere over an in-memory stream.
 
@@ -430,6 +431,61 @@ async fn tray_pairs_persists_unpairs_and_never_stops_the_stream() {
     assert_eq!(r["removed"], false);
     e.stop().await;
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The session loop's unpair wake-up: unpairing another device leaves the live stream running,
+/// unpairing the streaming device closes its session with code 2 at once. The transport only
+/// revokes trust, so without the wake-up that session would never end.
+#[tokio::test(flavor = "multi_thread")]
+async fn unpair_while_streaming_closes_only_that_devices_session_promptly() {
+    let e = start("kick", None);
+    let mut t = e.tray().await;
+
+    // Two tablets paired through the tray; the second session replaces the first.
+    let mut tablets = Vec::new();
+    for _ in 0..2 {
+        let id = Identity::generate().unwrap();
+        let tablet = Client::bind("127.0.0.1:0".parse().unwrap(), &id).unwrap();
+        let p = t.call(Request::PairingStart).await.unwrap();
+        let token = PairToken(unhex(uri_param(p["uri"].as_str().unwrap(), "t")));
+        let mut c = tablet
+            .connect(e.engine_addr, e.engine_fp, Some(token))
+            .await
+            .unwrap();
+        stream_frames(&mut c, 5, true).await;
+        tablets.push((unhex::<32>(&id.fingerprint().to_string()), tablet, c));
+    }
+    let [(first, _, a), (second, _, b)] = &mut tablets[..] else {
+        unreachable!()
+    };
+    assert_eq!(close_code(a).await, 0, "replaced by the second tablet");
+
+    // A wake-up for another device: the live session checks its peer and keeps streaming.
+    let r = t
+        .call(Request::DevicesUnpair {
+            fingerprint: *first,
+        })
+        .await
+        .unwrap();
+    assert_eq!(r["removed"], true);
+    stream_frames(b, 30, false).await;
+
+    // Its own device: closed while frames are flowing, well within the bound.
+    let asked = std::time::Instant::now();
+    let r = t
+        .call(Request::DevicesUnpair {
+            fingerprint: *second,
+        })
+        .await
+        .unwrap();
+    assert_eq!(r["removed"], true);
+    assert_eq!(close_code(b).await, 2, "closed with not-paired");
+    let took = asked.elapsed();
+    assert!(
+        took < Duration::from_secs(2),
+        "session ended after {took:?}"
+    );
+    e.stop().await;
 }
 
 /// `ipc::MAX_CLIENTS` trays at once: one more is closed on connect, and a freed slot is

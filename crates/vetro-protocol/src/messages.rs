@@ -493,12 +493,17 @@ pub struct ClientFrameTimes {
     pub fec_recovered: u16,
 }
 
+/// How often the client sends [`LinkFeedback`] (ARCHITECTURE section 7). The host's rate
+/// control is tuned for it (`vetro_encode::rate`).
+pub const LINK_FEEDBACK_INTERVAL_US: u32 = 100_000;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(proptest_derive::Arbitrary))]
 pub struct LinkFeedback {
     /// Length of the reporting interval.
     pub interval_us: u32,
-    /// Change of one-way delay over the interval; positive = queues are building.
+    /// Change of one-way delay over the interval; positive = queues are building. The
+    /// estimator is in ARCHITECTURE section 7.
     pub delay_gradient_us: i32,
     /// Fragment loss before FEC, per mille (0..=1000).
     #[cfg_attr(test, proptest(strategy = "0u16..=1001"))]

@@ -10,9 +10,9 @@
 //! Session flow (section 7): the client's `Capabilities` (with its display mode) starts the
 //! stream: the engine negotiates the codec (AV1 > HEVC > H.264), answers `Configure` and starts
 //! the source; the client's `LinkFeedback` drives the encoder bitrate and the FEC share
-//! (`vetro_encode::rate`); `KeyframeRequest` forces the
-//! next frame to be a keyframe; `ClockSyncRequest` is answered on the host clock that also
-//! stamps every frame. Every client stream is read for the whole session (section 8, flow
+//! (`vetro_encode::rate`), and a client that stops reporting gets a back-off;
+//! `KeyframeRequest` forces the next frame to be a keyframe; `ClockSyncRequest` is answered
+//! on the host clock that also stamps every frame. Every client stream is read for the whole session (section 8, flow
 //! control). A newly established session replaces the running one (fresh beats complete).
 #![forbid(unsafe_code)]
 
@@ -35,7 +35,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
-use telemetry::{FrameRecord, Telemetry};
+use telemetry::{FrameRecord, Record, Telemetry};
 use tokio::sync::{mpsc, watch};
 use vetro_encode::backend;
 use vetro_encode::rate::RateController;
@@ -363,13 +363,21 @@ impl Engine {
                 m = next_msg(&mut input) => if let Err(e) = m {
                     break (End::Closed, close_code::PROTOCOL_ERROR, e.to_string());
                 },
-                // Client frame times wait for the HIL harness (M1-11); link reports drive
-                // rate control.
+                // Link reports drive rate control; everything the client reports also goes to
+                // the JSONL for the HIL harness (M1-11).
                 m = next_msg(&mut client_telemetry) => match m {
                     Ok(Some(TelemetryMessage::LinkFeedback(fb))) => {
+                        let host_us = self.clock.now_us();
                         if let Some(st) = &mut stream {
-                            st.on_feedback(&fb, self.clock.now_us());
+                            st.on_feedback(&fb, host_us);
                         }
+                        self.telemetry.record(Record::Link { session: session_no, host_us, fb });
+                    }
+                    Ok(Some(TelemetryMessage::ClientFrame(t))) => {
+                        self.telemetry.record(Record::Client { session: session_no, t });
+                    }
+                    Ok(Some(TelemetryMessage::ClockSample(s))) => {
+                        self.telemetry.record(Record::Clock { session: session_no, s });
                     }
                     Ok(_) => {}
                     Err(e) => break (End::Closed, close_code::PROTOCOL_ERROR, e.to_string()),
@@ -493,9 +501,13 @@ impl Engine {
             Ok(datagrams) => {
                 stream.sent_bytes += frame.data.len() as u64;
                 stream.rate.set_live(frame.meta.bitrate_kbps, send_us);
-                // shortcut: host frame times go to the JSONL only; sending them on the
-                // telemetry stream (`TelemetryMessage::HostFrame`) would put an awaited stream
-                // write in this loop, so it waits for the HIL harness (M1-11).
+                // A client that stopped reporting gets a back-off (section 7).
+                if let Some(kbps) = stream.rate.on_silence(send_us) {
+                    pump.set_bitrate(kbps);
+                }
+                // Host frame times go to the JSONL only (the HIL harness reads them there);
+                // sending them on the telemetry stream (`TelemetryMessage::HostFrame`) would put
+                // an awaited stream write in this loop.
                 self.telemetry.record(FrameRecord {
                     session,
                     frame_id: frame.info.frame_id,

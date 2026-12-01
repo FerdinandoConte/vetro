@@ -1,4 +1,6 @@
-//! Per-frame host telemetry as JSON lines (ARCHITECTURE sections 10 and 11).
+//! Telemetry as JSON lines (ARCHITECTURE sections 10 and 11): per sent frame on the host, and
+//! what the client reports on its telemetry stream (its frame times, clock samples and link
+//! reports), so one file holds a whole HIL run (`tools/hil`).
 //!
 //! The session loop hands each record to a bounded channel with `try_send` (never blocks, never
 //! allocates); a cold thread formats and writes it. A full channel drops the record and counts
@@ -11,9 +13,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel};
 use std::thread::JoinHandle;
 use std::time::Duration;
+use vetro_protocol::messages::{ClientFrameTimes, ClockSample, LinkFeedback};
 
-/// Records buffered between the frame path and the writer: about 8 s at 120 fps, far more than
-/// one poll interval.
+/// Records buffered between the frame path and the writer: about 4 s at 120 fps with a client
+/// frame record next to every host one, far more than one poll interval.
 const RING: usize = 1024;
 /// How often the writer drains the channel.
 const POLL: Duration = Duration::from_millis(10);
@@ -61,9 +64,73 @@ impl FrameRecord {
     }
 }
 
+/// One JSONL line. Client times are in the client clock of that session; `tools/hil` aligns them
+/// with the clock samples.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Record {
+    Host(FrameRecord),
+    Client {
+        session: u32,
+        t: ClientFrameTimes,
+    },
+    Clock {
+        session: u32,
+        s: ClockSample,
+    },
+    /// `host_us`: when the report arrived (host clock).
+    Link {
+        session: u32,
+        host_us: u64,
+        fb: LinkFeedback,
+    },
+}
+
+impl From<FrameRecord> for Record {
+    fn from(r: FrameRecord) -> Self {
+        Self::Host(r)
+    }
+}
+
+impl Record {
+    /// One JSON object and a newline; numbers and bools only, nothing needs escaping.
+    pub fn write_jsonl(&self, w: &mut impl Write) -> io::Result<()> {
+        match self {
+            Self::Host(r) => r.write_jsonl(w),
+            Self::Client { session, t } => writeln!(
+                w,
+                r#"{{"type":"client_frame","session":{session},"frame_id":{},"received_us":{},"decode_in_us":{},"decode_out_us":{},"rendered_us":{},"fec_recovered":{}}}"#,
+                t.frame_id,
+                t.received_us,
+                t.decode_in_us,
+                t.decode_out_us,
+                t.rendered_us,
+                t.fec_recovered,
+            ),
+            Self::Clock { session, s } => writeln!(
+                w,
+                r#"{{"type":"clock_sample","session":{session},"client_us":{},"offset_us":{},"rtt_us":{}}}"#,
+                s.client_us, s.offset_us, s.rtt_us,
+            ),
+            Self::Link {
+                session,
+                host_us,
+                fb,
+            } => writeln!(
+                w,
+                r#"{{"type":"link_feedback","session":{session},"host_us":{host_us},"interval_us":{},"delay_gradient_us":{},"loss_permille":{},"received_kbps":{},"frames_lost":{}}}"#,
+                fb.interval_us,
+                fb.delay_gradient_us,
+                fb.loss_permille,
+                fb.received_kbps,
+                fb.frames_lost,
+            ),
+        }
+    }
+}
+
 /// The JSONL sink; [`Telemetry::disabled`] when no `--telemetry-out` was given.
 pub struct Telemetry {
-    tx: Option<SyncSender<FrameRecord>>,
+    tx: Option<SyncSender<Record>>,
     writer: Option<JoinHandle<io::Result<()>>>,
     dropped: AtomicU64,
 }
@@ -92,9 +159,9 @@ impl Telemetry {
     }
 
     /// Never blocks, never allocates, takes no lock (the writer polls, see [`write_all`]).
-    pub fn record(&self, r: FrameRecord) {
+    pub fn record(&self, r: impl Into<Record>) {
         if let Some(tx) = &self.tx
-            && let Err(TrySendError::Full(_)) = tx.try_send(r)
+            && let Err(TrySendError::Full(_)) = tx.try_send(r.into())
         {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
@@ -119,7 +186,7 @@ impl Telemetry {
 /// Writes records until every sender is gone, flushing after each poll so the file is readable
 /// while the engine runs. The writer polls instead of parking in `recv`: with no parked
 /// receiver, the frame path's `try_send` takes no lock and makes no wake-up syscall.
-fn write_all(rx: &Receiver<FrameRecord>, mut w: impl Write) -> io::Result<()> {
+fn write_all(rx: &Receiver<Record>, mut w: impl Write) -> io::Result<()> {
     loop {
         std::thread::sleep(POLL);
         loop {
@@ -178,6 +245,55 @@ mod tests {
         assert_eq!(s.matches('\n').count(), 1);
         assert!(s.contains("\"capture_us\":18446744073709551615,"));
         assert!(s.contains("\"keyframe\":false,"));
+    }
+
+    #[test]
+    fn client_records_are_one_json_line_each() {
+        let recs = [
+            Record::Client {
+                session: 1,
+                t: ClientFrameTimes {
+                    frame_id: 7,
+                    received_us: 10,
+                    decode_in_us: 11,
+                    decode_out_us: 12,
+                    rendered_us: 13,
+                    fec_recovered: 2,
+                },
+            },
+            Record::Clock {
+                session: 1,
+                s: ClockSample {
+                    client_us: 5,
+                    offset_us: -4_000_000_000,
+                    rtt_us: 900,
+                },
+            },
+            Record::Link {
+                session: 1,
+                host_us: 99,
+                fb: LinkFeedback {
+                    interval_us: 100_000,
+                    delay_gradient_us: -3,
+                    loss_permille: 1000,
+                    received_kbps: 8_000,
+                    frames_lost: 1,
+                },
+            },
+        ];
+        let mut out = Vec::new();
+        for r in &recs {
+            r.write_jsonl(&mut out).unwrap();
+        }
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "{\"type\":\"client_frame\",\"session\":1,\"frame_id\":7,\"received_us\":10,\
+             \"decode_in_us\":11,\"decode_out_us\":12,\"rendered_us\":13,\"fec_recovered\":2}\n\
+             {\"type\":\"clock_sample\",\"session\":1,\"client_us\":5,\"offset_us\":-4000000000,\
+             \"rtt_us\":900}\n\
+             {\"type\":\"link_feedback\",\"session\":1,\"host_us\":99,\"interval_us\":100000,\
+             \"delay_gradient_us\":-3,\"loss_permille\":1000,\"received_kbps\":8000,\"frames_lost\":1}\n"
+        );
     }
 
     #[test]

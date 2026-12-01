@@ -20,7 +20,9 @@ pub struct Version {
 }
 
 /// The version this build speaks. One major version is supported at a time until v1.0.
-pub const PROTOCOL_VERSION: Version = Version { major: 1, minor: 0 };
+///
+/// Minors: 1 adds `TelemetryMessage::ClockSample` (M1-11).
+pub const PROTOCOL_VERSION: Version = Version { major: 1, minor: 1 };
 
 /// QUIC ALPN for [`PROTOCOL_VERSION`].
 pub const ALPN: &[u8] = b"vetro/1";

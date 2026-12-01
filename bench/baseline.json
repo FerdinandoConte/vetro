@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "about": "HIL performance baseline (ARCHITECTURE section 11, ADR-0012). Per transport: the run it came from and p50/p95/p99 per stage in ms. null means unmeasured: that stage is never gated. Written only by `tools/hil/run-hil.ps1 -UpdateBaseline` from a valid run, then merged by PR. Stage meanings and the schema: tools/hil/README.md.",
+  "usb": {
+    "run": null,
+    "stages": {
+      "capture": null,
+      "encode": null,
+      "send": null,
+      "transport": null,
+      "client_queue": null,
+      "decode": null,
+      "present": null,
+      "total": null
+    }
+  },
+  "wifi": {
+    "run": null,
+    "stages": {
+      "capture": null,
+      "encode": null,
+      "send": null,
+      "transport": null,
+      "client_queue": null,
+      "decode": null,
+      "present": null,
+      "total": null
+    }
+  }
+}

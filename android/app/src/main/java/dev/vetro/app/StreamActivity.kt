@@ -41,6 +41,7 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var store: HostStore
     private lateinit var host: PairedHost
     private var token: ByteArray? = null // first connection only; dropped once the pairing is confirmed
+    private var addressChecked = false
     private var handle = 0L
     private var hudVisible = true
     private var vsyncCount = 0
@@ -196,13 +197,16 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
         handle = 0L
     }
 
-    /** Persist the host only once the host confirmed the pairing, never before. */
+    /**
+     * Persist the host only once the pinned connection proved it (`nativePaired`), never before:
+     * a first pairing, or a stored host that answered at a new address (see [Discovery.shouldSave]).
+     */
     private fun savePairing() {
-        if (token != null && VetroCore.nativePaired(handle)) {
-            store.save(host)
-            token = null
-            intent.removeExtra(EXTRA_TOKEN)
-        }
+        if (addressChecked || !VetroCore.nativePaired(handle)) return
+        addressChecked = true // decide once per activity
+        if (Discovery.shouldSave(token, host, store.all())) store.save(host)
+        token = null
+        intent.removeExtra(EXTRA_TOKEN)
     }
 
     private fun refresh() {
@@ -212,6 +216,7 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
             VetroCore.STATE_STREAMING -> "Streaming"
             VetroCore.STATE_ENDED -> "The session ended."
             VetroCore.STATE_NOT_PAIRED -> "Not paired: the code was wrong, used or expired. Go back and pair again."
+            VetroCore.STATE_HOST_ERROR -> "PC error: the PC could not keep encoding the video. Go back and connect again."
             else -> "Connection failed. Check the Wi-Fi, the address and that the PC engine is running."
         }
         showHud()
@@ -219,7 +224,7 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
 
     private fun showHud() {
         // Problems stay on screen even with the HUD switched off.
-        val problem = message.startsWith("Not paired") || message.startsWith("Connection failed") || message.startsWith("Invalid")
+        val problem = message.startsWith("Not paired") || message.startsWith("PC error") || message.startsWith("Connection failed") || message.startsWith("Invalid")
         hud.visibility = if (hudVisible || problem) View.VISIBLE else View.GONE
         val rate = display?.refreshRate?.roundToInt() ?: 0
         hud.text = "$message\npanel $rate Hz, vsync $vsyncFps/s"

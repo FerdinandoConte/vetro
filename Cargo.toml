@@ -8,6 +8,7 @@ members = [
     "crates/vetro-client",
     "crates/vetro-ipc",
     "apps/tray",
+    "tools/hil",
 ]
 # The cargo-fuzz crate needs nightly, so it is its own workspace.
 exclude = ["crates/vetro-protocol/fuzz"]

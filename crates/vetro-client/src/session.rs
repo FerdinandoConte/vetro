@@ -1,12 +1,14 @@
 //! One client session: connect, `Capabilities`, wait for `Configure`, then receive, reassemble
-//! and decode video, request keyframes on loss, keep the clock aligned and report telemetry
-//! (ARCHITECTURE sections 6.2, 7, 11).
+//! and decode video, request keyframes on loss, keep the clock aligned, report telemetry and
+//! send `LinkFeedback` every 100 ms for the host's rate control (ARCHITECTURE sections 6.2, 7,
+//! 11).
 //!
 //! Everything runs in one task. Stream writes go through small bounded queues to writer futures,
 //! so a stalled stream never holds up the datagram path (section 10).
 
 use crate::clock::{CLOCK_SYNC_INTERVAL, Clock, ClockSync};
 use crate::decoder::{Decoder, DecoderError, DecoderEvent, DecoderEvents};
+use crate::feedback::{self, LinkMeter};
 use crate::telemetry::{FrameTimes, Stats};
 use std::future::Future;
 use std::net::SocketAddr;
@@ -15,8 +17,8 @@ use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
 use vetro_protocol::datagram::{Datagram, FragmentHeader, FrameFlags, FrameInfo, decode_datagram};
 use vetro_protocol::messages::{
-    ByeReason, Capabilities, CodecSupport, Configure, ControlMessage, Display, KeyframeRequest,
-    MAX_CODECS, PairToken, Profile, StreamMessage, TelemetryMessage,
+    ByeReason, Capabilities, ClockSample, CodecSupport, Configure, ControlMessage, Display,
+    KeyframeRequest, MAX_CODECS, PairToken, Profile, StreamMessage, TelemetryMessage,
 };
 use vetro_protocol::{PushOutcome, Reassembler, ReassemblerConfig};
 use vetro_transport::{Client, ClientLink, MsgSender, close_code};
@@ -51,6 +53,9 @@ pub enum Error {
     /// which happens when two devices race for one token (the host checks it again at the end
     /// of its setup).
     NotPaired,
+    /// The host closed with code 4: it cannot go on streaming (its encoder kept failing, e.g.
+    /// after a GPU reset). Reconnecting may succeed.
+    HostError,
     Transport(vetro_transport::Error),
     Decoder(DecoderError),
     /// The host broke the protocol; the client closes with code 1.
@@ -61,6 +66,7 @@ impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::NotPaired => f.write_str("pairing refused by the host"),
+            Self::HostError => f.write_str("the host cannot go on streaming"),
             Self::Transport(e) => e.fmt(f),
             Self::Decoder(e) => e.fmt(f),
             Self::Protocol(s) => write!(f, "protocol violation: {s}"),
@@ -74,6 +80,7 @@ impl From<vetro_transport::Error> for Error {
     fn from(e: vetro_transport::Error) -> Self {
         match e {
             vetro_transport::Error::NotPaired => Self::NotPaired,
+            vetro_transport::Error::HostError => Self::HostError,
             e => Self::Transport(e),
         }
     }
@@ -110,6 +117,8 @@ pub async fn run<D: Decoder>(
         () = &mut stop => return Ok(End::Stopped),
     };
     let link = session.link();
+    // `ClockSample` is minor 1: an older host would close the telemetry stream on it.
+    let send_clock_samples = session.version.minor >= 1;
     let vetro_transport::ClientSession {
         control_tx,
         mut control_rx,
@@ -144,6 +153,8 @@ pub async fn run<D: Decoder>(
         sync_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         // Replaced by one frame interval on `Configure`.
         let mut expire_tick = tokio::time::interval(Duration::from_secs(1));
+        let mut feedback_tick = tokio::time::interval(feedback::INTERVAL);
+        feedback_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let request = |id: u32| {
             let msg = ControlMessage::KeyframeRequest(KeyframeRequest { lost_frame_id: id });
             let sent = ctl.try_send(msg).is_ok();
@@ -160,7 +171,8 @@ pub async fn run<D: Decoder>(
                 msg = control_rx.recv() => match msg? {
                     Some(ControlMessage::Configure(c)) => {
                         decoder.configure(&c, events.clone()).map_err(Error::Decoder)?;
-                        let mut v = Video::new(&c);
+                        let mut v = Video::new(&c, clock.now_us());
+                        feedback_tick.reset();
                         expire_tick = tokio::time::interval(Duration::from_micros(v.keys.interval_us));
                         expire_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
                         if let Some(id) = early.take() {
@@ -171,8 +183,13 @@ pub async fn run<D: Decoder>(
                         stats.set_streaming();
                     }
                     Some(ControlMessage::ClockSyncResponse(r)) => {
-                        if let Some(e) = sync.on_response(&r, clock.now_us()) {
+                        let now_us = clock.now_us();
+                        if let Some(e) = sync.on_response(&r, now_us) {
                             stats.set_clock(e);
+                            if send_clock_samples && let Some(s) = sync.newest() {
+                                let s = ClockSample { client_us: now_us, offset_us: s.offset_us, rtt_us: s.rtt_us };
+                                let _ = tel.try_send(TelemetryMessage::ClockSample(s));
+                            }
                         }
                     }
                     Some(ControlMessage::Bye(b)) => return Ok(End::Bye(b.reason)),
@@ -188,10 +205,15 @@ pub async fn run<D: Decoder>(
                             Some(v) => {
                                 let received_us = clock.now_us();
                                 let mut completed = None;
-                                match v.reassembler.push(received_us, &header, payload) {
+                                let pushed = v.reassembler.push(received_us, &header, payload);
+                                if pushed.is_ok() {
+                                    v.meter.fragment(&header, payload.len());
+                                }
+                                match pushed {
                                     Ok(PushOutcome::Complete(frame)) => {
                                         stats.frame_complete(frame.fec_recovered);
                                         let info = frame.info;
+                                        v.meter.frame(received_us, info.capture_ts_us);
                                         completed = Some(info);
                                         let decode_in_us = clock.now_us();
                                         if decoder.decode(&info, frame.data).map_err(Error::Decoder)? {
@@ -229,6 +251,13 @@ pub async fn run<D: Decoder>(
                         v.reassembler.expire(now_us);
                         v.keys.observe(&v.reassembler, None, stats);
                         v.keys.flush(now_us, rtt_us(), &request);
+                    }
+                }
+                _ = feedback_tick.tick() => {
+                    if let Some(v) = &mut video {
+                        let fb = v.meter.report(clock.now_us(), v.reassembler.lost_frames());
+                        // Dropped when the queue is full; the host backs off if reports stop.
+                        let _ = tel.try_send(TelemetryMessage::LinkFeedback(fb));
                     }
                 }
                 _ = sync_tick.tick() => {
@@ -309,14 +338,16 @@ fn on_event(
 struct Video {
     reassembler: Reassembler,
     keys: Keys,
+    meter: LinkMeter,
 }
 
 impl Video {
-    fn new(c: &Configure) -> Self {
+    fn new(c: &Configure, now_us: u64) -> Self {
         let cfg = ReassemblerConfig::for_refresh(c.refresh_mhz);
         Self {
             keys: Keys::new(cfg.frame_timeout_us.max(1)),
             reassembler: Reassembler::new(cfg),
+            meter: LinkMeter::new(now_us),
         }
     }
 }

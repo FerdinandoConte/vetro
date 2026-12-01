@@ -245,7 +245,14 @@ async fn gpu_bars_stream_real_hevc_and_follow_rate_control() {
     for _ in 0..3 {
         e.feedback(8_000, 1_500).await;
     }
-    let later = e.frames(120, Duration::from_secs(3), true).await;
+    // Then calm reports at least every 200 ms, as a live client keeps sending even while the
+    // replacement encoder opens: 500 ms of silence would back off further.
+    let mut later = Vec::new();
+    let until = Instant::now() + Duration::from_secs(5);
+    while later.len() < 120 && Instant::now() < until {
+        later.extend(e.frames(10, Duration::from_millis(200), true).await);
+        e.feedback(0, 1_275).await;
+    }
     assert!(
         later.iter().any(|f| f.1),
         "the retargeted encoder starts with an IDR"
@@ -253,7 +260,10 @@ async fn gpu_bars_stream_real_hevc_and_follow_rate_control() {
     e.stop().await;
 
     let text = std::fs::read_to_string(&tele).unwrap();
-    let lines: Vec<&str> = text.lines().collect();
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains("\"host_frame\""))
+        .collect();
     let rates: Vec<u64> = lines.iter().map(|l| field(l, "bitrate_kbps")).collect();
     assert_eq!(rates[0], u64::from(CAP));
     assert_eq!(
@@ -312,7 +322,11 @@ async fn bench_host_stages() {
         e.stop().await;
         let text = std::fs::read_to_string(&tele).unwrap();
         // The first second warms up (encoder open, first IDR).
-        let lines: Vec<&str> = text.lines().skip(hz as usize).collect();
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("\"host_frame\""))
+            .skip(hz as usize)
+            .collect();
         let col = |a: &str, b: &str| -> Vec<u64> {
             lines.iter().map(|l| field(l, b) - field(l, a)).collect()
         };

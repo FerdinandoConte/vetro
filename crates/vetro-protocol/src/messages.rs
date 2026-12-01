@@ -456,6 +456,9 @@ pub enum TelemetryMessage {
     ClientFrame(ClientFrameTimes),
     /// Tag 2. Client → host: link report for delay-based rate control.
     LinkFeedback(LinkFeedback),
+    /// Tag 3, minor 1. Client → host: one accepted clock-sync sample, for the HIL harness
+    /// (ARCHITECTURE section 11), sent once per accepted `ClockSyncResponse`.
+    ClockSample(ClockSample),
 }
 
 impl sealed::Sealed for TelemetryMessage {}
@@ -493,12 +496,28 @@ pub struct ClientFrameTimes {
     pub fec_recovered: u16,
 }
 
+/// One clock-sync sample as the client computed it: `host_us ≈ client_us + offset_us`, off by at
+/// most `rtt_us / 2`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(proptest_derive::Arbitrary))]
+pub struct ClockSample {
+    /// When the response arrived (client clock, the clock of `ClientFrameTimes`).
+    pub client_us: u64,
+    pub offset_us: i64,
+    pub rtt_us: u64,
+}
+
+/// How often the client sends [`LinkFeedback`] (ARCHITECTURE section 7). The host's rate
+/// control is tuned for it (`vetro_encode::rate`).
+pub const LINK_FEEDBACK_INTERVAL_US: u32 = 100_000;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(proptest_derive::Arbitrary))]
 pub struct LinkFeedback {
     /// Length of the reporting interval.
     pub interval_us: u32,
-    /// Change of one-way delay over the interval; positive = queues are building.
+    /// Change of one-way delay over the interval; positive = queues are building. The
+    /// estimator is in ARCHITECTURE section 7.
     pub delay_gradient_us: i32,
     /// Fragment loss before FEC, per mille (0..=1000).
     #[cfg_attr(test, proptest(strategy = "0u16..=1001"))]
@@ -603,6 +622,11 @@ mod tests {
                 loss_permille: 0,
                 received_kbps: 0,
                 frames_lost: 0,
+            }),
+            TelemetryMessage::ClockSample(ClockSample {
+                client_us: 0,
+                offset_us: 0,
+                rtt_us: 0,
             }),
         ];
         for (tag, msg) in telemetry.iter().enumerate() {

@@ -1,0 +1,19 @@
+[package]
+name = "vetro-hil"
+description = "HIL harness analysis: telemetry JSONL to per-stage percentiles, the performance gate and a Markdown summary"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.145"
+
+[dev-dependencies]
+proptest = { version = "1.11.0", default-features = false, features = ["std"] }
+# Round-trip tests against the real JSONL writer.
+vetro-engine = { path = "../../crates/vetro-engine" }
+vetro-protocol = { path = "../../crates/vetro-protocol" }

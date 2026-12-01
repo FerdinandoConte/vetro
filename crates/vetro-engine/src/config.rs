@@ -17,7 +17,7 @@ pub const DEFAULT_BITRATE_KBPS: u32 = 50_000;
 
 pub const USAGE: &str = "\
 usage: vetro-engine --no-vdd [--test-pattern moving-bars|gpu-bars] [--bind <addr:port>]
-                    [--telemetry-out <file.jsonl>] [--pair]
+                    [--telemetry-out <file.jsonl>] [--pair] [--pipe <name>]
 
   --no-vdd                  synthetic source, no virtual display driver (required until M1-8)
   --test-pattern <name>     moving-bars (default): opaque frames, no codec
@@ -26,10 +26,12 @@ usage: vetro-engine --no-vdd [--test-pattern moving-bars|gpu-bars] [--bind <addr
   --bind <addr:port>        listening address (default 0.0.0.0:47800)
   --telemetry-out <file>    write one JSON line per sent frame (host clock, microseconds)
   --pair                    open a pairing window and print the pairing URI on stdout
-                            (what the tray's QR code will show, M1-12); the address in it is
-                            the --bind address, or the first LAN IPv4 address of this PC
+                            (what the tray's QR code shows); the address in it is the --bind
+                            address, or the first LAN IPv4 address of this PC
+  --pipe <name>             named pipe for the tray (default \\\\.\\pipe\\vetro-engine, Windows)
 
-The engine announces itself on the LAN as _vetro._udp (mDNS) when it has a LAN IPv4 address.";
+The engine announces itself on the LAN as _vetro._udp (mDNS) when it has a LAN IPv4 address,
+and keeps the paired tablets in paired.json next to its identity.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TestPattern {
@@ -44,6 +46,10 @@ pub struct Config {
     pub pattern: TestPattern,
     pub telemetry_out: Option<PathBuf>,
     pub pair: bool,
+    /// The tray's pipe (Windows only); a second engine on the same name refuses to start.
+    pub pipe: String,
+    /// Where paired fingerprints persist; `None` (tests): in memory only.
+    pub paired_file: Option<PathBuf>,
     pub bitrate_kbps: u32,
 }
 
@@ -54,6 +60,8 @@ impl Default for Config {
             pattern: TestPattern::MovingBars,
             telemetry_out: None,
             pair: false,
+            pipe: vetro_ipc::PIPE_NAME.into(),
+            paired_file: None,
             bitrate_kbps: DEFAULT_BITRATE_KBPS,
         }
     }
@@ -93,6 +101,14 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Config>,
                     .ok_or_else(|| format!("--bind: {v:?} is not an addr:port"))?;
             }
             "--telemetry-out" => cfg.telemetry_out = Some(value(flag)?.into()),
+            "--pipe" => {
+                let v = value(flag)?;
+                cfg.pipe = v
+                    .to_str()
+                    .filter(|s| s.starts_with(r"\\.\pipe\") && s.len() > 9 && s.len() <= 256)
+                    .ok_or_else(|| format!(r"--pipe: {v:?} is not \\.\pipe\<name>"))?
+                    .into();
+            }
             _ => return Err(format!("unknown argument {flag:?}")),
         }
     }
@@ -100,6 +116,11 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Config>,
         return Err("the virtual display arrives in M1-8; pass --no-vdd".into());
     }
     Ok(Some(cfg))
+}
+
+/// The paired devices file, next to the identity (same per-user directory and rules).
+pub fn paired_path(env: impl Fn(&str) -> Option<OsString>) -> Result<PathBuf, String> {
+    Ok(identity_path(env)?.with_file_name("paired.json"))
 }
 
 /// Where the host identity (certificate + unencrypted private key) lives.
@@ -142,10 +163,11 @@ mod tests {
     #[test]
     fn every_flag_is_read() {
         let cfg = parse(args(
-            "--pair --bind 127.0.0.1:0 --telemetry-out t.jsonl --no-vdd",
+            r"--pair --bind 127.0.0.1:0 --telemetry-out t.jsonl --no-vdd --pipe \\.\pipe\x",
         ))
         .unwrap()
         .unwrap();
+        assert_eq!(cfg.pipe, r"\\.\pipe\x");
         assert_eq!(cfg.bind, "127.0.0.1:0".parse().unwrap());
         assert_eq!(cfg.telemetry_out.as_deref(), Some(Path::new("t.jsonl")));
         assert!(cfg.pair);
@@ -173,6 +195,10 @@ mod tests {
             "--no-vdd --bind 1.2.3.4",
             "--no-vdd --telemetry-out",
             "--no-vdd --fast",
+            "--no-vdd --pipe",
+            "--no-vdd --pipe vetro",
+            r"--no-vdd --pipe \\.\pipe\",
+            r"--no-vdd --pipe \\server\pipe\vetro",
             "--no-vdd extra",
         ] {
             assert!(parse(args(bad)).is_err(), "{bad:?} must be rejected");
@@ -200,6 +226,10 @@ mod tests {
             Path::new(base).join("vetro").join("identity.bin")
         };
         assert_eq!(identity_path(env).unwrap(), expected);
+        assert_eq!(
+            paired_path(env).unwrap(),
+            expected.with_file_name("paired.json")
+        );
     }
 
     #[test]

@@ -986,6 +986,7 @@ version = "1.54.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b52fd3255258d26fac7264ab5a76b53c13367136dc011d3d6ad4f8ed070396a3"
 dependencies = [
+ "bytes",
  "libc",
  "mio",
  "pin-project-lite",
@@ -1051,6 +1052,7 @@ dependencies = [
  "libc",
  "mdns-sd",
  "ndk-sys",
+ "proptest",
  "quinn",
  "tokio",
  "vetro-protocol",
@@ -1072,10 +1074,14 @@ version = "0.0.0"
 dependencies = [
  "if-addrs",
  "mdns-sd",
+ "proptest",
  "quinn",
+ "serde",
+ "serde_json",
  "tokio",
  "vetro-client",
  "vetro-encode",
+ "vetro-ipc",
  "vetro-protocol",
  "vetro-transport",
 ]
@@ -1089,6 +1095,17 @@ dependencies = [
  "serde_json",
  "vetro-engine",
  "vetro-protocol",
+]
+
+[[package]]
+name = "vetro-ipc"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

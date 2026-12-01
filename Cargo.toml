@@ -6,9 +6,10 @@ members = [
     "crates/vetro-encode",
     "crates/vetro-engine",
     "crates/vetro-client",
+    "crates/vetro-ipc",
     "tools/hil",
 ]
-# apps/tray (Tauri 2) joins the workspace in M1-12.
+# apps/tray (Tauri 2) joins the workspace with the tray half of M1-12.
 # The cargo-fuzz crate needs nightly, so it is its own workspace.
 exclude = ["crates/vetro-protocol/fuzz"]
 

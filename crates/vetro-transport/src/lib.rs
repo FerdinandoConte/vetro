@@ -69,6 +69,9 @@ pub enum Error {
     Handshake(quinn::ConnectionError),
     /// The host refused a provisional pairing: missing, wrong, expired or reused token.
     NotPaired,
+    /// The host closed with [`close_code::HOST_ERROR`]: it cannot go on streaming (its encoder
+    /// kept failing). Reconnecting may succeed.
+    HostError,
     VersionMismatch(VersionMismatch),
     /// The connection ended after setup.
     Connection(quinn::ConnectionError),
@@ -94,6 +97,7 @@ impl core::fmt::Display for Error {
             Self::Identity(s) => f.write_str(s),
             Self::Handshake(e) => write!(f, "handshake rejected: {e}"),
             Self::NotPaired => f.write_str("device is not paired"),
+            Self::HostError => f.write_str("the host cannot go on streaming"),
             Self::VersionMismatch(e) => e.fmt(f),
             Self::Connection(e) => write!(f, "connection: {e}"),
             Self::Stream(s) => write!(f, "stream: {s}"),
@@ -150,7 +154,8 @@ impl From<quinn::SendDatagramError> for Error {
 }
 
 /// Classifies a connection end: a TLS alert (QUIC crypto error 0x100–0x1ff) from either side is
-/// a rejected handshake, our own `NOT_PAIRED` code is a refused pairing.
+/// a rejected handshake, our own `NOT_PAIRED` code is a refused pairing and `HOST_ERROR` a host
+/// that cannot stream.
 impl From<quinn::ConnectionError> for Error {
     fn from(e: quinn::ConnectionError) -> Self {
         use quinn::ConnectionError as C;
@@ -162,6 +167,11 @@ impl From<quinn::ConnectionError> for Error {
                 if c.error_code == quinn::VarInt::from_u32(close_code::NOT_PAIRED) =>
             {
                 Self::NotPaired
+            }
+            C::ApplicationClosed(c)
+                if c.error_code == quinn::VarInt::from_u32(close_code::HOST_ERROR) =>
+            {
+                Self::HostError
             }
             _ => Self::Connection(e),
         }

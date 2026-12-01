@@ -15,8 +15,8 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 use vetro_protocol::messages::{ClientFrameTimes, ClockSample, LinkFeedback};
 
-/// Records buffered between the frame path and the writer: about 8 s at 120 fps, far more than
-/// one poll interval.
+/// Records buffered between the frame path and the writer: about 4 s at 120 fps with a client
+/// frame record next to every host one, far more than one poll interval.
 const RING: usize = 1024;
 /// How often the writer drains the channel.
 const POLL: Duration = Duration::from_millis(10);

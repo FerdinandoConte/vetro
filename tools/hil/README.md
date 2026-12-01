@@ -26,7 +26,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\hil\run-hil.ps1 -Trans
 | `-Seconds <n>` | Measured time after the tablet connects (default 60; the first 2 s are warm-up). |
 | `-WaitIdleMinutes <n>` | How long to wait for `bench_ok` before measuring anyway as NOISY (default 30). |
 | `-Bind <ip:port>` | Engine address, e.g. the USB tethering adapter's IPv4 with port 47800. |
-| `-Apk <file>` | Install this APK (e.g. the CI artifact) instead of building one. |
 | `-SkipBuild` | Use the binaries already in `target/`. |
 | `-UpdateBaseline` | Write this run's percentiles into `bench/baseline.json` (valid runs only); merge by PR. |
 
@@ -49,7 +48,7 @@ Every run (physical steps):
    unlocked, on the same Wi-Fi as the PC (network profile Private) for `-Transport wifi`.
 2. PC on the charger. Start the command, then **do not touch the PC**: the run is valid only after
    10 minutes without input, on AC power and with CPU under 20 %. The tablet may be touched.
-3. When the PC beeps three times, tap **Pair** on the tablet (the pairing code is already in the
+3. When the PC beeps three times, unlock the tablet (the driver wakes its screen) and tap **Pair** (the pairing code is already in the
    field; it is valid 5 minutes). Leave the tablet on the stream until the command ends.
 
 Close any running `vetro-engine` (or the tray's engine) first: the run starts its own on port
@@ -79,14 +78,14 @@ is corrected; its error is at most min RTT / 2. The summary also reports:
 - **clock sync**: drift (ppm) and the error of the client's live estimate (minimum-RTT sample of
   the last 8, up to 8 s old) against the fit, versus the < 0.5 ms USB target;
 - **queueing**: transport minus its fastest frame, an upper bound of the host send-queue delay;
-- **keyframes**: per minute, bitrate changes per minute (each one an IDR on QSV), keyframe size,
+- **keyframes** (after the warm-up, so not the opening IDR): per minute, bitrate changes per minute (each one an IDR on QSV), keyframe size,
   transport of keyframes versus other frames;
 - **rate control**: cap, settled bitrate (median of the second half) against the cap and against
   the highest rate the client reported receiving, cuts, loss;
 - **ADR-0006 exit check**: `loopback_bench` (`crates/vetro-transport/examples`) runs QUIC and then
   raw UDP with the same fragments on the PC and, cross-compiled, on the tablet; the sum of the two
   p99 differences must be ≤ 1 ms. Each loopback pays send and receive on one device, so the sum
-  over-counts the real path.
+  over-counts the real path: over the limit means a cross-device probe comes before the exit plan.
 
 **Gate** (ADR-0012): a stage fails when its p99 is worse than the baseline's by more than 10 % or by
 more than 1 ms; a stage with a baseline that has no value in this run fails too. Stages whose

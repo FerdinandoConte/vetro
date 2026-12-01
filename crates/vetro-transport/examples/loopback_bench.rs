@@ -58,6 +58,18 @@ fn take(r: &mut Reassembler, lat: &mut Vec<u64>, dgram: &[u8], frames: u32) -> b
     false
 }
 
+/// The one pacing loop of both modes: frame `n` is sent at `start + n × interval`, on a plain
+/// thread. (A tokio interval on Windows wakes on the ~15.6 ms timer tick, so two frames would go
+/// out back to back in the QUIC mode only and bias the comparison.)
+fn paced(frames: u32, mut send: impl FnMut(u32)) {
+    let start = Instant::now();
+    for frame_id in 0..frames {
+        let due = start + FRAME_INTERVAL * frame_id;
+        std::thread::sleep(due.saturating_duration_since(Instant::now()));
+        send(frame_id);
+    }
+}
+
 fn info(frame_id: u32) -> FrameInfo {
     FrameInfo {
         frame_id,
@@ -93,18 +105,22 @@ async fn quic(frames: u32, bytes: usize, fec: u8) -> (Run, usize) {
         (lat, reassembler.lost_frames())
     });
 
-    let frame = vec![0x5au8; bytes];
-    let mut fragmenter = Fragmenter::new();
-    let mut tick = tokio::time::interval(FRAME_INTERVAL);
-    let mut send_errors = 0;
-    for frame_id in 0..frames {
-        tick.tick().await;
-        // E.g. the path MTU shrank mid-frame: the frame is lost, the session goes on.
-        if let Err(e) = h.send_frame(&mut fragmenter, info(frame_id), &frame, fec) {
-            send_errors += 1;
-            eprintln!("frame {frame_id} not sent: {e}");
-        }
-    }
+    // `send_frame` only queues into quinn, so it runs on the same blocking pacing loop as UDP.
+    let (h, send_errors) = tokio::task::spawn_blocking(move || {
+        let frame = vec![0x5au8; bytes];
+        let mut fragmenter = Fragmenter::new();
+        let mut send_errors = 0;
+        paced(frames, |frame_id| {
+            // E.g. the path MTU shrank mid-frame: the frame is lost, the session goes on.
+            if let Err(e) = h.send_frame(&mut fragmenter, info(frame_id), &frame, fec) {
+                send_errors += 1;
+                eprintln!("frame {frame_id} not sent: {e}");
+            }
+        });
+        (h, send_errors)
+    })
+    .await
+    .unwrap();
     let size = h.max_datagram_size().unwrap_or(1200);
     let (lat, lost) = rx.await.unwrap();
     (
@@ -141,10 +157,7 @@ fn udp(frames: u32, bytes: usize, fec: u8, size: usize) -> Run {
     let frame = vec![0x5au8; bytes];
     let mut fragmenter = Fragmenter::new();
     let mut send_errors = 0;
-    let start = Instant::now();
-    for frame_id in 0..frames {
-        let due = start + FRAME_INTERVAL * frame_id;
-        std::thread::sleep(due.saturating_duration_since(Instant::now()));
+    paced(frames, |frame_id| {
         let chunks = fragmenter
             .fragment(info(frame_id), &frame, size, fec)
             .unwrap();
@@ -153,7 +166,7 @@ fn udp(frames: u32, bytes: usize, fec: u8, size: usize) -> Run {
                 send_errors += 1;
             }
         }
-    }
+    });
     let (lat, lost) = receiver.join().unwrap();
     Run {
         lat,

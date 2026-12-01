@@ -137,7 +137,7 @@ Lasciare il tablet collegato vuol dire "sì, puoi provare". Se non lo colleghi, 
 2. Collega il **tablet** con il cavo USB, schermo acceso e sbloccato, sullo stesso Wi-Fi del PC. Il **PC** in carica. Se il motore di Vetro è già acceso, chiudilo (Ctrl+C nella sua finestra): la prova ne avvia uno suo.
 3. Avvia: `powershell -NoProfile -ExecutionPolicy Bypass -File tools\hil\run-hil.ps1 -Transport wifi -Issue 14`
 4. **Da quel momento non toccare il PC** (né mouse né tastiera): la misura vale solo dopo 10 minuti di PC fermo. Il tablet puoi toccarlo.
-5. Quando il PC fa **tre bip**, sul tablet tocca **Pair**. Lascia il tablet sullo stream finché il comando non finisce (qualche minuto).
+5. Quando il PC fa **tre bip**, **sblocca il tablet** (lo schermo si accende da solo) e tocca **Pair**. Lascia il tablet sullo stream finché il comando non finisce (qualche minuto).
 6. Il riassunto finisce da solo sulla issue della tappa. Se il comando scrive "PROBLEMA", copia a Claude la riga.
 
 Se il PC non resta fermo abbastanza, la misura viene segnata **NOISY**: non è un errore, solo non conta per il controllo.

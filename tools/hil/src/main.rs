@@ -122,7 +122,9 @@ fn run(a: Args) -> Result<bool, String> {
     }
     if let Some(p) = &a.write_baseline {
         if !valid {
-            return Err("baseline not written: the run is noisy".into());
+            // Warn and go on: the summary of a noisy run is still worth posting.
+            eprintln!("vetro-hil: baseline not written: the run is noisy");
+            return Ok(verdict != Verdict::Fail);
         }
         let new = analyze::updated_baseline(
             baseline,

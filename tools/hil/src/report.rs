@@ -163,7 +163,7 @@ pub fn render(
     let k = &a.keyframes;
     let _ = writeln!(
         m,
-        "- Queueing delay (transport − fastest frame, upper bound of the host send-queue delay): {} ms\n- Keyframes {} ({:.1}/min), bitrate changes {:.1}/min, keyframe/other size {}\n- Transport of keyframes {} ms, of other frames {} ms\n",
+        "- Queueing delay (transport − fastest frame, upper bound of the host send-queue delay): {} ms\n- After warm-up: keyframes {} ({:.1}/min), bitrate changes {:.1}/min, keyframe/other size {}\n- Transport of keyframes {} ms, of other frames {} ms\n",
         q(&a.queueing),
         k.count,
         k.per_minute,
@@ -215,7 +215,8 @@ pub fn render(
         "- **{}** (sum {} ms, limit {QUIC_BUDGET_MS:.0} ms; conservative, each loopback pays send and receive on one device)",
         match quic.check {
             Check::Pass => "PASS",
-            Check::Fail => "FAIL: ADR-0006 exit plan applies",
+            Check::Fail =>
+                "OVER LIMIT: run a cross-device probe (PC send, tablet receive) before the ADR-0006 exit plan",
             Check::Incomplete => "INCOMPLETE: PC or tablet bench missing",
         },
         f2(quic.total_ms)

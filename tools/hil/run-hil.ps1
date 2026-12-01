@@ -36,8 +36,6 @@ param(
     [ValidateRange(0, 240)][int]$WaitIdleMinutes = 30,
     # Engine listening address ip:port, e.g. the USB tethering adapter's IPv4 with :47800. Default: the engine's own choice.
     [string]$Bind,
-    # Install this APK instead of building one (e.g. the CI artifact).
-    [string]$Apk,
     [switch]$SkipBuild,
     # Store this run's percentiles in bench/baseline.json (valid runs only); merge it by PR.
     [switch]$UpdateBaseline
@@ -124,7 +122,6 @@ if (-not (Test-Path (Join-Path $ffmpeg 'bin'))) {
 }
 $env:FFMPEG_DIR = $ffmpeg
 
-if ($Apk -and -not (Test-Path $Apk)) { Stop-Run 2 "L'APK indicato con -Apk non esiste." }
 if (-not $SkipBuild -and -not (@(& rustup target list --installed) -contains 'aarch64-linux-android')) {
     Stop-Run 3 'Manca il pezzo di Rust per compilare per il tablet. Una volta sola esegui: rustup target add aarch64-linux-android'
 }
@@ -138,14 +135,15 @@ if (-not $SkipBuild) {
     & cargo build --release -j $jobs -p vetro-transport --example loopback_bench; Assert-Native 'La compilazione del banco di prova'
     $jobs = Wait-BuildSlot
     & cargo ndk -t arm64-v8a build --release -j $jobs -p vetro-transport --example loopback_bench; Assert-Native 'La compilazione del banco di prova per il tablet'
-    if (-not $Apk) {
-        $jobs = Wait-BuildSlot
-        & cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build --release -j $jobs -p vetro-client; Assert-Native 'La compilazione della libreria del tablet'
-        $jobs = Wait-BuildSlot
-        & (Join-Path $Repo 'android\gradlew.bat') -p (Join-Path $Repo 'android') assembleDebug --no-daemon "--max-workers=$jobs"; Assert-Native "La compilazione dell'app"
-    }
+    $jobs = Wait-BuildSlot
+    & cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build --release -j $jobs -p vetro-client; Assert-Native 'La compilazione della libreria del tablet'
+    $jobs = Wait-BuildSlot
+    & (Join-Path $Repo 'android\gradlew.bat') -p (Join-Path $Repo 'android') assembleDebug --no-daemon "--max-workers=$jobs"; Assert-Native "La compilazione dell'app"
 }
-if (-not $Apk) { $Apk = $BuiltApk }
+# Builds may have run below normal (owner active); the benches and the engine inherit this
+# process's class, so every run measures at the same, normal priority.
+[System.Diagnostics.Process]::GetCurrentProcess().PriorityClass = 'Normal'
+$Apk = $BuiltApk
 foreach ($f in @($EngineExe, $HilExe, $HostBench, $TabletBench, $Apk)) {
     if (-not (Test-Path $f)) { Stop-Run 3 "Manca $(Split-Path -Leaf $f): rilancia senza -SkipBuild." }
 }
@@ -233,13 +231,16 @@ if (-not $uriTask.Wait(15000) -or $null -eq $uriTask.Result) {
 $uri = $uriTask.Result.Trim()
 # Trust boundary: only the engine's own pairing URI goes to the tablet's shell.
 if ($uri -notmatch '^vetro://pair\?[A-Za-z0-9=&%._:-]+$') { Stop-Engine; Stop-Run 3 'Il motore ha stampato un codice di abbinamento inatteso.' }
+# The screen went off during the idle wait: wake it so the owner only has to unlock.
+Invoke-Quiet { Invoke-Adb shell input keyevent KEYCODE_WAKEUP } | Out-Null
 Invoke-Quiet { Invoke-Adb shell am start -a android.intent.action.VIEW -d "'$uri'" } | Out-Null
 $uri = $null
 Assert-Native "L'apertura di Vetro sul tablet"
 1..3 | ForEach-Object { [console]::Beep(880, 250) }
-Say 'Sul TABLET tocca "Pair" (hai 5 minuti). Poi lascialo acceso sullo stream.'
+Say 'Sblocca il TABLET e tocca "Pair" (hai 5 minuti). Poi lascialo acceso sullo stream.'
 
-$hit = Read-Engine $PairTimeoutSec 'session with'
+# "session with <peer>" or "... (newly paired)"; not "... refused: unpaired".
+$hit = Read-Engine $PairTimeoutSec '^vetro-engine: session with (?!.*(refused|ended))'
 if (-not $hit -or $hit -eq 'ENGINE EXITED') {
     Stop-Engine
     Stop-Run 3 'Il tablet non si e'' collegato entro 5 minuti. Controlla che PC e tablet siano sulla stessa rete (Wi-Fi Privata) e rilancia.'

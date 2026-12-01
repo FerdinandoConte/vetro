@@ -164,6 +164,7 @@ pub struct ClockSummary {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Keyframes {
+    /// After each session's warm-up, so the opening IDR is not counted.
     pub count: usize,
     pub per_minute: f64,
     /// Every change is a new encoder and an IDR on QSV/AMF/MF (ARCHITECTURE section 7).
@@ -234,18 +235,18 @@ pub fn analyze(t: &Telemetry, warmup_us: u64) -> Analysis {
 
     let mut v: [Vec<f64>; 8] = Default::default();
     let (mut t_key, mut t_other) = (Vec::new(), Vec::new());
-    let (mut matched, mut seconds) = (0, 0.0);
+    let (mut matched, mut seconds, mut measured_seconds) = (0, 0.0, 0.0);
     let (mut keyframes, mut changes) = (0, 0);
     let (mut key_bytes, mut other_bytes) = (Vec::new(), Vec::new());
     for (session, frames) in &sessions {
         let first = frames[0].capture_us;
-        seconds += (frames[frames.len() - 1].capture_us - first) as f64 / 1e6;
+        let last = frames[frames.len() - 1].capture_us;
+        seconds += (last - first) as f64 / 1e6;
+        measured_seconds += last.saturating_sub(first.saturating_add(warmup_us)) as f64 / 1e6;
         let fit = fits.get(session);
         for (i, h) in frames.iter().enumerate() {
             let c = clients.get(&(h.session, h.frame_id));
             matched += usize::from(c.is_some());
-            keyframes += usize::from(h.keyframe);
-            changes += usize::from(i > 0 && frames[i - 1].bitrate_kbps != h.bitrate_kbps);
             let bytes = if h.keyframe {
                 &mut key_bytes
             } else {
@@ -255,6 +256,9 @@ pub fn analyze(t: &Telemetry, warmup_us: u64) -> Analysis {
             if h.capture_us < first.saturating_add(warmup_us) {
                 continue;
             }
+            // After the warm-up only: every session opens with an IDR and its first rate decisions.
+            keyframes += usize::from(h.keyframe);
+            changes += usize::from(i > 0 && frames[i - 1].bitrate_kbps != h.bitrate_kbps);
             let us = |x: u64| x as f64;
             v[0].push(ms(us(h.capture_us), us(h.encode_start_us)));
             v[1].push(ms(us(h.encode_start_us), us(h.encode_end_us)));
@@ -288,8 +292,8 @@ pub fn analyze(t: &Telemetry, warmup_us: u64) -> Analysis {
         .map(|m| v[TRANSPORT].iter().map(|x| x - m).collect())
         .unwrap_or_default();
     let per_minute = |n: usize| {
-        if seconds > 0.0 {
-            n as f64 * 60.0 / seconds
+        if measured_seconds > 0.0 {
+            n as f64 * 60.0 / measured_seconds
         } else {
             0.0
         }
@@ -634,10 +638,20 @@ mod tests {
     }
 
     #[test]
-    fn warmup_frames_are_left_out_of_the_stages_only() {
-        let a = analyze(&run(), 2_000_000);
+    fn warmup_frames_are_left_out_of_stages_and_keyframe_rates() {
+        let mut t = run();
+        t.host[500].keyframe = true;
+        let a = analyze(&t, 2_000_000);
         assert_eq!(stage(&a, "capture").n, 800);
-        assert_eq!(a.keyframes.count, 1, "the first IDR still counts");
+        assert_eq!(a.keyframes.count, 1, "the opening IDR is warm-up");
+        assert!(
+            (a.keyframes.per_minute - 60.0 / 7.99).abs() < 1e-9,
+            "per measured minute"
+        );
+        assert!(
+            (a.seconds - 9.99).abs() < 1e-9,
+            "the run length stays whole"
+        );
     }
 
     #[test]

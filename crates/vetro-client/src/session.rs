@@ -15,8 +15,8 @@ use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
 use vetro_protocol::datagram::{Datagram, FragmentHeader, FrameFlags, FrameInfo, decode_datagram};
 use vetro_protocol::messages::{
-    ByeReason, Capabilities, CodecSupport, Configure, ControlMessage, Display, KeyframeRequest,
-    MAX_CODECS, PairToken, Profile, StreamMessage, TelemetryMessage,
+    ByeReason, Capabilities, ClockSample, CodecSupport, Configure, ControlMessage, Display,
+    KeyframeRequest, MAX_CODECS, PairToken, Profile, StreamMessage, TelemetryMessage,
 };
 use vetro_protocol::{PushOutcome, Reassembler, ReassemblerConfig};
 use vetro_transport::{Client, ClientLink, MsgSender, close_code};
@@ -110,6 +110,8 @@ pub async fn run<D: Decoder>(
         () = &mut stop => return Ok(End::Stopped),
     };
     let link = session.link();
+    // `ClockSample` is minor 1: an older host would close the telemetry stream on it.
+    let send_clock_samples = session.version.minor >= 1;
     let vetro_transport::ClientSession {
         control_tx,
         mut control_rx,
@@ -171,8 +173,13 @@ pub async fn run<D: Decoder>(
                         stats.set_streaming();
                     }
                     Some(ControlMessage::ClockSyncResponse(r)) => {
-                        if let Some(e) = sync.on_response(&r, clock.now_us()) {
+                        let now_us = clock.now_us();
+                        if let Some(e) = sync.on_response(&r, now_us) {
                             stats.set_clock(e);
+                            if send_clock_samples && let Some(s) = sync.newest() {
+                                let s = ClockSample { client_us: now_us, offset_us: s.offset_us, rtt_us: s.rtt_us };
+                                let _ = tel.try_send(TelemetryMessage::ClockSample(s));
+                            }
                         }
                     }
                     Some(ControlMessage::Bye(b)) => return Ok(End::Bye(b.reason)),

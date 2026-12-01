@@ -101,6 +101,11 @@ impl ClockSync {
         self.estimate()
     }
 
+    /// The last accepted sample (what the HIL harness replays, `TelemetryMessage::ClockSample`).
+    pub fn newest(&self) -> Option<ClockEstimate> {
+        self.samples[(self.next_sample + WINDOW - 1) % WINDOW]
+    }
+
     /// The minimum-RTT sample of the window, if any sample was accepted.
     pub fn estimate(&self) -> Option<ClockEstimate> {
         self.samples
@@ -165,6 +170,26 @@ mod tests {
                 rtt_us: 400
             }
         );
+    }
+
+    #[test]
+    fn newest_is_the_last_accepted_sample_not_the_estimate() {
+        let mut c = ClockSync::new();
+        assert_eq!(c.newest(), None);
+        exchange(&mut c, 0, 200, 0, 200).unwrap();
+        exchange(&mut c, 1_000_000, 40_000, 0, 200).unwrap();
+        assert_eq!(c.newest().unwrap().rtt_us, 40_200);
+        assert_eq!(c.estimate().unwrap().rtt_us, 400);
+        // A rejected response leaves it unchanged.
+        let req = c.request(2_000_000);
+        let bad = ClockSyncResponse {
+            seq: req.seq.wrapping_add(1),
+            client_send_us: req.client_send_us,
+            host_recv_us: 0,
+            host_send_us: 0,
+        };
+        assert_eq!(c.on_response(&bad, 2_000_100), None);
+        assert_eq!(c.newest().unwrap().rtt_us, 40_200);
     }
 
     #[test]

@@ -456,6 +456,9 @@ pub enum TelemetryMessage {
     ClientFrame(ClientFrameTimes),
     /// Tag 2. Client → host: link report for delay-based rate control.
     LinkFeedback(LinkFeedback),
+    /// Tag 3, minor 1. Client → host: one accepted clock-sync sample, for the HIL harness
+    /// (ARCHITECTURE section 11), sent once per accepted `ClockSyncResponse`.
+    ClockSample(ClockSample),
 }
 
 impl sealed::Sealed for TelemetryMessage {}
@@ -491,6 +494,17 @@ pub struct ClientFrameTimes {
     pub rendered_us: u64,
     /// Fragments rebuilt from parity for this frame.
     pub fec_recovered: u16,
+}
+
+/// One clock-sync sample as the client computed it: `host_us ≈ client_us + offset_us`, off by at
+/// most `rtt_us / 2`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(proptest_derive::Arbitrary))]
+pub struct ClockSample {
+    /// When the response arrived (client clock, the clock of `ClientFrameTimes`).
+    pub client_us: u64,
+    pub offset_us: i64,
+    pub rtt_us: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -603,6 +617,11 @@ mod tests {
                 loss_permille: 0,
                 received_kbps: 0,
                 frames_lost: 0,
+            }),
+            TelemetryMessage::ClockSample(ClockSample {
+                client_us: 0,
+                offset_us: 0,
+                rtt_us: 0,
             }),
         ];
         for (tag, msg) in telemetry.iter().enumerate() {

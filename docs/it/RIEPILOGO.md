@@ -47,7 +47,7 @@ Questo file racconta in parole semplici cosa è stato fatto, cosa manca e cosa s
   - #50, il programma che misura i ritardi in automatico (M1-11): il primo giro ha chiesto 2 correzioni che avrebbero falsato le misure (scritte nella PR), in corso.
 - **Bloccata, serve te:** M1-8 (schermo virtuale). Creare e togliere lo schermo virtuale cambia la configurazione degli schermi, e la cartella `C:\VirtualDisplayDriver` oggi può essere modificata da qualsiasi programma: va protetta con un comando da amministratore. I passi sono nella issue #22.
 - **Nuova issue #52:** piccoli miglioramenti alla regolazione della qualità trovati in revisione (non urgenti).
-- Ogni revisione ha trovato qualcosa di vero (sicurezza dell'abbinamento, test instabili, misure falsate): per questo nessuna PR è entrata al primo giro.
+- Ogni revisione ha trovato qualcosa di vero (sicurezza dell'abbinamento, test instabili, misure falsate): per questo quasi tutte le PR hanno avuto bisogno di almeno un secondo giro.
 
 **Da fare, senza bisogno di te:** finire #49 e #50; poi i seguiti scritti nelle issue #26, #44/#52 e #25.
 

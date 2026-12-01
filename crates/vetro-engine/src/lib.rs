@@ -92,6 +92,8 @@ pub struct Engine {
     clock: Clock,
     cfg: Config,
     telemetry: Telemetry,
+    /// The other end of `Shared::kick`; moved into the session loop by [`Engine::run`].
+    kick: Option<mpsc::Receiver<()>>,
 }
 
 /// What the session loop and the tray ([`Control`]) share. Nothing here is touched per frame.
@@ -102,9 +104,12 @@ struct Shared {
     paired_file: Option<PathBuf>,
     /// Read when a stream starts; `settings.set` changes it.
     bitrate_kbps: AtomicU32,
-    /// What the tray sees. Every change also wakes the session loop, which then checks its
-    /// peer is still paired (that is how unpair closes a running session at once).
+    /// What the tray sees. The session loop never polls it.
     status: watch::Sender<Status>,
+    /// Unpair's wake-up for the session loop (capacity 1, `try_send`, a full channel already
+    /// holds a wake-up). A bounded mpsc receiver waits on an atomic waker, so polling it every
+    /// frame takes no lock shared with the tray (section 10), unlike a `watch` receiver.
+    kick: mpsc::Sender<()>,
     /// Bumped whenever a pairing window opens or closes, so the expiry timer of an older
     /// window does nothing.
     pairing_gen: AtomicU64,
@@ -147,6 +152,7 @@ impl Engine {
             session: None,
             devices: devices(&host.paired()),
         };
+        let (kick, kick_rx) = mpsc::channel(1);
         Ok(Self {
             shared: Arc::new(Shared {
                 host,
@@ -155,12 +161,14 @@ impl Engine {
                 paired_file: cfg.paired_file.clone(),
                 bitrate_kbps: AtomicU32::new(cfg.bitrate_kbps),
                 status: watch::Sender::new(status),
+                kick,
                 pairing_gen: AtomicU64::new(0),
                 save: Mutex::new(()),
             }),
             clock: Clock::new(),
             cfg: cfg.clone(),
             telemetry,
+            kick: Some(kick_rx),
         })
     }
 
@@ -193,7 +201,8 @@ impl Engine {
 
     /// Serves sessions until `shutdown` resolves, then closes the endpoint and flushes
     /// telemetry.
-    pub async fn run(self, shutdown: impl Future<Output = ()>) -> Result<(), Error> {
+    pub async fn run(mut self, shutdown: impl Future<Output = ()>) -> Result<(), Error> {
+        let mut kick = self.kick.take().expect("run is called once");
         let advertiser = self.advertise();
         let (tx, mut sessions) = mpsc::channel::<HostSession>(1);
         let shared = self.shared.clone();
@@ -235,7 +244,7 @@ impl Engine {
                 },
             };
             match self
-                .serve(session, session_no, &mut sessions, &mut shutdown)
+                .serve(session, session_no, &mut sessions, &mut kick, &mut shutdown)
                 .await
             {
                 End::Replaced(s) => next = Some(*s),
@@ -290,6 +299,7 @@ impl Engine {
         mut s: HostSession,
         session_no: u32,
         sessions: &mut mpsc::Receiver<HostSession>,
+        kick: &mut mpsc::Receiver<()>,
         shutdown: &mut Pin<&mut F>,
     ) -> End {
         log(format_args!(
@@ -302,11 +312,8 @@ impl Engine {
             }
         ));
         let shared = &self.shared;
-        // Subscribed before the check below, so an unpair after it still ends the session.
-        // Built once: re-creating `changed()` on every pass would lock tokio's waiter list
-        // (shared with the tray's subscribers) twice per frame (section 10).
-        let gone = unpaired(shared.status.subscribe(), shared, s.peer);
-        tokio::pin!(gone);
+        // Checked here and on every unpair kick, so an unpair that came before this session
+        // was handed over (or while it was set up) still refuses it.
         if !shared.is_paired(&s.peer) {
             s.close(close_code::NOT_PAIRED);
             log(format_args!("session with {} refused: unpaired", s.peer));
@@ -327,7 +334,9 @@ impl Engine {
                 Some(newer) = sessions.recv() => {
                     break (End::Replaced(Box::new(newer)), close_code::NORMAL, "replaced by a newer session".into());
                 }
-                () = &mut gone => break (End::Closed, close_code::NOT_PAIRED, "unpaired".into()),
+                Some(()) = kick.recv() => if !shared.is_paired(&s.peer) {
+                    break (End::Closed, close_code::NOT_PAIRED, "unpaired".into());
+                },
                 msg = s.control_rx.recv() => match msg {
                     Ok(Some(m)) => match self.on_control(&mut s, m, &mut stream).await {
                         Ok(true) => {}
@@ -582,17 +591,6 @@ impl Shared {
     }
 }
 
-/// Resolves once `peer` is no longer paired; checked on every status change (an unpair always
-/// publishes one), never per frame.
-async fn unpaired(mut changes: watch::Receiver<Status>, shared: &Shared, peer: Fingerprint) {
-    while changes.changed().await.is_ok() {
-        if !shared.is_paired(&peer) {
-            return;
-        }
-    }
-    std::future::pending().await
-}
-
 fn devices(paired: &[Fingerprint]) -> Vec<Device> {
     let mut list: Vec<Device> = paired
         .iter()
@@ -641,8 +639,9 @@ impl Control {
     pub async fn unpair(&self, fp: &Fingerprint) -> Result<bool, Error> {
         // Revoked and published before the save, so the session closes without waiting on it.
         let removed = self.0.host.unpair(fp);
-        // Wakes the session loop, which closes a session with `fp`.
         self.0.publish(|_| {});
+        // Wakes the session loop, which closes a session with `fp`. Full: a wake-up is pending.
+        let _ = self.0.kick.try_send(());
         if removed {
             self.0.persist().await?;
         }

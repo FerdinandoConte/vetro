@@ -41,15 +41,12 @@ Questo file racconta in parole semplici cosa è stato fatto, cosa manca e cosa s
 | M1-13 | PC e tablet si trovano da soli sul Wi-Fi (mDNS) | #38 |
 
 ## Cosa è successo stanotte (1 dicembre)
-- **Unite in `main`:** #45 (tray ↔ motore, al terzo giro di revisione: i primi due erano falliti), #47 (informazioni sulla rete dal tablet), #48 e #51 (lista dei PC nell'app).
-- **Pronte ma ancora in revisione:**
-  - #49, la tray (l'icona vicino all'orologio): il primo giro di revisione ha chiesto 5 correzioni piccole (scritte nella PR), in corso;
-  - #50, il programma che misura i ritardi in automatico (M1-11): il primo giro ha chiesto 2 correzioni che avrebbero falsato le misure (scritte nella PR), in corso.
+- **Unite in `main`:** #45 (tray ↔ motore, al terzo giro di revisione: i primi due erano falliti), #47 (informazioni sulla rete dal tablet), #48 e #51 (lista dei PC nell'app), #49 (la tray, l'icona vicino all'orologio) e #50 (il programma che misura i ritardi in automatico, M1-11), entrambe al secondo giro.
 - **Bloccata, serve te:** M1-8 (schermo virtuale). Creare e togliere lo schermo virtuale cambia la configurazione degli schermi, e la cartella `C:\VirtualDisplayDriver` oggi può essere modificata da qualsiasi programma: va protetta con un comando da amministratore. I passi sono nella issue #22.
 - **Nuova issue #52:** piccoli miglioramenti alla regolazione della qualità trovati in revisione (non urgenti).
 - Ogni revisione ha trovato qualcosa di vero (sicurezza dell'abbinamento, test instabili, misure falsate): per questo quasi tutte le PR hanno avuto bisogno di almeno un secondo giro.
 
-**Da fare, senza bisogno di te:** finire #49 e #50; poi i seguiti scritti nelle issue #26, #44/#52 e #25.
+**Da fare, senza bisogno di te:** i seguiti scritti nelle issue #26, #52 e #25.
 
 **Da fare, servi tu o il tablet:** M1-8 (schermo virtuale), poi M1-9 (cattura dello schermo vero), M1-10 (tocco e penna), M1-14 (USB), M1-15 (installer e firma), M1-16 (guida finale).
 
@@ -63,7 +60,8 @@ Questo file racconta in parole semplici cosa è stato fatto, cosa manca e cosa s
    - M0-8: puntare a 2960×1848 a 60 Hz (consiglio: sì);
    - più avanti, prima delle prime misure di riferimento: una regola nuova per decidere quando un peggioramento è "troppo" (una nuova decisione scritta, cioè un ADR; issue #25).
 5. **Approvazione finale di M0**, dopo M0-8.
-6. Facoltativo: `cargo install cargo-deny --locked` per avere anche sul portatile il controllo delle licenze e delle librerie con problemi noti, che oggi gira solo su GitHub.
+6. **Prova della tray:** `powershell -NoProfile -ExecutionPolicy Bypass -File tools\run-tray.ps1`, da una finestra PowerShell aperta nella cartella del progetto (la prima volta compila per qualche minuto); controlla l'icona, il QR e "Confirm unpair".
+7. Facoltativo: `cargo install cargo-deny --locked` per avere anche sul portatile il controllo delle licenze e delle librerie con problemi noti, che oggi gira solo su GitHub.
 
 ## Cose imparate per lavorare bene
 - I comandi lanciati nel tuo terminale aspettano un tuo clic: vanno avviati prima che tu ti allontani.

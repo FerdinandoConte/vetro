@@ -52,8 +52,11 @@ Every run (physical steps):
 3. When the PC beeps three times, tap **Pair** on the tablet (the pairing code is already in the
    field; it is valid 5 minutes). Leave the tablet on the stream until the command ends.
 
-Unattended nightly runs need M1-12 first: until the engine remembers pairings and the app can
-reconnect on its own, every run needs the Pair tap.
+Close any running `vetro-engine` (or the tray's engine) first: the run starts its own on port
+47800 and the tray pipe.
+
+Unattended nightly runs are not possible yet: the engine remembers pairings since M1-12 part A,
+but the app does not reconnect to a paired PC without a tap, so every run needs the Pair tap.
 
 ## What it measures
 

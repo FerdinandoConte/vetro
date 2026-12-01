@@ -219,7 +219,7 @@ function Stop-Engine {
 $uriTask = $engine.StandardOutput.ReadLineAsync()
 if (-not $uriTask.Wait(15000) -or $null -eq $uriTask.Result) {
     Stop-Engine
-    Stop-Run 3 'Il motore non e'' partito: guarda bench\hil\raw\...\engine.log e scrivi a Claude.'
+    Stop-Run 3 'Il motore non e'' partito. Se Vetro e'' gia'' acceso, chiudilo e rilancia; altrimenti guarda engine.log nella cartella della prova e scrivi a Claude.'
 }
 $uri = $uriTask.Result.Trim()
 # Trust boundary: only the engine's own pairing URI goes to the tablet's shell.

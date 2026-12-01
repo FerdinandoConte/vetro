@@ -6,6 +6,8 @@
 //!   telemetry, `LinkFeedback` for the host's rate control), driving any [`Decoder`].
 //! - [`clock`]: the session clock and NTP-style host clock alignment.
 //! - [`discovery`]: mDNS browse for hosts on the LAN (M1-13).
+//! - `browse`: that browse behind opaque handles and one text line per event, for the JNI
+//!   (#43); platform-neutral so x86 tests cover it.
 //! - [`telemetry`]: per-frame stage times and lock-free session counters.
 //! - `android` (Android only): the NDK `AMediaCodec` decoder and the JNI surface for the app.
 //!
@@ -16,6 +18,8 @@
 
 #[cfg(target_os = "android")]
 mod android;
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+mod browse;
 pub mod clock;
 mod decoder;
 pub mod discovery;

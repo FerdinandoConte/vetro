@@ -1,5 +1,6 @@
 //! The JNI surface the Kotlin app calls (M1-6 owns the Kotlin side). Kept to what starting and
 //! stopping a stream needs; input (M1-10) and HUD statistics add their own functions later.
+//! The mDNS browse (`nativeBrowse*`) is in [`browse`].
 //!
 //! ```kotlin
 //! package dev.vetro.app
@@ -44,6 +45,7 @@
 //! The session thread runs a current-thread tokio runtime at `THREAD_PRIORITY_URGENT_DISPLAY`
 //! (ARCHITECTURE section 10): it is the thread that queues every access unit.
 
+mod browse;
 mod codec;
 
 use crate::clock::Clock;

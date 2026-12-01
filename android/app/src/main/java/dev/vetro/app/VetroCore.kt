@@ -35,4 +35,25 @@ object VetroCore {
 
     /** Once per handle, before the surface is destroyed. */
     @JvmStatic external fun nativeStop(handle: Long)
+
+    // mDNS browse (ARCHITECTURE section 6.2, JNI browse). Hold the WifiManager.MulticastLock
+    // from before nativeBrowseStart until after nativeBrowseStop, or nothing is found.
+
+    /** Starts browsing for hosts on its own thread. Returns a handle, or 0 if mDNS could not start. */
+    @JvmStatic external fun nativeBrowseStart(): Long
+
+    /**
+     * Blocks up to [timeoutMs] (negative counts as 0) for the next event; call it off the main
+     * thread. Returns null when nothing happened, else one line for [BrowseEvent.parse]:
+     * [BrowseEvent.Found], [BrowseEvent.Lost], or [BrowseEvent.Ended] once the browse is over
+     * (stopped, unknown handle, or the daemon died): leave the loop then. The same host can be
+     * found again (address change, record refresh); key the list by name.
+     */
+    @JvmStatic external fun nativeBrowseNext(handle: Long, timeoutMs: Int): String?
+
+    /**
+     * Stops the browse and wakes a blocked [nativeBrowseNext], which then returns Ended. Call it
+     * once per handle (picker closed, onPause); a second call, 0 or a stale handle do nothing.
+     */
+    @JvmStatic external fun nativeBrowseStop(handle: Long)
 }

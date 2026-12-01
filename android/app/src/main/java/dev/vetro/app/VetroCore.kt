@@ -52,7 +52,8 @@ object VetroCore {
     @JvmStatic external fun nativeBrowseNext(handle: Long, timeoutMs: Int): String?
 
     /**
-     * Stops the browse and wakes a blocked [nativeBrowseNext], which then returns Ended. Call it
+     * Stops the browse. From then on [nativeBrowseNext] returns Ended, also a call blocked in it
+     * (it wakes up), even if an event was already queued. Call it
      * once per handle (picker closed, onPause); a second call, 0 or a stale handle do nothing.
      */
     @JvmStatic external fun nativeBrowseStop(handle: Long)

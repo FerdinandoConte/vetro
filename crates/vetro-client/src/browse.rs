@@ -67,15 +67,22 @@ pub fn browse_start() -> i64 {
 
 /// Waits up to `timeout_ms` (negative counts as 0) for the next event: its line, `None` on
 /// timeout, [`END`] once the browse is over. Never holds the handle table while waiting, so a
-/// `browse_stop` from another thread wakes it up.
+/// `browse_stop` from another thread wakes it up, and that call already returns [`END`].
 pub fn browse_next(handle: i64, timeout_ms: i32) -> Option<String> {
     let Some(b) = BROWSERS.get(handle) else {
         return Some(END.into());
     };
     let timeout = Duration::from_millis(u64::try_from(timeout_ms).unwrap_or(0));
-    match b.next_event(timeout) {
+    let event = b.next_event(timeout);
+    // Checked after the wait: an event still queued when a stop ran is not reported.
+    let live = BROWSERS.get(handle).is_some() && !b.is_stopped();
+    next_line(event, live)
+}
+
+fn next_line(event: Option<HostEvent>, live: bool) -> Option<String> {
+    match event {
+        _ if !live => Some(END.into()),
         Some(e) => Some(encode(&e)),
-        None if b.is_stopped() => Some(END.into()),
         None => None,
     }
 }
@@ -108,16 +115,19 @@ pub fn encode(e: &HostEvent) -> String {
     }
 }
 
-/// `name` safe to show and to split on: control and bidirectional-override characters become
+/// `name` safe to show and to split on: control, line-separator and bidi characters become
 /// U+FFFD (a forged name must not reorder the text around it), at most [`MAX_NAME_CHARS`].
 /// Found and Lost go through the same function, so their names still match.
 pub fn display_name(name: &str) -> String {
     name.chars()
         .map(|c| match c {
             c if c.is_control() => '\u{FFFD}',
-            '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' => {
-                '\u{FFFD}'
-            }
+            // Bidi marks and overrides, and the line/paragraph separators (not `Cc`).
+            '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}' => '\u{FFFD}',
             c => c,
         })
         .take(MAX_NAME_CHARS)
@@ -161,11 +171,24 @@ mod tests {
     fn names_are_sanitized_and_bounded() {
         assert_eq!(display_name("a\tb\nc\0d"), "a\u{FFFD}b\u{FFFD}c\u{FFFD}d");
         assert_eq!(display_name("pc\u{202E}gnp.exe"), "pc\u{FFFD}gnp.exe");
+        assert_eq!(
+            display_name("a\u{061C}b\u{2028}c\u{2029}d"),
+            "a\u{FFFD}b\u{FFFD}c\u{FFFD}d"
+        );
         assert_eq!(display_name("Écran 🖥"), "Écran 🖥");
         assert_eq!(
             display_name(&"x".repeat(300)).chars().count(),
             MAX_NAME_CHARS
         );
+    }
+
+    #[test]
+    fn a_stopped_browse_reports_the_end_even_with_an_event_queued() {
+        let found = host("pc", vec![Ipv4Addr::LOCALHOST]);
+        assert_eq!(next_line(Some(found.clone()), false).as_deref(), Some(END));
+        assert_eq!(next_line(None, false).as_deref(), Some(END));
+        assert_eq!(next_line(None, true), None);
+        assert_eq!(next_line(Some(found.clone()), true), Some(encode(&found)));
     }
 
     #[test]

@@ -9,7 +9,8 @@
 //!  *  "E" once the browse is over: stopped, unknown handle, or the daemon ended. */
 //! @JvmStatic external fun nativeBrowseNext(handle: Long, timeoutMs: Int): String?
 //!
-//! /** Stops the browse, waking a blocked nativeBrowseNext (it returns "E"). Call once per
+//! /** Stops the browse: from then on nativeBrowseNext returns "E", a blocked call included
+//!  *  (it wakes up), even with an event already queued. Call once per
 //!  *  handle; a second call, 0 or a stale handle do nothing. */
 //! @JvmStatic external fun nativeBrowseStop(handle: Long)
 //! ```

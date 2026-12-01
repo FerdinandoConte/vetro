@@ -17,8 +17,10 @@ sealed interface BrowseEvent {
         /**
          * The stored host this advertisement belongs to, with the address and port it is seen
          * at now (the stored address is kept while it is still advertised); null when no stored
-         * pin matches. Save the result when it differs from the stored one. The fingerprint of
-         * the result is the stored pin, and the TLS handshake still checks it.
+         * pin matches. Connect to the result: its fingerprint is the stored pin, which the TLS
+         * handshake checks. Save it only once [VetroCore.nativePaired] is true for that session:
+         * the address comes from an unauthenticated record, and a forged one must cost one failed
+         * attempt, never the stored address.
          */
         fun refresh(paired: List<PairedHost>): PairedHost? {
             val p = paired.firstOrNull { it.fingerprint.contentEquals(fingerprint) } ?: return null

@@ -33,7 +33,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 use telemetry::{FrameRecord, Record, Telemetry};
 use tokio::sync::{mpsc, watch};
@@ -117,9 +117,17 @@ struct Shared {
     /// Bumped whenever a pairing window opens or closes, so the expiry timer of an older
     /// window does nothing.
     pairing_gen: AtomicU64,
+    /// Held while a window opens or closes by request, so [`Control::release_pairing`]'s
+    /// "is it still mine?" check and its close cannot straddle another window opening.
+    pairing_lock: Mutex<()>,
     /// One `paired.json` writer at a time, each writing the current list.
     save: Mutex<()>,
 }
+
+/// Names one pairing window, so its opener can close that window and no other. Every open or
+/// close of a window bumps a counter that only grows, so a lease never matches a later window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PairingLease(u64);
 
 /// The tray's handle on a running engine (ARCHITECTURE section 5.6). Cheap to clone; every
 /// call is cold-path and never waits on the session loop.
@@ -167,6 +175,7 @@ impl Engine {
                 status: watch::Sender::new(status),
                 kick,
                 pairing_gen: AtomicU64::new(0),
+                pairing_lock: Mutex::new(()),
                 save: Mutex::new(()),
             }),
             clock: Clock::new(),
@@ -191,7 +200,7 @@ impl Engine {
 
     /// Opens a pairing window (5 minutes, one use).
     pub fn start_pairing(&self) -> Result<PairToken, Error> {
-        self.shared.start_pairing()
+        self.shared.start_pairing().map(|(token, _)| token)
     }
 
     /// The pairing QR's content (ARCHITECTURE section 8), token as 32 lowercase hex digits.
@@ -226,8 +235,7 @@ impl Engine {
                                         "pairing not saved, it lasts until the engine stops: {e}"
                                     ));
                                 }
-                                // The token is used up.
-                                shared.close_pairing();
+                                shared.token_used();
                             }
                             let _ = tx.send(s).await;
                         }
@@ -536,23 +544,48 @@ impl Engine {
 }
 
 impl Shared {
-    fn start_pairing(self: &Arc<Self>) -> Result<PairToken, Error> {
+    /// Opens a window; the number identifies it (see [`PairingLease`]).
+    fn start_pairing(self: &Arc<Self>) -> Result<(PairToken, u64), Error> {
+        let _one_change = self
+            .pairing_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let token = self.host.start_pairing()?;
         let generation = self.pairing_gen.fetch_add(1, Ordering::Relaxed) + 1;
         self.publish(|st| st.pairing = true);
         let weak: Weak<Self> = Arc::downgrade(self);
         tokio::spawn(async move {
             tokio::time::sleep(PAIR_TOKEN_TTL).await;
-            if let Some(s) = weak.upgrade()
-                && s.pairing_gen.load(Ordering::Relaxed) == generation
-            {
-                s.publish(|st| st.pairing = false);
+            if let Some(s) = weak.upgrade() {
+                // Under the lock: a window opened between the check and the publish would
+                // otherwise be shown as closed.
+                let _one_change = s
+                    .pairing_lock
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if s.pairing_gen.load(Ordering::Relaxed) == generation {
+                    s.publish(|st| st.pairing = false);
+                }
             }
         });
-        Ok(token)
+        Ok((token, generation))
     }
 
-    /// The window closed (stopped, or its token used): only the status changes.
+    /// A token was redeemed (its device is saved): the window it belonged to is over. A window
+    /// opened since, while the save ran, is a new one and stays; closing it here would leave
+    /// its token live while no owner or UI sees a window.
+    fn token_used(&self) {
+        let _one_change = self
+            .pairing_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !self.host.pairing_open() {
+            self.close_pairing();
+        }
+    }
+
+    /// The window closed (stopped, or its token used): only the status changes. Call with
+    /// `pairing_lock` held.
     fn close_pairing(&self) {
         self.pairing_gen.fetch_add(1, Ordering::Relaxed);
         self.publish(|st| st.pairing = false);
@@ -629,25 +662,38 @@ impl Control {
         self.0.status.subscribe()
     }
 
-    /// Opens a pairing window and returns the QR content. Without a LAN address for the URI
-    /// the window is closed again and the call fails.
-    pub fn start_pairing(&self) -> Result<PairingStarted, Error> {
-        let token = self.0.start_pairing()?;
+    /// Opens a pairing window and returns the QR content, with the lease on that window.
+    /// Without a LAN address for the URI the window is closed again and the call fails.
+    pub(crate) fn start_pairing(&self) -> Result<(PairingStarted, PairingLease), Error> {
+        let (token, generation) = self.0.start_pairing()?;
+        let lease = PairingLease(generation);
         match self.0.pair_uri(&token) {
-            Ok(uri) => Ok(PairingStarted {
-                uri,
-                expires_in_s: PAIR_TOKEN_TTL.as_secs(),
-            }),
+            Ok(uri) => Ok((
+                PairingStarted {
+                    uri,
+                    expires_in_s: PAIR_TOKEN_TTL.as_secs(),
+                },
+                lease,
+            )),
             Err(e) => {
-                self.stop_pairing();
+                self.release_pairing(lease);
                 Err(e)
             }
         }
     }
 
-    pub fn stop_pairing(&self) {
-        self.0.host.stop_pairing();
-        self.0.close_pairing();
+    /// Closes the window `lease` was issued for, only if it is still the open one: a window
+    /// opened since (by another tray or `--pair`), or closed since, is left alone.
+    pub(crate) fn release_pairing(&self, lease: PairingLease) {
+        let _one_change = self
+            .0
+            .pairing_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.0.pairing_gen.load(Ordering::Relaxed) == lease.0 {
+            self.0.host.stop_pairing();
+            self.0.close_pairing();
+        }
     }
 
     /// Forgets `fp`, closes its running session (close code 2) and saves the list. Returns

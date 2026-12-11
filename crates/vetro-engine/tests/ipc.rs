@@ -386,7 +386,9 @@ async fn tray_pairs_persists_unpairs_and_never_stops_the_stream() {
         [peer.as_str()]
     );
 
-    // The tray goes away; the stream does not notice.
+    // The tray quits like the real one: stops a window it shows (none is open by now), then goes
+    // away; the stream does not notice.
+    t.call(Request::PairingStop).await.unwrap();
     drop(t);
     stream_frames(&mut c, 30, false).await;
     e.stop().await;

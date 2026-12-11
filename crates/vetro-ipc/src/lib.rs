@@ -473,6 +473,23 @@ mod tests {
     }
 
     #[test]
+    fn a_server_line_is_valid_up_to_max_message_bytes_newline_included() {
+        let event = r#"{"jsonrpc":"2.0","method":"status","params":{"ipc_version":1,"engine_version":"0","host_fingerprint":"ab","listen":"x","pairing":false,"session":null,"devices":[]}}"#;
+        let padded = |total: usize| {
+            let mut line = event.to_owned();
+            line.push_str(&" ".repeat(total - 1 - event.len()));
+            line.push('\n');
+            assert_eq!(line.len(), total);
+            line
+        };
+        assert!(parse_server_message(padded(MAX_MESSAGE).as_bytes()).is_ok());
+        assert_eq!(
+            parse_server_message(padded(MAX_MESSAGE + 1).as_bytes()),
+            Err("message too large".into())
+        );
+    }
+
+    #[test]
     fn replies_parse_back() {
         let s = Status {
             ipc_version: IPC_VERSION,

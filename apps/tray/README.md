@@ -65,5 +65,5 @@ Build and run on Windows: `powershell -NoProfile -ExecutionPolicy Bypass -File t
 - Quitting the engine from the tray: there is no `engine.stop` method yet. Add one to the contract (`vetro-ipc`, ARCHITECTURE section 5.6) rather than killing the process.
 - The QR's `a=` lists one address. Several addresses, and re-registering mDNS on a network change (ARCHITECTURE section 5.5), belong to the tray work.
 - Device names: the protocol carries none, so the tray shows fingerprints.
-- Autostart (per-user Run key) and starting the engine when the tray finds no pipe: M1-15 (installer).
+- Autostart is done by the installer (per-user Run key for the tray, ARCHITECTURE section 14); a release-build tray starts the engine when it finds no pipe. A switch for it in the Settings tab is not done.
 - The window text is English only; a second tray instance is allowed (the engine serves up to 4).

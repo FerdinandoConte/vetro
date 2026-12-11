@@ -72,6 +72,41 @@ jobs:
       - if: runner.os == 'Linux'
         run: cargo audit
 
+  # Builds the unsigned per-user NSIS installer (M1-15; tools/build-installer.ps1) and keeps it as an artifact.
+  # Not a required check. Signing comes later (SignPath, issue #29): this installer triggers SmartScreen.
+  installer:
+    name: installer (unsigned)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: third_party/ffmpeg
+          key: ffmpeg-${{ hashFiles('tools/fetch-ffmpeg.ps1') }}
+      # Fetches FFmpeg, VDD and tauri-cli (all pinned, SHA-256 checked), writes the notices, builds the engine and the installer.
+      - run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/build-installer.ps1
+      # The release gate: with a version (a release) the build must refuse the GPL-only library in the pinned
+      # FFmpeg (issue #67). This step passes only if that build FAILS at the GPL gate (not for any other reason).
+      - name: Release build must fail while FFmpeg has GPL-only libraries
+        shell: pwsh
+        run: |
+          $out = powershell -NoProfile -ExecutionPolicy Bypass -File tools/build-installer.ps1 -Version 0.0.1-gatetest 2>&1 | Out-String
+          Write-Host $out
+          if ($LASTEXITCODE -eq 0) { throw 'the release gate did not stop a build with GPL-only libraries' }
+          if ($out -notmatch 'GPL-only code in the FFmpeg build \(libzvbi\)') { throw 'the release build failed, but not at the GPL gate (#67)' }
+          $global:LASTEXITCODE = 0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vetro-unsigned-installer
+          path: target/release/bundle/nsis/*-setup.exe
+          if-no-files-found: error
+          retention-days: 14
+
   # Short libFuzzer smoke run of the protocol parsers (ARCHITECTURE section 15); longer runs are nightly.
   # Not a required check: a new crash shows up here first, and is fixed before merge by review.
   fuzz-smoke:

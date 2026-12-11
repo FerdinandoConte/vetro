@@ -1,6 +1,6 @@
 # ADR-0003: Virtual monitor through Virtual Display Driver
 
-Status: Accepted · 2026-11-20
+Status: Accepted · 2026-11-20 · Amended by [ADR-0017](0017-vdd-bundled-not-installed.md): the installer bundles the driver but does not install it
 
 ## Context
 Windows needs a display driver to expose an extra monitor. Writing an Indirect Display Driver means C++/WDF, an EV certificate and Microsoft attestation signing: months of work and recurring cost. VirtualDrivers/Virtual-Display-Driver is MIT-licensed (LICENSE file checked 2026-11-20), signed through SignPath, built on IddCx, and supports arbitrary resolutions and refresh rates up to 500 Hz.

@@ -90,6 +90,14 @@ jobs:
           key: ffmpeg-${{ hashFiles('tools/fetch-ffmpeg.ps1') }}
       # Fetches FFmpeg, VDD and tauri-cli (all pinned, SHA-256 checked), writes the notices, builds the engine and the installer.
       - run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/build-installer.ps1
+      # The release gate: with a version (a release) the build must refuse the GPL-only library in the pinned
+      # FFmpeg (issue #67). This step passes only if that build FAILS.
+      - name: Release build must fail while FFmpeg has GPL-only libraries
+        shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools/build-installer.ps1 -Version 0.0.1-gatetest
+          if ($LASTEXITCODE -eq 0) { throw 'the release gate did not stop a build with GPL-only libraries' }
+          $global:LASTEXITCODE = 0
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: vetro-unsigned-installer

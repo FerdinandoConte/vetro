@@ -7,7 +7,9 @@
   Needs the GitHub CLI (`gh`), logged in. For every entry of installer/ffmpeg-libs.json with a "repo", writes the licence file
   GitHub reports for it to installer/licenses/ffmpeg-deps/<key>.txt; entries without a GitHub repo are listed (their text
   is cited by URL in the notices). Also writes installer/licenses/GPL-3.0.txt from FFmpeg's COPYING.GPLv3 at the pinned FFmpeg commit.
-  Review the diff by hand: the licence of each library must still match the "license" field of the table.
+  Files for entries without a GitHub licence endpoint (libaom, librist, libssh, libbluray, lame, soxr, fontconfig, opencore-amr, ffnvcodec, the *-patents.txt grants)
+  were fetched by hand from the URLs in the table (ffnvcodec: the MIT header of include/ffnvcodec/dynlink_loader.h at the commit FFmpeg-Builds pins);
+  this script never overwrites them. Review the diff by hand: the licence of each library must still match the "license" field of the table.
 
 .EXAMPLE
   powershell -NoProfile -ExecutionPolicy Bypass -File tools\fetch-dep-licenses.ps1

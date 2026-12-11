@@ -4,7 +4,7 @@
 
 .DESCRIPTION
   1. tools/fetch-tauri-cli.ps1, fetch-ffmpeg.ps1 and fetch-vdd.ps1 (pinned, SHA-256 checked, skipped when already there)
-  2. tools/gen-notices.ps1 (target/installer/THIRD-PARTY-NOTICES.md)
+  2. tools/gen-notices.ps1 (target/installer/THIRD-PARTY-NOTICES.md); with -Version it refuses GPL-only libraries in the FFmpeg build
   3. cargo build --release -p vetro-engine
   4. cargo tauri build with the pinned tauri-cli (never the one on PATH, so CI and your PC build the same way)
   5. tools/check-crt.ps1 on both executables (no dynamic Visual C++ runtime)
@@ -34,7 +34,9 @@ Invoke-Step 'fetch-tauri-cli' { powershell -NoProfile -ExecutionPolicy Bypass -F
 $env:PATH = (Join-Path $RepoRoot 'third_party\tauri-cli') + ';' + $env:PATH
 Invoke-Step 'fetch-ffmpeg' { powershell -NoProfile -ExecutionPolicy Bypass -File tools\fetch-ffmpeg.ps1 }
 Invoke-Step 'fetch-vdd' { powershell -NoProfile -ExecutionPolicy Bypass -File tools\fetch-vdd.ps1 }
-Invoke-Step 'gen-notices' { powershell -NoProfile -ExecutionPolicy Bypass -File tools\gen-notices.ps1 }
+# GPL-only code in the FFmpeg build (issue #67) is tolerated in a PR/CI build (no -Version) and refused in a release.
+$noticeArgs = if ($Version) { @() } else { @('-AllowGplDeps') }
+Invoke-Step 'gen-notices' { powershell -NoProfile -ExecutionPolicy Bypass -File tools\gen-notices.ps1 @noticeArgs }
 Invoke-Step 'cargo build engine' { cargo build --release -p vetro-engine }
 
 # Config overlays, merged in order by tauri-cli: the bundle, then the version (a file: no quoting trouble).

@@ -14,7 +14,7 @@
  "ffnvcodec": {
   "name": "nv-codec-headers",
   "license": "MIT",
-  "repo": "FFmpeg/nv-codec-headers",
+  "repo": null,
   "url": "https://github.com/FFmpeg/nv-codec-headers"
  },
  "fontconfig": {
@@ -27,13 +27,15 @@
   "name": "GNU MP",
   "license": "LGPL-3.0-or-later OR GPL-2.0-or-later",
   "repo": null,
-  "url": "https://gmplib.org/"
+  "url": "https://gmplib.org/",
+  "see": "LGPL-3.0"
  },
  "iconv": {
   "name": "GNU libiconv",
   "license": "LGPL-2.1-or-later",
   "repo": null,
-  "url": "https://www.gnu.org/software/libiconv/"
+  "url": "https://www.gnu.org/software/libiconv/",
+  "see": "libfribidi"
  },
  "lcms2": {
   "name": "Little CMS 2",
@@ -301,9 +303,10 @@
  },
  "libzvbi": {
   "name": "libzvbi",
-  "license": "GPL-2.0-or-later",
+  "license": "LGPL-2.0-or-later; src/packet-830.*, src/pdc.* GPL-2.0-only",
   "repo": "zapping-vbi/zvbi",
-  "url": "https://github.com/zapping-vbi/zvbi"
+  "url": "https://github.com/zapping-vbi/zvbi",
+  "gpl": true
  },
  "lv2": {
   "name": "LV2",

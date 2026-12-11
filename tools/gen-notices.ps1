@@ -13,7 +13,8 @@
     through GPLv3 section 6(d)), every external library enabled in that configure line with its licence (table
     installer/ffmpeg-libs.json, texts in installer/licenses/ from tools/fetch-dep-licenses.ps1), the GPLv3 text and FFmpeg's own LGPLv3 text.
     The script stops if the configure line has --enable-gpl or --enable-nonfree, or enables a library the table does not know
-    (a pin bump then forces a review of the table).
+    (a pin bump then forces a review of the table), or enables a library flagged "gpl": true in the table (GPL-only code cannot
+    be combined with the LGPLv3 FFmpeg in something we distribute) unless -AllowGplDeps is given.
   - A missing file stops the script (tools/fetch-ffmpeg.ps1 must have run).
   - Needs the crate sources in the cargo registry (cargo downloads them if absent). No administrator rights, nothing installed.
 
@@ -22,7 +23,10 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Out = ''
+    [string]$Out = '',
+    # Lets the build go on although a library flagged "gpl" in installer/ffmpeg-libs.json is in the FFmpeg build.
+    # For CI/PR builds only; a release must not pass it (tools/build-installer.ps1 passes it when there is no -Version).
+    [switch]$AllowGplDeps
 )
 
 $ErrorActionPreference = 'Stop'
@@ -123,6 +127,11 @@ $notLibs = 'version3', 'shared', 'pthreads', 'cuda-llvm', 'schannel'   # build o
 $enabled = @([regex]::Matches($ffConf, '--enable-([A-Za-z0-9_-]+)') | ForEach-Object { $_.Groups[1].Value } | Where-Object { $_ -notin $notLibs } | Sort-Object -Unique)
 $unknown = @($enabled | Where-Object { -not $libs.PSObject.Properties[$_] })
 if ($unknown) { throw "Libraries enabled in the FFmpeg build but missing from installer/ffmpeg-libs.json: $($unknown -join ', ')" }
+$gplLibs = @($enabled | Where-Object { $libs.$_.gpl })
+if ($gplLibs) {
+    $msg = "GPL-only code in the FFmpeg build ($($gplLibs -join ', ')): not shippable under ADR-0014 (see issue #67, minimal LGPL FFmpeg build)."
+    if ($AllowGplDeps) { Write-Warning "$msg Allowed for this non-release build (-AllowGplDeps)." } else { throw "$msg A release build must not contain it." }
+}
 
 $ff = New-Object System.Text.StringBuilder
 [void]$ff.Append(@"
@@ -171,7 +180,10 @@ $ffGroups = @{}
 foreach ($k in $enabled) {
     $l = $libs.$k
     $f = Join-Path $LicDir "ffmpeg-deps\$k.txt"
-    $text = if (Test-Path $f) { Read-Text $f } else { "(Licence text not bundled: see $($l.url). Licence: $($l.license).)" }
+    $text = if (Test-Path $f) { Read-Text $f }
+    elseif ($l.see -eq 'LGPL-3.0') { "Licence: $($l.license).`nThe full text of the GNU Lesser General Public License, version 3 is the section `"GNU Lesser General Public License, version 3`" below; the GNU General Public License, version 2 alternative is at https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt. Copyright: the Free Software Foundation (see $($l.url))." }
+    elseif ($l.see) { "Licence: $($l.license).`nThe full text of this licence is reproduced above/below under $($libs.($l.see).name) (same licence). Copyright: see $($l.url)." }
+    else { "(Licence text not bundled: see $($l.url). Licence: $($l.license).)" }
     $pf = Join-Path $LicDir "ffmpeg-deps\$k-patents.txt"
     if (Test-Path $pf) { $text += "`n`n--- Patent grant ---`n`n" + (Read-Text $pf) }
     if (-not $ffGroups.ContainsKey($text)) { $ffGroups[$text] = New-Object 'System.Collections.Generic.List[string]' }

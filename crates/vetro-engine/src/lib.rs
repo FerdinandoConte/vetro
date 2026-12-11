@@ -235,8 +235,7 @@ impl Engine {
                                         "pairing not saved, it lasts until the engine stops: {e}"
                                     ));
                                 }
-                                // The token is used up.
-                                shared.close_pairing();
+                                shared.token_used();
                             }
                             let _ = tx.send(s).await;
                         }
@@ -557,16 +556,36 @@ impl Shared {
         let weak: Weak<Self> = Arc::downgrade(self);
         tokio::spawn(async move {
             tokio::time::sleep(PAIR_TOKEN_TTL).await;
-            if let Some(s) = weak.upgrade()
-                && s.pairing_gen.load(Ordering::Relaxed) == generation
-            {
-                s.publish(|st| st.pairing = false);
+            if let Some(s) = weak.upgrade() {
+                // Under the lock: a window opened between the check and the publish would
+                // otherwise be shown as closed.
+                let _one_change = s
+                    .pairing_lock
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if s.pairing_gen.load(Ordering::Relaxed) == generation {
+                    s.publish(|st| st.pairing = false);
+                }
             }
         });
         Ok((token, generation))
     }
 
-    /// The window closed (stopped, or its token used): only the status changes.
+    /// A token was redeemed (its device is saved): the window it belonged to is over. A window
+    /// opened since, while the save ran, is a new one and stays; closing it here would leave
+    /// its token live while no owner or UI sees a window.
+    fn token_used(&self) {
+        let _one_change = self
+            .pairing_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !self.host.pairing_open() {
+            self.close_pairing();
+        }
+    }
+
+    /// The window closed (stopped, or its token used): only the status changes. Call with
+    /// `pairing_lock` held.
     fn close_pairing(&self) {
         self.pairing_gen.fetch_add(1, Ordering::Relaxed);
         self.publish(|st| st.pairing = false);

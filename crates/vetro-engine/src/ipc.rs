@@ -339,4 +339,88 @@ mod tests {
         call(&mut second, Request::PairingStop).await;
         window_is(&control, false, "a stop from the tray that opened it");
     }
+
+    fn token_of(reply: &str) -> vetro_protocol::messages::PairToken {
+        let t = reply.split("t=").nth(1).unwrap();
+        let hex = &t[..32];
+        let mut b = [0u8; 16];
+        for i in 0..16 {
+            b[i] = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap();
+        }
+        vetro_protocol::messages::PairToken(b)
+    }
+
+    async fn until(mut f: impl FnMut() -> bool) {
+        let t0 = std::time::Instant::now();
+        while !f() {
+            assert!(t0.elapsed() < Duration::from_secs(10), "timed out");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// A window opened while the setup task of a redeemed token is still saving `paired.json`
+    /// must not be marked closed by that task: its owner could then no longer close it and its
+    /// token would stay live behind a UI that shows no window.
+    // The held `save` lock is the point: it stands for a slow disk while the test goes on.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_window_opened_while_a_used_token_is_saved_stays_closable() {
+        let dir = std::env::temp_dir().join(format!("vetro-save-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = Config {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            paired_file: Some(dir.join("paired.json")),
+            ..Config::default()
+        };
+        let engine = Engine::bind(&cfg, &Identity::generate().unwrap()).unwrap();
+        let control = engine.control();
+        let (addr, fp) = (engine.local_addr().unwrap(), engine.fingerprint());
+        let (_stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(engine.run(async {
+            let _ = stopped.await;
+        }));
+
+        // Tray A shows a QR; tablet 1 scans it.
+        let (mut a, _ta) = tray(&control);
+        let reply_a = call(&mut a, Request::PairingStart).await;
+        let token_a = token_of(&reply_a);
+        // A slow paired.json write (disk, antivirus): hold the writers' lock.
+        let save = control.0.save.lock().unwrap();
+        let tablet1 = vetro_transport::Client::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            &Identity::generate().unwrap(),
+        )
+        .unwrap();
+        let _c1 = tokio::spawn(async move { tablet1.connect(addr, fp, Some(token_a)).await });
+        until(|| !control.0.host.pairing_open()).await; // token A redeemed, setup now in persist()
+        assert!(control.status().pairing, "status not yet updated");
+
+        // Tray B (or tray A after Hide + Show) opens a new window now.
+        let (mut b, tb) = tray(&control);
+        let reply_b = call(&mut b, Request::PairingStart).await;
+        let token_b = token_of(&reply_b);
+        window_is(&control, true, "B's window open");
+
+        // The disk write finishes; the setup task runs close_pairing().
+        drop(save);
+        until(|| dir.join("paired.json").exists()).await; // saved: the setup task finishes now
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // The used token's setup must not have closed B's window.
+        window_is(&control, true, "B's window survives the setup of A's token");
+        // Tray B hides its QR, sends pairing.stop, then even quits.
+        call(&mut b, Request::PairingStop).await;
+        drop(b);
+        tb.await.unwrap().unwrap();
+        drop(a);
+
+        // B's token still pairs a new device although every UI shows the window closed.
+        let tablet2 = vetro_transport::Client::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            &Identity::generate().unwrap(),
+        )
+        .unwrap();
+        assert!(tablet2.connect(addr, fp, Some(token_b)).await.is_err());
+        window_is(&control, false, "B's window is closed after its stop");
+    }
 }

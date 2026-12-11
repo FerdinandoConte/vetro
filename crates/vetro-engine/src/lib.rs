@@ -12,8 +12,9 @@
 //! the source; the client's `LinkFeedback` drives the encoder bitrate and the FEC share
 //! (`vetro_encode::rate`), and a client that stops reporting gets a back-off;
 //! `KeyframeRequest` forces the next frame to be a keyframe; `ClockSyncRequest` is answered
-//! on the host clock that also stamps every frame. Every client stream is read for the whole session (section 8, flow
-//! control). A newly established session replaces the running one (fresh beats complete).
+//! on the host clock that also stamps every frame. Every client stream is read for the whole
+//! session (section 8, flow control). A newly established session replaces the running one
+//! (fresh beats complete).
 #![forbid(unsafe_code)]
 
 pub mod config;
@@ -333,7 +334,7 @@ impl Engine {
         let mut stream: Option<Stream> = None;
         let mut fragmenter = Fragmenter::new();
 
-        let (end, code, why) = loop {
+        let (end, code, why) = 'session: loop {
             tokio::select! {
                 () = &mut *shutdown => break (End::Shutdown, close_code::NORMAL, "engine stopping".into()),
                 Some(newer) = sessions.recv() => {
@@ -363,23 +364,8 @@ impl Engine {
                 m = next_msg(&mut input) => if let Err(e) = m {
                     break (End::Closed, close_code::PROTOCOL_ERROR, e.to_string());
                 },
-                // Link reports drive rate control; everything the client reports also goes to
-                // the JSONL for the HIL harness (M1-11).
                 m = next_msg(&mut client_telemetry) => match m {
-                    Ok(Some(TelemetryMessage::LinkFeedback(fb))) => {
-                        let host_us = self.clock.now_us();
-                        if let Some(st) = &mut stream {
-                            st.on_feedback(&fb, host_us);
-                        }
-                        self.telemetry.record(Record::Link { session: session_no, host_us, fb });
-                    }
-                    Ok(Some(TelemetryMessage::ClientFrame(t))) => {
-                        self.telemetry.record(Record::Client { session: session_no, t });
-                    }
-                    Ok(Some(TelemetryMessage::ClockSample(s))) => {
-                        self.telemetry.record(Record::Clock { session: session_no, s });
-                    }
-                    Ok(_) => {}
+                    Ok(m) => self.on_telemetry(session_no, &mut stream, m),
                     Err(e) => break (End::Closed, close_code::PROTOCOL_ERROR, e.to_string()),
                 },
                 frame = next_frame(stream.as_ref().map(|st| &st.pump)) => {
@@ -388,6 +374,15 @@ impl Engine {
                         // The encoder kept failing (e.g. GPU reset); reconnecting may succeed.
                         break (End::Closed, close_code::HOST_ERROR, "video source failed".into());
                     };
+                    // Reports that arrived while this loop was busy count before the silence
+                    // check in `send`: a stalled loop must not read its own stall as a client
+                    // that stopped reporting (section 7, host timeout).
+                    while let Some(m) = ready_msg(&mut client_telemetry) {
+                        match m {
+                            Ok(m) => self.on_telemetry(session_no, &mut stream, m),
+                            Err(e) => break 'session (End::Closed, close_code::PROTOCOL_ERROR, e.to_string()),
+                        }
+                    }
                     if let Some(st) = &mut stream
                         && let Err(e) = self.send(&s, session_no, &mut fragmenter, st, frame)
                     {
@@ -403,6 +398,28 @@ impl Engine {
         let _ = tokio::task::spawn_blocking(move || drop(stream)).await;
         log(format_args!("session with {} ended: {why}", s.peer));
         end
+    }
+
+    /// One message from the client's telemetry stream (`None`: it finished). Link reports drive
+    /// rate control; everything the client reports also goes to the JSONL for the HIL harness
+    /// (M1-11).
+    fn on_telemetry(&self, session: u32, stream: &mut Option<Stream>, m: Option<TelemetryMessage>) {
+        match m {
+            Some(TelemetryMessage::LinkFeedback(fb)) => {
+                let host_us = self.clock.now_us();
+                if let Some(st) = stream {
+                    st.on_feedback(&fb, host_us);
+                }
+                self.telemetry.record(Record::Link { session, host_us, fb });
+            }
+            Some(TelemetryMessage::ClientFrame(t)) => {
+                self.telemetry.record(Record::Client { session, t });
+            }
+            Some(TelemetryMessage::ClockSample(s)) => {
+                self.telemetry.record(Record::Clock { session, s });
+            }
+            _ => {}
+        }
     }
 
     /// Handles one control message. `Ok(false)`: the client closed the session.
@@ -712,6 +729,19 @@ async fn next_msg<M: vetro_protocol::messages::StreamMessage>(
     Ok(m)
 }
 
+/// [`next_msg`] if a message (or the end, or an error) is already waiting; `None` without
+/// waiting otherwise. `MsgReceiver::recv` is cancel-safe, so a pending poll loses nothing, and
+/// the next `select!` pass registers the real waker again before the loop sleeps.
+fn ready_msg<M: vetro_protocol::messages::StreamMessage>(
+    rx: &mut Option<MsgReceiver<M>>,
+) -> Option<Result<Option<M>, Error>> {
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    match std::pin::pin!(next_msg(rx)).poll(&mut cx) {
+        std::task::Poll::Ready(m) => Some(m),
+        std::task::Poll::Pending => None,
+    }
+}
+
 /// The session's source, the profile it encodes, and whether it retargets in place (rate
 /// control paces changes for one that needs a new encoder each time). `candidates` is best
 /// first.
@@ -790,4 +820,65 @@ fn gpu_bars(
         }
     }
     Err(fail(last))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vetro_protocol::messages::LinkFeedback;
+    use vetro_transport::Client;
+
+    const WAIT: Duration = Duration::from_secs(10);
+
+    fn report(delay_gradient_us: i32) -> TelemetryMessage {
+        TelemetryMessage::LinkFeedback(LinkFeedback {
+            interval_us: 100_000,
+            delay_gradient_us,
+            loss_permille: 0,
+            received_kbps: 1_000,
+            frames_lost: 0,
+        })
+    }
+
+    /// The drain before `on_silence`: what already arrived is taken without waiting, in order,
+    /// then it returns at once; the end of the stream is taken too, and nothing after it.
+    #[tokio::test]
+    async fn ready_msg_takes_what_arrived_and_never_waits() {
+        let local: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let client_id = Identity::generate().unwrap();
+        let host_id = Identity::generate().unwrap();
+        let host = Host::bind(local, &host_id, Some(client_id.fingerprint())).unwrap();
+        let client = Client::bind(local, &client_id).unwrap();
+        let addr = host.local_addr().unwrap();
+        let (h, c) = tokio::join!(
+            async { host.accept().await.unwrap().establish().await.unwrap() },
+            async { client.connect(addr, host_id.fingerprint(), None).await.unwrap() },
+        );
+        let mut c = c;
+        let mut rx = None;
+        assert!(ready_msg(&mut rx).is_none(), "no stream yet");
+
+        let streams = h.stream_acceptor();
+        c.telemetry_tx.send(&report(1)).await.unwrap();
+        while rx.is_none() {
+            match tokio::time::timeout(WAIT, streams.accept()).await.unwrap().unwrap() {
+                PeerStream::Telemetry(r) => rx = Some(r),
+                PeerStream::Input(_) => {}
+            }
+        }
+        for g in 2..=3 {
+            c.telemetry_tx.send(&report(g)).await.unwrap();
+        }
+        c.telemetry_tx.finish().unwrap();
+        // Let quinn's driver take the packets in, as it does while the session loop is busy.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        for g in 1..=3 {
+            assert!(
+                matches!(ready_msg(&mut rx), Some(Ok(Some(m))) if m == report(g)),
+                "report {g}"
+            );
+        }
+        assert!(matches!(ready_msg(&mut rx), Some(Ok(None))), "end of stream");
+        assert!(rx.is_none() && ready_msg(&mut rx).is_none());
+    }
 }

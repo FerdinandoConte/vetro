@@ -130,10 +130,11 @@ struct Running {
 }
 
 fn start(rig: &Rig, token: Option<PairToken>, drop: Vec<u32>) -> Running {
-    spawn(rig, rig.config(token), drop, None)
+    spawn(rig, rig.config(token), drop, None, false)
 }
 
-fn spawn(rig: &Rig, cfg: Config, drop: Vec<u32>, fail: Option<u32>) -> Running {
+/// A session; with `reconnect`, through `session::run_reconnecting`.
+fn spawn(rig: &Rig, cfg: Config, drop: Vec<u32>, fail: Option<u32>, reconnect: bool) -> Running {
     let (tx, frames) = mpsc::unbounded_channel();
     let (stop, stop_rx) = oneshot::channel::<()>();
     let stats = Arc::new(Stats::default());
@@ -148,7 +149,11 @@ fn spawn(rig: &Rig, cfg: Config, drop: Vec<u32>, fail: Option<u32>) -> Running {
         let stop = async {
             let _ = stop_rx.await;
         };
-        session::run(&client, &cfg, &mut dec, &st, stop).await
+        if reconnect {
+            session::run_reconnecting(&client, &cfg, &mut dec, &st, stop).await
+        } else {
+            session::run(&client, &cfg, &mut dec, &st, stop).await
+        }
     });
     Running {
         task,
@@ -414,6 +419,35 @@ async fn a_code_4_close_is_a_host_error() {
     ));
 }
 
+async fn reconnecting(stats: &Stats, want: bool) {
+    within(async {
+        while stats.snapshot().reconnecting != want {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn after_a_host_error_the_client_reconnects_by_itself() {
+    let rig = Rig::new(true);
+    let run = spawn(&rig, rig.config(None), vec![], None, true);
+    let h = configured(&rig, &run).await;
+    let t = std::time::Instant::now();
+    h.close(close_code::HOST_ERROR);
+    reconnecting(&run.stats, true).await;
+    // A new session after the first back-off; it reads as streaming again once configured.
+    let h = configured(&rig, &run).await;
+    assert!(t.elapsed() >= session::Reconnect::FIRST_WAIT, "{:?}", t.elapsed());
+    reconnecting(&run.stats, false).await;
+    assert!(run.stats.snapshot().streaming);
+    // `stop` still ends it, also from a back-off wait.
+    h.close(close_code::HOST_ERROR);
+    reconnecting(&run.stats, true).await;
+    run.stop.send(()).unwrap();
+    assert_eq!(within(run.task).await.unwrap().unwrap(), End::Stopped);
+}
+
 #[tokio::test]
 async fn a_lost_frame_is_requested_as_a_keyframe_with_its_id() {
     let rig = Rig::new(true);
@@ -536,7 +570,7 @@ async fn stop_while_connecting_returns_at_once() {
         host: silent.local_addr().unwrap(),
         ..rig.config(None)
     };
-    let run = spawn(&rig, cfg, vec![], None);
+    let run = spawn(&rig, cfg, vec![], None, false);
     tokio::time::sleep(Duration::from_millis(50)).await;
     let asked = std::time::Instant::now();
     run.stop.send(()).unwrap();
@@ -567,7 +601,7 @@ async fn a_host_bye_ends_the_session() {
 #[tokio::test]
 async fn a_codec_error_ends_the_session() {
     let rig = Rig::new(true);
-    let run = spawn(&rig, rig.config(None), vec![], Some(1));
+    let run = spawn(&rig, rig.config(None), vec![], Some(1), false);
     let h = configured(&rig, &run).await;
     let mut frag = Fragmenter::new();
     send(&h, &mut frag, 0, 0);

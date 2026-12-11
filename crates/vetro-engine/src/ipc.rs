@@ -392,7 +392,8 @@ mod tests {
             &Identity::generate().unwrap(),
         )
         .unwrap();
-        let _c1 = tokio::spawn(async move { tablet1.connect(addr, fp, Some(token_a)).await });
+        let _tablet1_session =
+            tokio::spawn(async move { tablet1.connect(addr, fp, Some(token_a)).await });
         until(|| !control.0.host.pairing_open()).await; // token A redeemed, setup now in persist()
         assert!(control.status().pairing, "status not yet updated");
 
@@ -402,10 +403,10 @@ mod tests {
         let token_b = token_of(&reply_b);
         window_is(&control, true, "B's window open");
 
-        // The disk write finishes; the setup task runs close_pairing().
+        // The disk write finishes; the setup task runs `token_used()`, then hands the session
+        // over, and the status shows it: only then has the setup task surely run to its end.
         drop(save);
-        until(|| dir.join("paired.json").exists()).await; // saved: the setup task finishes now
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        until(|| control.status().session.is_some()).await;
         // The used token's setup must not have closed B's window.
         window_is(&control, true, "B's window survives the setup of A's token");
         // Tray B hides its QR, sends pairing.stop, then even quits.
@@ -414,7 +415,7 @@ mod tests {
         tb.await.unwrap().unwrap();
         drop(a);
 
-        // B's token still pairs a new device although every UI shows the window closed.
+        // B's stopped token no longer pairs a device.
         let tablet2 = vetro_transport::Client::bind(
             "127.0.0.1:0".parse().unwrap(),
             &Identity::generate().unwrap(),
@@ -422,5 +423,6 @@ mod tests {
         .unwrap();
         assert!(tablet2.connect(addr, fp, Some(token_b)).await.is_err());
         window_is(&control, false, "B's window is closed after its stop");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

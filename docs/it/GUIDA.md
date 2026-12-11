@@ -256,7 +256,7 @@ L'installer mette sul PC i programmi Vetro (la finestra **Vetro** e il motore) c
 3. **Non chiede i permessi di amministratore**: si installa solo per il tuo utente, nella cartella `%LOCALAPPDATA%\Vetro`. Se manca WebView2 (su Windows 11 c'è già) lo scarica da solo.
 4. **Si avvia da solo** quando accedi a Windows: parte la finestra **Vetro** (icona vicino all'orologio) e questa avvia il motore in silenzio. Per non farlo partire: Impostazioni, App, **Avvio**, spegni **Vetro**.
 5. **Lo schermo virtuale NON viene installato.** I file del driver (VDD) sono nella cartella `%LOCALAPPDATA%\Vetro\vdd`, ma installare un driver richiede i permessi di amministratore, quindi è un passo a parte: quando arriva la tappa M1-8 Claude ti prepara il comando esatto e ti spiega cosa fa; lo esegui tu, una volta sola, da PowerShell aperto come amministratore. Fino ad allora il motore installato non parte da solo (gli serve ancora `--no-vdd`, sezione 14 bis) e l'icona resta grigia.
-6. **Per toglierlo:** Impostazioni, App, App installate, **Vetro**, Disinstalla. Toglie anche l'avvio automatico. Non toglie il driver dello schermo virtuale (passo a parte) e non cancella i tablet abbinati.
+6. **Per toglierlo:** Impostazioni, App, App installate, **Vetro**, Disinstalla. Toglie anche l'avvio automatico. Non toglie il driver dello schermo virtuale (passo a parte). La disinstallazione chiede se cancellare anche i dati dell'app: se spunti la casella, vanno via anche la chiave privata del PC e l'elenco dei tablet abbinati (dovrai abbinare di nuovo); se non la spunti restano.
 
 ---
 

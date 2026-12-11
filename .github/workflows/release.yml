@@ -3,6 +3,8 @@ name: Pre-release
 # Skeleton of the release pipeline (M1-15, issue #29). It builds the UNSIGNED installer and a debug-signed APK
 # and publishes them as a GitHub pre-release. Signing is not wired yet: the steps are marked TODO(signing) and
 # switched off with `if: false` until the owner has done the steps listed on issue #29.
+# The first tag needs the owner's OK: ADR-0014 promises SIGNED releases, and these are not. Nothing here
+# runs until someone pushes a `v*-pre*` tag or starts it by hand.
 on:
   push:
     tags: ["v*-pre*"]
@@ -26,6 +28,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       name: ${{ steps.t.outputs.name }}
+      version: ${{ steps.t.outputs.version }}
     steps:
       - id: t
         env:
@@ -33,9 +36,11 @@ jobs:
         run: |
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-pre[0-9A-Za-z.]*$ ]] || { echo "bad tag: $TAG"; exit 1; }
           echo "name=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
 
-  windows:
-    name: installer (unsigned)
+  # Same checks as CI's "rust" job, on the commit the tag points at, before anything is built or published.
+  test:
+    name: test (windows)
     needs: tag
     runs-on: windows-latest
     timeout-minutes: 30
@@ -44,8 +49,31 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/build-installer.ps1
+      - shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools/fetch-ffmpeg.ps1
+          "FFMPEG_DIR=$((Get-Location).Path)\third_party\ffmpeg" >> $env:GITHUB_ENV
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+
+  windows:
+    name: installer (unsigned)
+    needs: [tag, test]
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # The version comes from the tag (v0.1.0-pre1 -> 0.1.0-pre1), so the installer's name and version match the release.
+      - env:
+          VERSION: ${{ needs.tag.outputs.version }}
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/build-installer.ps1 -Version $env:VERSION
       # TODO(signing): SignPath CI signing (issue #29, owner steps). Upload the installer as an unsigned artifact,
       # submit it with the SignPath GitHub action (pinned by SHA), download the signed file, and release that one.
       # Needs the repo secret SIGNPATH_API_TOKEN and the variables SIGNPATH_ORGANIZATION_ID, SIGNPATH_PROJECT_SLUG,
@@ -62,7 +90,7 @@ jobs:
 
   android:
     name: debug APK
-    needs: tag
+    needs: [tag, test]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -110,7 +138,7 @@ jobs:
 
   publish:
     name: publish pre-release
-    needs: [tag, windows, android]
+    needs: [tag, test, windows, android]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

@@ -7,6 +7,11 @@
   - The archive must match the hardcoded SHA-256, otherwise the script deletes it and fails (fail closed).
   - Nothing from the archive is executed, and the driver is NOT installed: installing it needs administrator rights
     and is a separate owner step (ADR-0017). The installer only copies these files into its "vdd" folder.
+  - Per-file hashes: after unpacking, the SHA-256 of every file is listed and compared with tools/vdd-files.sha256 (pinned in
+    the repository; fail closed on any difference). While that file does not exist the list is only printed, with the
+    instruction to commit it. The list is also written to vdd\SHA256SUMS.txt in the bundle. That copy lives in a folder the
+    user can write, so it is not a trust anchor: the administrator install step (ADR-0017) must check against the list
+    pinned in the repository (or in the signed installer), not against this copy.
   - No administrator rights needed. third_party/vdd.pin holds the installed asset name: if it matches the pin, nothing
     is downloaded; if it differs, the build is downloaded again and replaces the old folder. A folder without a
     .pin file is never touched: the script stops and asks you to delete it.
@@ -32,6 +37,7 @@ $RepoRoot   = Split-Path -Parent $PSScriptRoot
 $ThirdParty = Join-Path $RepoRoot 'third_party'
 $Dest       = Join-Path $ThirdParty 'vdd'
 $Pin        = Join-Path $ThirdParty 'vdd.pin'
+$Manifest   = Join-Path $PSScriptRoot 'vdd-files.sha256'
 
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $ProgressPreference = 'SilentlyContinue'
@@ -64,6 +70,22 @@ if ((Test-Path $Dest) -and ($installed -eq $wanted)) {
         $Unpacked = Join-Path $Work 'unpacked'
         Expand-Archive -Path $Zip -DestinationPath $Unpacked
         if (@(Get-ChildItem -Path $Unpacked -Recurse -File).Count -eq 0) { throw 'The archive is empty.' }
+
+        # One line per file, "<sha256>  <relative path with />", sorted by path, LF endings.
+        $root = (Resolve-Path $Unpacked).Path.TrimEnd('\')
+        $rels = [string[]]@(Get-ChildItem -Path $Unpacked -Recurse -File | ForEach-Object { $_.FullName.Substring($root.Length + 1).Replace('\', '/') })
+        [Array]::Sort($rels, [StringComparer]::Ordinal)   # same order on every PC and culture
+        $lines = @($rels | ForEach-Object { '{0}  {1}' -f (Get-FileHash -Algorithm SHA256 -Path (Join-Path $Unpacked $_)).Hash.ToLowerInvariant(), $_ })
+        $list = ($lines -join "`n") + "`n"
+        if (Test-Path $Manifest) {
+            $pinned = ([IO.File]::ReadAllText($Manifest) -replace "`r`n", "`n")
+            if ($pinned -ne $list) { throw "File list of $Asset differs from tools/vdd-files.sha256. Nothing installed. Got:`n$list" }
+            Write-Host "Per-file SHA-256 OK ($($lines.Count) files, tools/vdd-files.sha256)."
+        } else {
+            Write-Warning 'tools/vdd-files.sha256 does not exist yet: commit the list below as that file (it pins every file for the admin install step).'
+            Write-Host $list
+        }
+        [IO.File]::WriteAllText((Join-Path $Unpacked 'SHA256SUMS.txt'), $list, (New-Object System.Text.UTF8Encoding($false)))
 
         if (Test-Path $Dest) {
             Write-Host "Replacing $Dest (installed: '$installed', pinned: '$wanted')."

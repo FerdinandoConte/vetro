@@ -8,6 +8,7 @@ ADR-0003 has the installer install the pinned Virtual Display Driver, which need
 ## Decision
 - The installer copies the pinned VDD release (`tools/fetch-vdd.ps1`, SHA-256 verified, MIT notice included) into `<install folder>\vdd\` and never runs it.
 - Installing the driver is a separate, explicit administrator step, prepared with M1-8 (VDD control) and documented in `docs/it/GUIDA.md`. Until it is done the engine runs with `--no-vdd` only.
+- The admin step must not trust the bundled copy: `<install folder>\vdd` is writable by the user, so a user-level process could swap a file between install and the admin step (a signed-but-vulnerable or malicious driver loaded as SYSTEM). Before installing anything it (a) compares every file with the per-file SHA-256 list pinned in the repository (`tools/vdd-files.sha256`, produced by `tools/fetch-vdd.ps1` from the pinned release), reading the list from its own admin-run script, not from the bundle, (b) checks the Authenticode signature and signer of the driver catalog, and (c) installs from a copy it first makes in an admin-only folder and verifies there (no time-of-check gap). The M1-8 script is reviewed against this list.
 - ADR-0003's other points stand: the pin, the MIT notice, control through VDD's own interface behind the `VirtualDisplay` trait.
 
 ## Consequences

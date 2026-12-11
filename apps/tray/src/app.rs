@@ -10,6 +10,7 @@ use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 use tokio::sync::{mpsc, oneshot};
 use vetro_tray::conn::{self, Cmd};
 use vetro_tray::core::{Core, Mode, UserAction, View};
+use vetro_tray::engine_start;
 use vetro_tray::icon;
 
 struct Ui {
@@ -72,25 +73,21 @@ fn quit(app: &AppHandle) {
     });
 }
 
-/// Starts the headless engine next to this exe when the pipe does not exist (autostart runs only the
-/// tray, so the engine has no console window to flash). Installed builds only: a dev tray never
-/// starts an engine of its own. A second engine is harmless: the pipe's first-instance flag makes
-/// it exit (ARCHITECTURE section 5.5).
+/// Starts the headless engine next to this exe when the pipe does not exist (the decision is
+/// `engine_start::should_start_engine`). A second engine would be harmless: the pipe's first-instance
+/// flag makes it exit (ARCHITECTURE section 5.6).
 async fn start_engine_if_absent() {
     use std::os::windows::process::CommandExt;
     use std::process::Stdio;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    if cfg!(debug_assertions) {
-        return;
-    }
-    let absent = matches!(
-        vetro_ipc::pipe::connect(vetro_ipc::PIPE_NAME).await,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound
-    );
+    let pipe_error = vetro_ipc::pipe::connect(vetro_ipc::PIPE_NAME)
+        .await
+        .err()
+        .map(|e| e.kind());
     let Ok(exe) = std::env::current_exe().map(|p| p.with_file_name("vetro-engine.exe")) else {
         return;
     };
-    if absent && exe.exists() {
+    if engine_start::should_start_engine(!cfg!(debug_assertions), pipe_error, exe.exists()) {
         let _ = std::process::Command::new(exe)
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())

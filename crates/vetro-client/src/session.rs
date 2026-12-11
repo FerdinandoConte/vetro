@@ -12,7 +12,7 @@ use crate::feedback::{self, LinkMeter};
 use crate::telemetry::{FrameTimes, Stats};
 use std::future::Future;
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
 use vetro_protocol::datagram::{Datagram, FragmentHeader, FrameFlags, FrameInfo, decode_datagram};
@@ -106,10 +106,10 @@ impl Reconnect {
     pub const ATTEMPTS: u32 = 5;
     pub const STABLE: Duration = Duration::from_secs(30);
 
-    /// A session ended with a host error after running for `ran`: the wait before the next
-    /// connection, or `None` to give up.
-    pub fn after_host_error(&mut self, ran: Duration) -> Option<Duration> {
-        if ran >= Self::STABLE {
+    /// A session ended with a host error `streamed` after its `Configure`: the wait before the
+    /// next connection, or `None` to give up.
+    pub fn after_host_error(&mut self, streamed: Duration) -> Option<Duration> {
+        if streamed >= Self::STABLE {
             self.failures = 0;
         }
         if self.failures >= Self::ATTEMPTS {
@@ -135,12 +135,13 @@ pub async fn run_reconnecting<D: Decoder>(
     let mut policy = Reconnect::default();
     let mut cfg = cfg.clone();
     loop {
-        let started = tokio::time::Instant::now();
-        match run(client, &cfg, decoder, stats, &mut stop).await {
+        let mut configured = None;
+        match run_session(client, &cfg, decoder, stats, &mut stop, &mut configured).await {
             Err(Error::HostError) => {}
             r => return r,
         }
-        let Some(wait) = policy.after_host_error(started.elapsed()) else {
+        let streamed = configured.map_or(Duration::ZERO, |t: Instant| t.elapsed());
+        let Some(wait) = policy.after_host_error(streamed) else {
             return Err(Error::HostError);
         };
         stats.set_reconnecting();
@@ -163,6 +164,18 @@ pub async fn run<D: Decoder>(
     decoder: &mut D,
     stats: &Stats,
     stop: impl Future<Output = ()>,
+) -> Result<End, Error> {
+    run_session(client, cfg, decoder, stats, stop, &mut None).await
+}
+
+/// [`run`], also setting `configured` to when the host's `Configure` arrived.
+async fn run_session<D: Decoder>(
+    client: &Client,
+    cfg: &Config,
+    decoder: &mut D,
+    stats: &Stats,
+    stop: impl Future<Output = ()>,
+    configured: &mut Option<Instant>,
 ) -> Result<End, Error> {
     tokio::pin!(stop);
     let setup = async {
@@ -242,6 +255,7 @@ pub async fn run<D: Decoder>(
                         v.keys.flush(clock.now_us(), rtt_us(), &request);
                         video = Some(v);
                         stats.set_streaming();
+                        *configured = Some(Instant::now());
                     }
                     Some(ControlMessage::ClockSyncResponse(r)) => {
                         let now_us = clock.now_us();

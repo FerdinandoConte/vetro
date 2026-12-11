@@ -33,8 +33,9 @@
 //! its first report (its uplink or telemetry stream stalled) gets a back-off to [`BACKOFF`] ×
 //! the target every [`FEEDBACK_TIMEOUT_US`] of silence ([`RateController::on_silence`]); one
 //! that never reported keeps the cap, since there is nothing to judge the link by. An encoder
-//! that cannot retarget live takes the first silence cut at once and further ones at most every
-//! [`SLOW_INCREASE_INTERVAL_US`], so a stalled uplink does not cost an IDR every timeout.
+//! that cannot retarget live takes the first silence cut at the first timeout and further ones
+//! at most every [`SLOW_INCREASE_INTERVAL_US`], so a stalled uplink does not cost an IDR every
+//! timeout.
 
 use vetro_protocol::messages::{LINK_FEEDBACK_INTERVAL_US, LinkFeedback};
 

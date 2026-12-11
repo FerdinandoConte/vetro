@@ -6,7 +6,10 @@
 //!   the difference. The interval's sample is the *minimum* over its fragments: a frame's first
 //!   fragment, so the time a large frame (a keyframe, or every frame once the screen starts
 //!   moving) takes to arrive in full is not read as queueing, and the positive noise of encode
-//!   time drops out too; queueing raises every sample, the minimum too. The gradient is this
+//!   time drops out too; queueing raises every sample, the minimum too. The first fragment still
+//!   includes the frame's encode time, so a systematic rise of encode time at motion start can
+//!   still read as overuse (measured on #25; the fix would be a host send timestamp in the
+//!   fragment header, a protocol change). The gradient is this
 //!   interval's minimum minus the previous one's, which is used for at most
 //!   [`MAX_REFERENCE_AGE_US`]: after a longer still screen the gradient is 0 and the new minimum
 //!   becomes the reference, because clock drift between the two devices (up to hundreds of ppm

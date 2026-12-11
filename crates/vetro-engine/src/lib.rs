@@ -362,7 +362,7 @@ impl Engine {
         let mut stream: Option<Stream> = None;
         let mut fragmenter = Fragmenter::new();
 
-        let (end, code, why) = 'session: loop {
+        let (end, code, why) = loop {
             tokio::select! {
                 () = &mut *shutdown => break (End::Shutdown, close_code::NORMAL, "engine stopping".into()),
                 Some(newer) = sessions.recv() => {
@@ -402,17 +402,8 @@ impl Engine {
                         // The encoder kept failing (e.g. GPU reset); reconnecting may succeed.
                         break (End::Closed, close_code::HOST_ERROR, "video source failed".into());
                     };
-                    // Reports that arrived while this loop was busy count before the silence
-                    // check in `send`: a stalled loop must not read its own stall as a client
-                    // that stopped reporting (section 7, host timeout).
-                    while let Some(m) = ready_msg(&mut client_telemetry) {
-                        match m {
-                            Ok(m) => self.on_telemetry(session_no, &mut stream, m),
-                            Err(e) => {
-                                let why = e.to_string();
-                                break 'session (End::Closed, close_code::PROTOCOL_ERROR, why);
-                            }
-                        }
+                    if let Err(e) = self.before_frame(session_no, &mut client_telemetry, &mut stream) {
+                        break (End::Closed, close_code::PROTOCOL_ERROR, e.to_string());
                     }
                     if let Some(st) = &mut stream
                         && let Err(e) = self.send(&s, session_no, &mut fragmenter, st, frame)
@@ -429,6 +420,26 @@ impl Engine {
         let _ = tokio::task::spawn_blocking(move || drop(stream)).await;
         log(format_args!("session with {} ended: {why}", s.peer));
         end
+    }
+
+    /// Per frame, before it is sent: first every telemetry message that already arrived, then
+    /// the host timeout (section 7). A stalled loop must not read its own stall as a client that
+    /// stopped reporting. `Err`: the telemetry stream broke the protocol.
+    fn before_frame(
+        &self,
+        session: u32,
+        telemetry: &mut Option<MsgReceiver<TelemetryMessage>>,
+        stream: &mut Option<Stream>,
+    ) -> Result<(), Error> {
+        while let Some(m) = ready_msg(telemetry) {
+            self.on_telemetry(session, stream, m?);
+        }
+        if let Some(st) = stream
+            && let Some(kbps) = st.rate.on_silence(self.clock.now_us())
+        {
+            st.pump.set_bitrate(kbps);
+        }
+        Ok(())
     }
 
     /// One message from the client's telemetry stream (`None`: it finished). Link reports drive
@@ -552,10 +563,6 @@ impl Engine {
             Ok(datagrams) => {
                 stream.sent.bytes += frame.data.len() as u64;
                 stream.rate.set_live(frame.meta.bitrate_kbps, send_us);
-                // A client that stopped reporting gets a back-off (section 7).
-                if let Some(kbps) = stream.rate.on_silence(send_us) {
-                    pump.set_bitrate(kbps);
-                }
                 // Host frame times go to the JSONL only (the HIL harness reads them there);
                 // sending them on the telemetry stream (`TelemetryMessage::HostFrame`) would put
                 // an awaited stream write in this loop.
@@ -888,6 +895,87 @@ mod tests {
         // 12 500 bytes sent after 500 ms, over 100 ms.
         sent.bytes += 11_500;
         assert_eq!(sent.kbps(600_000), 1_000);
+    }
+
+    /// The session loop stalled past the host timeout while a report waited: `before_frame`
+    /// takes the report first, so the silence check finds a fresh one and does not cut.
+    #[tokio::test]
+    async fn a_report_that_waited_through_a_stall_prevents_the_silence_cut() {
+        let cfg = Config {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            ..Config::default()
+        };
+        let engine = Engine::bind(&cfg, &Identity::generate().unwrap()).unwrap();
+        const CAP: u32 = 20_000;
+        let mut stream = Some(Stream {
+            pump: Pump::start(Box::new(MovingBars::new(60_000, CAP)), engine.clock).unwrap(),
+            rate: RateController::new(CAP, true),
+            sent: Sent::new(engine.clock.now_us()),
+        });
+        let (_keep, mut c, mut rx) = telemetry_pair().await;
+        // The first report, then the stall: a second report waits in the stream past the timeout.
+        let st = stream.as_mut().unwrap();
+        st.on_feedback(&calm(), engine.clock.now_us());
+        c.telemetry_tx
+            .send(&TelemetryMessage::LinkFeedback(calm()))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_micros(
+            vetro_encode::rate::FEEDBACK_TIMEOUT_US + 100_000,
+        ))
+        .await;
+        engine.before_frame(0, &mut rx, &mut stream).unwrap();
+        assert_eq!(stream.unwrap().rate.bitrate_kbps(), CAP, "no silence cut");
+    }
+
+    fn calm() -> LinkFeedback {
+        LinkFeedback {
+            interval_us: 100_000,
+            delay_gradient_us: 0,
+            loss_permille: 0,
+            received_kbps: 1_000,
+            frames_lost: 0,
+        }
+    }
+
+    /// A client session and the host's receiver of its telemetry stream (one report sent to
+    /// open it, already taken); the first value keeps both endpoints open.
+    async fn telemetry_pair() -> (
+        (Host, Client, HostSession),
+        vetro_transport::ClientSession,
+        Option<MsgReceiver<TelemetryMessage>>,
+    ) {
+        let local: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let client_id = Identity::generate().unwrap();
+        let host_id = Identity::generate().unwrap();
+        let host = Host::bind(local, &host_id, Some(client_id.fingerprint())).unwrap();
+        let client = Client::bind(local, &client_id).unwrap();
+        let addr = host.local_addr().unwrap();
+        let (h, mut c) = tokio::join!(
+            async { host.accept().await.unwrap().establish().await.unwrap() },
+            async {
+                client
+                    .connect(addr, host_id.fingerprint(), None)
+                    .await
+                    .unwrap()
+            },
+        );
+        c.telemetry_tx
+            .send(&TelemetryMessage::LinkFeedback(calm()))
+            .await
+            .unwrap();
+        let streams = h.stream_acceptor();
+        let mut rx = loop {
+            let accepted = tokio::time::timeout(WAIT, streams.accept()).await.unwrap();
+            if let PeerStream::Telemetry(r) = accepted.unwrap() {
+                break Some(r);
+            }
+        };
+        tokio::time::timeout(WAIT, next_msg(&mut rx))
+            .await
+            .unwrap()
+            .unwrap();
+        ((host, client, h), c, rx)
     }
 
     /// The drain before `on_silence`: what already arrived is taken without waiting, in order,

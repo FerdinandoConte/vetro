@@ -161,7 +161,9 @@ below, for as long as this version of Vetro is distributed and at least three ye
 
 ### External libraries enabled in this build
 
-The configure line of the build enables the libraries below (``ffmpeg -version``). FFmpeg's shared build links them statically into its
+**Not the full closure:** the table is the libraries named in the build's configure line (``ffmpeg -version``) only. What they pull in statically
+(librsvg with cairo, pango, glib, pixman, libpng and vendored Rust crates; rav1e's crates; the Rust standard library) is not listed yet. That is tracked on
+issue #67 and blocks any release. FFmpeg's shared build links the libraries below statically into its
 DLLs; the three DLLs we ship contain the codec, resampling and hardware-API ones (avformat, avfilter and avdevice, which hold the others,
 are not shipped), but the full list is given because the DLLs come from this one build. The licence is our reading of each project's own licence
 file; the full text, with the project's copyright lines, is in the section "Licence texts of the FFmpeg libraries".

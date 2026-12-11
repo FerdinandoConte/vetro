@@ -42,11 +42,32 @@ $Manifest   = Join-Path $PSScriptRoot 'vdd-files.sha256'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $ProgressPreference = 'SilentlyContinue'
 
+# One line per file, "<sha256>  <relative path with />", sorted by path, LF endings. SHA256SUMS.txt (written below) is not listed.
+function Get-FileList([string]$Dir) {
+    $root = (Resolve-Path $Dir).Path.TrimEnd('\')
+    $rels = [string[]]@(Get-ChildItem -Path $Dir -Recurse -File | ForEach-Object { $_.FullName.Substring($root.Length + 1).Replace('\', '/') } | Where-Object { $_ -ne 'SHA256SUMS.txt' })
+    [Array]::Sort($rels, [StringComparer]::Ordinal)   # same order on every PC and culture
+    $lines = @($rels | ForEach-Object { '{0}  {1}' -f (Get-FileHash -Algorithm SHA256 -Path (Join-Path $Dir $_)).Hash.ToLowerInvariant(), $_ })
+    ($lines -join "`n") + "`n"
+}
+function Test-Pinned([string]$List, [string]$What) {
+    if (-not (Test-Path $Manifest)) {
+        Write-Warning 'tools/vdd-files.sha256 does not exist yet: commit the list below as that file (it pins every file for the admin install step).'
+        Write-Host $List
+        return
+    }
+    $pinned = ([IO.File]::ReadAllText($Manifest) -replace "`r`n", "`n")
+    if ($pinned -ne $List) { throw "File list of $What differs from tools/vdd-files.sha256. Nothing installed; delete third_party\vdd and third_party\vdd.pin to download it again. Got:`n$List" }
+    Write-Host "Per-file SHA-256 OK ($What, tools/vdd-files.sha256)."
+}
+
 $installed = if (Test-Path $Pin) { (Get-Content -Path $Pin -Raw).Trim() } else { '' }
 $wanted = "$Tag/$Asset"
 
 if ((Test-Path $Dest) -and ($installed -eq $wanted)) {
     Write-Host "Already installed: $Dest (pin matches $wanted; not downloaded again)."
+    # The folder is user-writable and the pin file only says what was once downloaded: check every file again.
+    Test-Pinned (Get-FileList $Dest) "installed $wanted"
 } else {
     # Checked before the download: an unknown folder is never deleted.
     if ((Test-Path $Dest) -and -not $installed) {
@@ -71,20 +92,8 @@ if ((Test-Path $Dest) -and ($installed -eq $wanted)) {
         Expand-Archive -Path $Zip -DestinationPath $Unpacked
         if (@(Get-ChildItem -Path $Unpacked -Recurse -File).Count -eq 0) { throw 'The archive is empty.' }
 
-        # One line per file, "<sha256>  <relative path with />", sorted by path, LF endings.
-        $root = (Resolve-Path $Unpacked).Path.TrimEnd('\')
-        $rels = [string[]]@(Get-ChildItem -Path $Unpacked -Recurse -File | ForEach-Object { $_.FullName.Substring($root.Length + 1).Replace('\', '/') })
-        [Array]::Sort($rels, [StringComparer]::Ordinal)   # same order on every PC and culture
-        $lines = @($rels | ForEach-Object { '{0}  {1}' -f (Get-FileHash -Algorithm SHA256 -Path (Join-Path $Unpacked $_)).Hash.ToLowerInvariant(), $_ })
-        $list = ($lines -join "`n") + "`n"
-        if (Test-Path $Manifest) {
-            $pinned = ([IO.File]::ReadAllText($Manifest) -replace "`r`n", "`n")
-            if ($pinned -ne $list) { throw "File list of $Asset differs from tools/vdd-files.sha256. Nothing installed. Got:`n$list" }
-            Write-Host "Per-file SHA-256 OK ($($lines.Count) files, tools/vdd-files.sha256)."
-        } else {
-            Write-Warning 'tools/vdd-files.sha256 does not exist yet: commit the list below as that file (it pins every file for the admin install step).'
-            Write-Host $list
-        }
+        $list = Get-FileList $Unpacked
+        Test-Pinned $list $Asset
         [IO.File]::WriteAllText((Join-Path $Unpacked 'SHA256SUMS.txt'), $list, (New-Object System.Text.UTF8Encoding($false)))
 
         if (Test-Path $Dest) {

@@ -7,7 +7,7 @@
   Steps: check the tablet, adb, gh and FFmpeg; build the engine, the analyser, the loopback bench
   (PC and tablet) and the APK, each only when tools/idle-guard.ps1 says no pause; install the APK
   and push the bench; wait until the PC is idle (bench_ok); run the ADR-0006 loopback bench on the
-  PC and on the tablet; start the engine with the GPU test pattern and a pairing code, open the
+  PC and on the tablet; start the engine with the GPU test pattern (-Pattern) and a pairing code, open the
   code on the tablet (the owner taps Pair); measure for -Seconds; stop the engine; check the
   machine again; analyse; post.
 
@@ -24,6 +24,9 @@
 
 .EXAMPLE
   powershell -NoProfile -ExecutionPolicy Bypass -File tools\hil\run-hil.ps1 -Transport wifi -NoPost -SkipBuild
+
+.EXAMPLE
+  powershell -NoProfile -ExecutionPolicy Bypass -File tools\hil\run-hil.ps1 -Transport wifi -Issue 14 -Pattern scripted -Seconds 120
 #>
 [CmdletBinding()]
 param(
@@ -32,6 +35,8 @@ param(
     [int]$Issue = 0,
     [switch]$NoPost,
     [ValidateRange(10, 3600)][int]$Seconds = 60,
+    # Engine test pattern: gpu-bars (always moving) or scripted (moving 10 s / still 10 s, per-phase summary).
+    [ValidateSet('gpu-bars', 'scripted')][string]$Pattern = 'gpu-bars',
     # How long to wait for the PC to become idle (bench_ok) before measuring anyway as NOISY.
     [ValidateRange(0, 240)][int]$WaitIdleMinutes = 30,
     # Engine listening address ip:port, e.g. the USB tethering adapter's IPv4 with :47800. Default: the engine's own choice.
@@ -186,7 +191,7 @@ Invoke-Quiet { Invoke-Adb shell $DeviceBench $BenchFrames $BenchBytes 0 } | Out-
 
 # ---- 6. Engine session with the real encoder ----------------------------------------------
 $tele = Join-Path $runDir 'telemetry.jsonl'
-$engineArgs = "--no-vdd --test-pattern gpu-bars --pair --telemetry-out `"$tele`""
+$engineArgs = "--no-vdd --test-pattern $Pattern --pair --telemetry-out `"$tele`""
 if ($Bind) { $engineArgs += " --bind $Bind" }
 $psi = New-Object System.Diagnostics.ProcessStartInfo
 $psi.FileName = $EngineExe
@@ -261,7 +266,7 @@ $hilArgs = @(
     '--telemetry', $tele, '--transport', $Transport, '--baseline', 'bench\baseline.json',
     '--guard', $guardStart, '--guard', $guardEnd, '--bench', $benchPc, '--bench', $benchTablet,
     '--date', (Get-Date -Format 'yyyy-MM-dd HH:mm'), '--commit', $commit, '--device', $model,
-    '--pattern', 'gpu-bars', '--warmup-ms', ($WarmupSec * 1000), '--out', $summary
+    '--pattern', $Pattern, '--warmup-ms', ($WarmupSec * 1000), '--out', $summary
 )
 if ($UpdateBaseline) { $hilArgs += @('--write-baseline', 'bench\baseline.json') }
 & $HilExe @hilArgs

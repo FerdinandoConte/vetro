@@ -65,3 +65,19 @@ proptest! {
         );
     }
 }
+
+#[test]
+fn scripted_schedule_matches_the_engine() {
+    use vetro_engine::source;
+    use vetro_hil::analyze;
+    assert_eq!(analyze::SCRIPT_PHASE_US, source::SCRIPT_PHASE_US);
+    for t in (0..100).map(|i| i * analyze::SCRIPT_PHASE_US / 4) {
+        for t in [t.saturating_sub(1), t] {
+            assert_eq!(
+                analyze::script_moving(t),
+                source::script_moving(t),
+                "{t} µs"
+            );
+        }
+    }
+}

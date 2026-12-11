@@ -2,7 +2,8 @@
 //! labels only: no paths, addresses, serial numbers or names.
 
 use crate::analyze::{
-    Analysis, Check, GateRow, Pct, QUIC_BUDGET_MS, QuicOverhead, Transport, Verdict, budget_p50_ms,
+    Analysis, Check, GateRow, MOTION_START_US, Pct, QUIC_BUDGET_MS, QuicOverhead, SCRIPT_PHASE_US,
+    SILENCE_US, Scripted, Transport, Verdict, budget_p50_ms,
 };
 use crate::parse::Guard;
 use std::fmt::Write;
@@ -40,6 +41,7 @@ pub fn render(
     run: &Run,
     guards: &[Guard],
     a: &Analysis,
+    scripted: Option<&Scripted>,
     verdict: Verdict,
     rows: &[GateRow],
     quic: &QuicOverhead,
@@ -203,6 +205,54 @@ pub fn render(
         }
     }
 
+    let sl = &a.silence;
+    let _ = writeln!(
+        m,
+        "### Feedback silence (no LinkFeedback for over {} ms)\n\n- {} windows, {:.1} s in all (from {0} ms after a report to the next one); keyframes inside {}, bitrate cuts inside {}\n",
+        SILENCE_US / 1000,
+        sl.windows,
+        sl.seconds,
+        sl.keyframes,
+        sl.cuts,
+    );
+
+    if let Some(s) = scripted {
+        let secs = SCRIPT_PHASE_US / 1_000_000;
+        let _ = writeln!(
+            m,
+            "### Scripted pattern (moving {secs} s, still {secs} s, after warm-up)\n\n| Stage (ms) | moving n | moving p50 | moving p99 | still n | still p50 | still p99 |\n|---|---|---|---|---|---|---|"
+        );
+        for ((name, mv), (_, st)) in s.moving.stages.iter().zip(&s.still.stages) {
+            let _ = writeln!(
+                m,
+                "| {name} | {} | {} | {} | {} | {} | {} |",
+                mv.map_or(0, |p| p.n),
+                f2(mv.map(|p| p.p50)),
+                f2(mv.map(|p| p.p99)),
+                st.map_or(0, |p| p.n),
+                f2(st.map(|p| p.p50)),
+                f2(st.map(|p| p.p99)),
+            );
+        }
+        let _ = writeln!(m);
+        for (name, p) in [("Moving", &s.moving), ("Still", &s.still)] {
+            let _ = writeln!(
+                m,
+                "- {name}: {:.0} s, keyframes {:.1}/min, bitrate changes {:.1}/min",
+                p.seconds,
+                p.per_minute(p.keyframes),
+                p.per_minute(p.bitrate_changes),
+            );
+        }
+        let _ = writeln!(
+            m,
+            "- Still→moving transitions {}, bitrate cuts within {} s after one {} (false overuse at motion start)\n\nA still phase sends no frames (as a still desktop), so its stages hold forced keyframes only.\n",
+            s.motion_starts,
+            MOTION_START_US / 1_000_000,
+            s.motion_start_cuts,
+        );
+    }
+
     let _ = writeln!(
         m,
         "### ADR-0006 exit check (QUIC vs raw UDP, loopback on each device)\n"
@@ -227,7 +277,7 @@ pub fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::analyze::{Keyframes, quic_overhead};
+    use crate::analyze::{Keyframes, Phase, Silence, quic_overhead};
     use crate::parse::Policy;
 
     fn analysis() -> Analysis {
@@ -259,6 +309,12 @@ mod tests {
                 transport_other: None,
             },
             rate: None,
+            silence: Silence {
+                windows: 2,
+                seconds: 1.19,
+                keyframes: 1,
+                cuts: 3,
+            },
         }
     }
 
@@ -304,6 +360,7 @@ mod tests {
             &run(),
             &[guard(true)],
             &analysis(),
+            None,
             Verdict::Fail,
             &rows(),
             &quic_overhead(&[]),
@@ -332,6 +389,7 @@ mod tests {
             &run(),
             &[guard(true), guard(false)],
             &analysis(),
+            None,
             Verdict::Noisy,
             &rows(),
             &quic_overhead(&[]),
@@ -341,6 +399,40 @@ mod tests {
         assert!(md.contains("Check 2: idle 12.0 min, AC, CPU 4 % → noisy"));
         assert!(md.contains("| 1.00 | worse (not gated) |"), "{md}");
         assert!(!md.contains("REGRESSED"));
+    }
+
+    #[test]
+    fn silence_is_always_reported_and_phases_only_for_the_scripted_pattern() {
+        let a = analysis();
+        let phase = |seconds, keyframes| Phase {
+            seconds,
+            stages: a.stages.clone(),
+            keyframes,
+            bitrate_changes: 6,
+        };
+        let s = Scripted {
+            moving: phase(30.0, 3),
+            still: phase(20.0, 0),
+            motion_starts: 2,
+            motion_start_cuts: 1,
+        };
+        let q = quic_overhead(&[]);
+        let md = render(&run(), &[], &a, Some(&s), Verdict::Noisy, &rows(), &q);
+        assert!(
+            md.contains("- 2 windows, 1.2 s in all (from 500 ms after a report to the next one); keyframes inside 1, bitrate cuts inside 3"),
+            "{md}"
+        );
+        assert!(
+            md.contains("| capture | 10 | 2.00 | 3.00 | 10 | 2.00 | 3.00 |"),
+            "{md}"
+        );
+        assert!(
+            md.contains("- Moving: 30 s, keyframes 6.0/min, bitrate changes 12.0/min\n- Still: 20 s, keyframes 0.0/min, bitrate changes 18.0/min\n"),
+            "{md}"
+        );
+        assert!(md.contains("transitions 2, bitrate cuts within 1 s after one 1 "));
+        let plain = render(&run(), &[], &a, None, Verdict::Noisy, &rows(), &q);
+        assert!(plain.contains("### Feedback silence") && !plain.contains("Scripted"));
     }
 
     #[test]

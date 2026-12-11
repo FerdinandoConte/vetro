@@ -17,6 +17,7 @@ usage: vetro-hil --telemetry <file.jsonl> --transport usb|wifi --baseline <basel
   --guard           idle-guard output taken before and after the run; any check that is not
                     bench_ok makes the run NOISY (never gated)
   --bench           loopback_bench output (PC and tablet) for the ADR-0006 exit check
+  --pattern         the engine's --test-pattern; scripted adds the per-phase section
   --warmup-ms       leave each session's first frames out of the stage percentiles (default 2000)
   --write-baseline  store this run's percentiles as the new baseline (valid runs only)
 
@@ -104,7 +105,8 @@ fn run(a: Args) -> Result<bool, String> {
         benches.extend(parse::bench(&read(p)?));
     }
 
-    let analysis = analyze::analyze(&t, a.warmup_ms.saturating_mul(1000));
+    let warmup_us = a.warmup_ms.saturating_mul(1000);
+    let analysis = analyze::analyze(&t, warmup_us);
     let valid = analyze::valid(&guards);
     let (verdict, rows) = analyze::gate(valid, &analysis.stages, &baseline, transport);
     let quic = analyze::quic_overhead(&benches);
@@ -115,7 +117,16 @@ fn run(a: Args) -> Result<bool, String> {
         device: &a.device,
         pattern: &a.pattern,
     };
-    let md = report::render(&info, &guards, &analysis, verdict, &rows, &quic);
+    let scripted = (a.pattern == "scripted").then(|| analyze::scripted(&t, warmup_us));
+    let md = report::render(
+        &info,
+        &guards,
+        &analysis,
+        scripted.as_ref(),
+        verdict,
+        &rows,
+        &quic,
+    );
     match &a.out {
         Some(p) => std::fs::write(p, &md).map_err(|e| format!("{}: {e}", p.display()))?,
         None => print!("{md}"),

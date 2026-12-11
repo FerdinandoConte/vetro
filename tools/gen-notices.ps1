@@ -30,7 +30,6 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-Write-Host "gen-notices: start (AllowGplDeps=$AllowGplDeps)"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 if (-not $Out) { $Out = Join-Path $RepoRoot 'target\installer\THIRD-PARTY-NOTICES.md' }
 $Header   = Join-Path $RepoRoot 'installer\notices-header.md'

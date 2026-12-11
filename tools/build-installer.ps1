@@ -35,7 +35,7 @@ $env:PATH = (Join-Path $RepoRoot 'third_party\tauri-cli') + ';' + $env:PATH
 Invoke-Step 'fetch-ffmpeg' { powershell -NoProfile -ExecutionPolicy Bypass -File tools\fetch-ffmpeg.ps1 }
 Invoke-Step 'fetch-vdd' { powershell -NoProfile -ExecutionPolicy Bypass -File tools\fetch-vdd.ps1 }
 # GPL-only code in the FFmpeg build (issue #67) is tolerated in a PR/CI build (no -Version) and refused in a release.
-$noticeArgs = if ($Version) { @() } else { @('-AllowGplDeps') }
+[string[]]$noticeArgs = if ($Version) { @() } else { @('-AllowGplDeps') }
 Invoke-Step 'gen-notices' { powershell -NoProfile -ExecutionPolicy Bypass -File tools\gen-notices.ps1 @noticeArgs }
 Invoke-Step 'cargo build engine' { cargo build --release -p vetro-engine }
 

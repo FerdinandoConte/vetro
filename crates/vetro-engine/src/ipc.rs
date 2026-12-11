@@ -6,7 +6,7 @@
 //! latest status wins). Nothing a tray sends or receives is logged: `pairing.start` replies
 //! carry the one-time token.
 
-use crate::Control;
+use crate::{Control, PairingLease};
 use std::io;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -36,6 +36,7 @@ async fn serve_for<S: AsyncRead + AsyncWrite>(
     control: Control,
     idle_limit: Duration,
 ) -> io::Result<()> {
+    let mut window = OwnedWindow::new(control.clone());
     let (rd, mut wr) = tokio::io::split(stream);
     let mut rd = BufReader::new(rd);
     let mut line = Vec::new();
@@ -55,7 +56,7 @@ async fn serve_for<S: AsyncRead + AsyncWrite>(
                     return Ok(());
                 }
                 if line.ends_with(b"\n") {
-                    let reply = handle(&control, &line, &mut events).await;
+                    let reply = handle(&control, &line, &mut events, &mut window).await;
                     line.clear();
                     wr.write_all(reply.as_bytes()).await?;
                     idle.as_mut().reset(Instant::now() + idle_limit);
@@ -89,10 +90,36 @@ async fn changed(rx: &mut Option<watch::Receiver<Status>>) -> Result<(), watch::
     }
 }
 
+/// The pairing window this connection opened last, closed when the connection ends however it
+/// ends (EOF, error, idle, task dropped), so a tray that crashes with its QR up does not leave
+/// the window open. Only that window: a later one opened by another tray or `--pair` stays.
+struct OwnedWindow {
+    control: Control,
+    lease: Option<PairingLease>,
+}
+
+impl OwnedWindow {
+    fn new(control: Control) -> Self {
+        Self {
+            control,
+            lease: None,
+        }
+    }
+}
+
+impl Drop for OwnedWindow {
+    fn drop(&mut self) {
+        if let Some(lease) = self.lease.take() {
+            self.control.release_pairing(lease);
+        }
+    }
+}
+
 async fn handle(
     control: &Control,
     line: &[u8],
     events: &mut Option<watch::Receiver<Status>>,
+    window: &mut OwnedWindow,
 ) -> String {
     let (id, req) = match parse_request(line) {
         Ok(r) => r,
@@ -109,8 +136,11 @@ async fn handle(
             *events = Some(rx);
             result_line(id, &now)
         }
-        Request::PairingStart => match control.start_pairing() {
-            Ok(p) => result_line(id, &p),
+        Request::PairingStart => match control.start_pairing_leased() {
+            Ok((p, lease)) => {
+                window.lease = Some(lease);
+                result_line(id, &p)
+            }
             Err(e) => failed(e),
         },
         Request::PairingStop => {
@@ -200,5 +230,71 @@ mod tests {
         let r = tokio::time::timeout(wait, rd.read_line(&mut line)).await;
         r.unwrap().unwrap();
         assert!(line.contains("\"id\":2"), "{line}");
+    }
+
+    /// Opens a window over a new connection; returns the client end and the serving task.
+    async fn tray_with_window(
+        control: &Control,
+    ) -> (
+        tokio::io::DuplexStream,
+        tokio::task::JoinHandle<io::Result<()>>,
+    ) {
+        let (mut client, server) = tokio::io::duplex(4096);
+        let task = tokio::spawn(serve_for(server, control.clone(), IDLE_LIMIT));
+        let line = Request::PairingStart.to_line(1);
+        client.write_all(line.as_bytes()).await.unwrap();
+        let mut reply = String::new();
+        let mut rd = BufReader::new(&mut client);
+        rd.read_line(&mut reply).await.unwrap();
+        assert!(reply.contains("\"uri\""), "{reply}");
+        (client, task)
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_ends_closes_only_the_window_it_opened() {
+        let cfg = Config {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            ..Config::default()
+        };
+        let engine = Engine::bind(&cfg, &Identity::generate().unwrap()).unwrap();
+        let control = engine.control();
+
+        // Its own window closes when the tray drops.
+        let (tray, task) = tray_with_window(&control).await;
+        assert!(control.status().pairing);
+        drop(tray);
+        task.await.unwrap().unwrap();
+        assert!(
+            !control.status().pairing,
+            "the crashed tray's window closes"
+        );
+
+        // A window opened since by another tray survives; that tray's own end closes it.
+        let (first, first_task) = tray_with_window(&control).await;
+        let (second, second_task) = tray_with_window(&control).await;
+        drop(first);
+        first_task.await.unwrap().unwrap();
+        assert!(
+            control.status().pairing,
+            "the second tray's window survives"
+        );
+        drop(second);
+        second_task.await.unwrap().unwrap();
+        assert!(!control.status().pairing);
+
+        // A `--pair` window (no connection) survives the end of a tray opened before it.
+        let (tray, task) = tray_with_window(&control).await;
+        engine.start_pairing().unwrap();
+        drop(tray);
+        task.await.unwrap().unwrap();
+        assert!(control.status().pairing, "the --pair window survives");
+
+        // A window already stopped is not stopped again over a newer one.
+        let (tray, task) = tray_with_window(&control).await;
+        control.stop_pairing();
+        engine.start_pairing().unwrap();
+        drop(tray);
+        task.await.unwrap().unwrap();
+        assert!(control.status().pairing, "the newer window survives");
     }
 }

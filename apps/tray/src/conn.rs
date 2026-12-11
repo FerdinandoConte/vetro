@@ -236,8 +236,9 @@ impl Sent {
     }
 }
 
-/// Sends each complete line (at most `MAX_MESSAGE` bytes, newline included). Ends at EOF, on a
-/// read error or an over-long line; the receiver then sees the channel close.
+/// Sends each complete line. Ends at EOF, on a read error or a line `parse_server_message`
+/// would reject as over `MAX_MESSAGE` (the reader stops one byte past it; the caller drops the
+/// connection on that parse error); the receiver then sees the channel close.
 async fn read_lines<R: AsyncRead + Unpin>(rd: R, tx: mpsc::Sender<Vec<u8>>) {
     let mut rd = BufReader::new(rd);
     loop {
@@ -246,7 +247,7 @@ async fn read_lines<R: AsyncRead + Unpin>(rd: R, tx: mpsc::Sender<Vec<u8>>) {
             .take(MAX_MESSAGE as u64 + 1)
             .read_until(b'\n', &mut line)
             .await;
-        if !matches!(n, Ok(n) if n > 0) || !line.ends_with(b"\n") || line.len() > MAX_MESSAGE {
+        if !matches!(n, Ok(n) if n > 0) || !line.ends_with(b"\n") {
             return;
         }
         if tx.send(line).await.is_err() {

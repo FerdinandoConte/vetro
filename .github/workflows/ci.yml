@@ -66,9 +66,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
-          tool: cargo-deny@0.22.1,cargo-audit@0.23.0
+          tool: ${{ runner.os == 'Linux' && 'cargo-deny@0.22.1,cargo-audit@0.23.0' || 'cargo-deny@0.22.1' }}
       - run: cargo deny check
-      - run: cargo audit
+      # Linux only: some Windows images lack unzip (needed for the cargo-audit zip); audit reads only the OS-independent Cargo.lock and cargo deny checks the same advisories on both OSes.
+      - if: runner.os == 'Linux'
+        run: cargo audit
 
   # Short libFuzzer smoke run of the protocol parsers (ARCHITECTURE section 15); longer runs are nightly.
   # Not a required check: a new crash shows up here first, and is fixed before merge by review.

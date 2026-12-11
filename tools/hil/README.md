@@ -88,7 +88,8 @@ is corrected; its error is at most min RTT / 2. The summary also reports:
   first report), their total time, and the keyframes and bitrate cuts captured inside them: the
   IDRs the host's silence timeout costs on QSV/AMF/MF;
 - **scripted pattern** (`-Pattern scripted` only): the schedule is replayed from each session's
-  first frame (`vetro_engine::source::script_moving`, a copy here checked by a test), then per
+  first frame (the engine's zero too; it ends each moving phase up to 40 ms early, so every frame
+  is filed in the phase it was captured in) (`vetro_engine::source::script_moving`, a copy here checked by a test), then per
   phase after the warm-up: n/p50/p99 of every stage, seconds, keyframes and bitrate changes per
   minute; and the still→moving transitions with the bitrate cuts on frames captured within 1 s of
   one (false overuse at motion start). Still phases send no frames, so their stages hold forced

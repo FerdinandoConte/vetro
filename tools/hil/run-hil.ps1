@@ -36,7 +36,7 @@ param(
     [switch]$NoPost,
     [ValidateRange(10, 3600)][int]$Seconds = 60,
     # Engine test pattern: gpu-bars (always moving) or scripted (moving 10 s / still 10 s, per-phase summary).
-    [ValidateSet('gpu-bars', 'scripted')][string]$Pattern = 'gpu-bars',
+    [ValidateSet('gpu-bars', 'scripted', IgnoreCase = $false)][string]$Pattern = 'gpu-bars',
     # How long to wait for the PC to become idle (bench_ok) before measuring anyway as NOISY.
     [ValidateRange(0, 240)][int]$WaitIdleMinutes = 30,
     # Engine listening address ip:port, e.g. the USB tethering adapter's IPv4 with :47800. Default: the engine's own choice.
@@ -99,7 +99,7 @@ function Wait-BuildSlot {
 }
 
 # ---- 1. Checks that need no build ---------------------------------------------------------
-if ($UpdateBaseline -and $Pattern -ne 'gpu-bars') { Stop-Run 2 'La base di confronto (-UpdateBaseline) si misura solo con -Pattern gpu-bars: togli uno dei due.' }
+if ($UpdateBaseline -and $Pattern -cne 'gpu-bars') { Stop-Run 2 'La base di confronto (-UpdateBaseline) si misura solo con -Pattern gpu-bars: togli uno dei due.' }
 if (-not $NoPost -and $Issue -le 0) { Stop-Run 2 'Manca -Issue (il numero della issue di tappa, per la M1 e'' 14), oppure usa -NoPost.' }
 
 $adb = (Get-Command adb -ErrorAction SilentlyContinue).Source

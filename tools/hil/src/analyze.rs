@@ -431,13 +431,15 @@ pub struct Scripted {
     pub still: Phase,
     /// Still→moving transitions after the warm-up.
     pub motion_starts: u64,
-    /// Bitrate cuts decided within [`MOTION_START_US`] of one of them: on frames captured up to
-    /// [`ENCODER_SWAP_US`] later still.
+    /// Bitrate cuts on frames captured within [`MOTION_START_US`] + [`ENCODER_SWAP_US`] (1.5 s)
+    /// of one of them: an upper bound of the cuts decided in its first second.
     pub motion_start_cuts: usize,
 }
 
 /// Splits a `--test-pattern scripted` run by phase, the schedule replayed from each session's
-/// first frame (the engine starts it at its first frame too).
+/// first frame (the engine's zero too). Frames are filed by `capture_us`; the engine ends each
+/// moving phase up to 40 ms early (`SCRIPT_STOP_EARLY`), so no frame lands in a still phase and
+/// moving time is over-counted by at most 0.4 %.
 pub fn scripted(t: &Telemetry, warmup_us: u64) -> Scripted {
     let mut secs = [0.0f64; 2];
     let mut host: [Vec<HostFrame>; 2] = Default::default();

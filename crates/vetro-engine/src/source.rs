@@ -196,11 +196,16 @@ pub fn script_moving(elapsed_us: u64) -> bool {
 /// `--test-pattern scripted`: `inner` (gpu-bars) during the moving phases of [`script_moving`];
 /// during the still phases no frame at all, as damage-driven capture gives for a still desktop
 /// (ARCHITECTURE section 5.2), except a forced keyframe, which `inner` makes (one bar step on).
+/// A moving phase stops [`SCRIPT_STOP_EARLY`] before its end, so no frame is captured after it.
 pub struct Scripted {
     inner: Box<dyn VideoSource>,
-    /// Host clock of the first call.
+    /// `capture_us` of the first frame: the schedule's zero, as `tools/hil` replays it.
     start_us: Option<u64>,
 }
+
+/// `inner` captures up to [`MAX_BLOCK`] after the call (its pacer's wait), plus the sleep's
+/// overshoot: twice that is the margin.
+pub const SCRIPT_STOP_EARLY: Duration = Duration::from_millis(2 * MAX_BLOCK.as_millis() as u64);
 
 impl Scripted {
     pub fn new(inner: Box<dyn VideoSource>) -> Self {
@@ -218,10 +223,14 @@ impl VideoSource for Scripted {
         clock: &Clock,
         out: &mut Vec<u8>,
     ) -> Option<FrameMeta> {
-        let now = clock.now_us();
-        let elapsed = now.saturating_sub(*self.start_us.get_or_insert(now));
-        if force_keyframe || script_moving(elapsed) {
-            return self.inner.next_frame(force_keyframe, clock, out);
+        let elapsed = self
+            .start_us
+            .map_or(0, |s| clock.now_us().saturating_sub(s));
+        let ahead = elapsed.saturating_add(SCRIPT_STOP_EARLY.as_micros() as u64);
+        if force_keyframe || (script_moving(elapsed) && script_moving(ahead)) {
+            let meta = self.inner.next_frame(force_keyframe, clock, out)?;
+            self.start_us.get_or_insert(meta.capture_us);
+            return Some(meta);
         }
         // Still: wait like a capture that saw no damage, waking at the next phase.
         let to_next = SCRIPT_PHASE_US - elapsed % SCRIPT_PHASE_US;
@@ -397,6 +406,45 @@ mod tests {
         }
     }
 
+    /// Frames captured while calling for `ms` from `elapsed_us` into the schedule.
+    fn scripted_captures(elapsed_us: u64, ms: u64) -> Vec<u64> {
+        let clock = Clock(
+            Instant::now()
+                .checked_sub(Duration::from_secs(30))
+                .expect("uptime above 30 s"),
+        );
+        let mut s = Scripted::new(Box::new(MovingBars::new(60_000, 8_000)));
+        let start = clock.now_us() - elapsed_us;
+        s.start_us = Some(start);
+        let (mut buf, mut out) = (Vec::new(), Vec::new());
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_millis(ms) {
+            if let Some(m) = s.next_frame(false, &clock, &mut buf) {
+                out.push(m.capture_us - start);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn scripted_frames_are_captured_inside_moving_phases() {
+        // Across moving → still (10 s) and still → moving (20 s), at 60 Hz.
+        for (from, before, after) in [(9_900_000, true, false), (19_900_000, false, true)] {
+            let c = scripted_captures(from, 300);
+            assert!(c.iter().all(|t| script_moving(*t)), "{c:?}");
+            assert_eq!(
+                c.iter().any(|t| t % SCRIPT_PHASE_US > 9_000_000),
+                before,
+                "{c:?}"
+            );
+            assert_eq!(
+                c.iter().any(|t| t % SCRIPT_PHASE_US < 1_000_000),
+                after,
+                "{c:?}"
+            );
+        }
+    }
+
     #[test]
     fn scripted_sends_nothing_while_still_except_forced_keyframes() {
         // A clock 30 s old, so the phase can be moved by setting `start_us`.
@@ -409,6 +457,11 @@ mod tests {
         let mut buf = Vec::new();
         let m = s.next_frame(false, &clock, &mut buf).unwrap();
         assert!(m.keyframe, "moving first: the opening frame comes at once");
+        assert_eq!(
+            s.start_us,
+            Some(m.capture_us),
+            "the schedule starts at the first capture"
+        );
         assert!(s.next_frame(false, &clock, &mut buf).is_some());
 
         // 15 s in: still.

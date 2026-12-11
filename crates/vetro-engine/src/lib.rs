@@ -881,4 +881,36 @@ mod tests {
         assert!(matches!(ready_msg(&mut rx), Some(Ok(None))), "end of stream");
         assert!(rx.is_none() && ready_msg(&mut rx).is_none());
     }
+
+    /// Cost per frame of the drain on an idle telemetry stream (the usual case): `cargo test
+    /// --release -p vetro-engine --lib bench -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore = "micro-benchmark"]
+    #[allow(clippy::print_stderr)] // the result is the printout
+    async fn bench_ready_msg_idle() {
+        let local: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let client_id = Identity::generate().unwrap();
+        let host_id = Identity::generate().unwrap();
+        let host = Host::bind(local, &host_id, Some(client_id.fingerprint())).unwrap();
+        let client = Client::bind(local, &client_id).unwrap();
+        let addr = host.local_addr().unwrap();
+        let (h, mut c) = tokio::join!(
+            async { host.accept().await.unwrap().establish().await.unwrap() },
+            async { client.connect(addr, host_id.fingerprint(), None).await.unwrap() },
+        );
+        c.telemetry_tx.send(&report(0)).await.unwrap();
+        let mut rx = loop {
+            if let PeerStream::Telemetry(r) = h.stream_acceptor().accept().await.unwrap() {
+                break Some(r);
+            }
+        };
+        assert!(ready_msg(&mut rx).is_some());
+        let n = 1_000_000u32;
+        let t = std::time::Instant::now();
+        for _ in 0..n {
+            assert!(std::hint::black_box(ready_msg(&mut rx)).is_none());
+        }
+        let ns = t.elapsed().as_nanos() as f64 / f64::from(n);
+        eprintln!("ready_msg on an idle stream: {ns:.1} ns per call");
+    }
 }

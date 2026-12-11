@@ -122,8 +122,10 @@ impl Reconnect {
 }
 
 /// [`run`], reconnecting after [`Error::HostError`] as [`Reconnect`] allows; `stop` is honoured
-/// while waiting too. Gives [`Error::HostError`] once it gives up. While waiting and until the
-/// next `Configure`, `stats` reads as reconnecting.
+/// while waiting too. Once retrying, an attempt that ends before `Configure` with a connection
+/// error (the engine restarting, or an older engine closing with code 1 when its encoder does
+/// not open) counts as one more failure, like a host error. Gives [`Error::HostError`] once it
+/// gives up. While waiting and until the next `Configure`, `stats` reads as reconnecting.
 pub async fn run_reconnecting<D: Decoder>(
     client: &Client,
     cfg: &Config,
@@ -134,18 +136,26 @@ pub async fn run_reconnecting<D: Decoder>(
     tokio::pin!(stop);
     let mut policy = Reconnect::default();
     let mut cfg = cfg.clone();
+    let mut retrying = false;
     loop {
         let mut configured = None;
-        match run_session(client, &cfg, decoder, stats, &mut stop, &mut configured).await {
-            Err(Error::HostError) => {}
-            r => return r,
+        let r = run_session(client, &cfg, decoder, stats, &mut stop, &mut configured).await;
+        let retry = match &r {
+            Err(Error::HostError) => true,
+            Err(Error::Transport(_)) => retrying && configured.is_none(),
+            _ => false,
+        };
+        if !retry {
+            return r;
         }
+        retrying = true;
         let streamed = configured.map_or(Duration::ZERO, |t: Instant| t.elapsed());
         let Some(wait) = policy.after_host_error(streamed) else {
             return Err(Error::HostError);
         };
         stats.set_reconnecting();
-        // A host error comes only after `Configure`, so the host has redeemed the token.
+        // The host redeemed the token when the first session was set up: retries are the
+        // reconnects of a paired device.
         cfg.pair_token = None;
         tokio::select! {
             () = tokio::time::sleep(wait) => {}

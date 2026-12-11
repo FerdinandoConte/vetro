@@ -453,6 +453,43 @@ async fn after_a_host_error_the_client_reconnects_by_itself() {
 }
 
 #[tokio::test]
+async fn retries_that_fail_before_configure_use_up_the_back_off_then_end_as_a_host_error() {
+    // The GPU reset that made the host close with code 4 is still going on: every retry gets
+    // as far as `Capabilities` and is closed again, by an older engine with code 1 (its encoder
+    // did not open) or by this one with code 4. All 5 attempts are used, then the host error.
+    let rig = Rig::new(true);
+    let run = spawn(&rig, rig.config(None), vec![], None, true);
+    let h = configured(&rig, &run).await;
+    let t = std::time::Instant::now();
+    h.close(close_code::HOST_ERROR);
+    for attempt in 0..session::Reconnect::ATTEMPTS {
+        let mut h = within(async { rig.host.accept().await.unwrap().establish().await })
+            .await
+            .unwrap();
+        assert!(matches!(
+            within(h.control_rx.recv()).await.unwrap(),
+            Some(ControlMessage::Capabilities(_))
+        ));
+        let code = if attempt % 2 == 0 {
+            close_code::PROTOCOL_ERROR
+        } else {
+            close_code::HOST_ERROR
+        };
+        h.close(code);
+    }
+    assert!(matches!(
+        within(run.task).await.unwrap(),
+        Err(Error::HostError)
+    ));
+    // Waits of 0.5, 1, 2, 4 and 8 s before the 5 retries; after the last one it gives up.
+    assert!(
+        t.elapsed() >= Duration::from_millis(15_500),
+        "{:?}",
+        t.elapsed()
+    );
+}
+
+#[tokio::test]
 async fn a_lost_frame_is_requested_as_a_keyframe_with_its_id() {
     let rig = Rig::new(true);
     let mut run = start(&rig, None, vec![]);

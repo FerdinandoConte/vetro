@@ -33,9 +33,9 @@
 //! its first report (its uplink or telemetry stream stalled) gets a back-off to [`BACKOFF`] ×
 //! the target every [`FEEDBACK_TIMEOUT_US`] of silence ([`RateController::on_silence`]); one
 //! that never reported keeps the cap, since there is nothing to judge the link by. An encoder
-//! that cannot retarget live takes the first silence cut at the first timeout and further ones
-//! at most every [`SLOW_INCREASE_INTERVAL_US`], so a stalled uplink does not cost an IDR every
-//! timeout.
+//! that cannot retarget live takes a silence cut only [`SLOW_INCREASE_INTERVAL_US`] after the
+//! last applied change (an IDR each), whatever reports came in between, so neither a stalled
+//! uplink nor reports arriving just past the timeout cost an IDR every timeout.
 
 use vetro_protocol::messages::{LINK_FEEDBACK_INTERVAL_US, LinkFeedback};
 
@@ -104,8 +104,6 @@ pub struct RateController {
     fec_percent: u8,
     /// When the last report arrived (or the last silence back-off); `None` before the first.
     last_report_us: Option<u64>,
-    /// A silence back-off happened since the last report.
-    silent: bool,
 }
 
 impl RateController {
@@ -127,7 +125,6 @@ impl RateController {
             last_overuse: false,
             fec_percent: 10,
             last_report_us: None,
-            silent: false,
         }
     }
 
@@ -152,7 +149,6 @@ impl RateController {
     /// host sent over the same interval.
     pub fn on_feedback(&mut self, fb: &LinkFeedback, now_us: u64, sent_kbps: u32) -> Decision {
         self.last_report_us = Some(now_us);
-        self.silent = false;
         self.fec_percent = fec_percent(fb.loss_permille);
         let decision = |s: &Self, b| Decision {
             bitrate_kbps: b,
@@ -229,19 +225,17 @@ impl RateController {
     /// Call often (the engine calls it per sent frame). After [`FEEDBACK_TIMEOUT_US`] without a
     /// report, and again after each further timeout, backs off to [`BACKOFF`] × the target and
     /// starts a hold; returns the new bitrate when it changed. Before the first report: `None`.
-    /// Without a live retarget, cuts after the first of one silence wait
-    /// [`SLOW_INCREASE_INTERVAL_US`] since the last applied change (each one is an IDR).
+    /// Without a live retarget, a cut also waits [`SLOW_INCREASE_INTERVAL_US`] after the last
+    /// applied change of any kind: each one is an IDR.
     pub fn on_silence(&mut self, now_us: u64) -> Option<u32> {
         let last = self.last_report_us?;
         if now_us < last.saturating_add(FEEDBACK_TIMEOUT_US)
-            || (self.silent
-                && !self.live_retarget
+            || (!self.live_retarget
                 && now_us < self.applied_us.saturating_add(SLOW_INCREASE_INTERVAL_US))
         {
             return None;
         }
         self.last_report_us = Some(now_us);
-        self.silent = true;
         self.hold_until_us = now_us.saturating_add(HOLD_US);
         let base = self.target.min(f64::from(self.applied));
         self.target = (base * BACKOFF).max(f64::from(self.min));
@@ -483,40 +477,61 @@ mod tests {
     }
 
     #[test]
-    fn silence_on_a_slow_encoder_cuts_once_then_every_five_seconds() {
-        // QSV/AMF/MF: every change is a new encoder and an IDR. 10 s of silence, a frame every
-        // 16 ms: one cut at the first timeout, then one per SLOW_INCREASE_INTERVAL_US, instead
-        // of one per timeout (20).
-        let cuts = |live_retarget| {
+    fn silence_on_a_slow_encoder_costs_at_most_one_idr_per_five_seconds() {
+        // QSV/AMF/MF: every change is a new encoder and an IDR. The engine calls `on_silence`
+        // for every frame (every 16 ms here); the timeline starts at 10 s, well after the
+        // controller's start. Returns (times of the silence cuts, every applied change).
+        const START: u64 = 10_000_000;
+        let run = |live_retarget: bool, reports: &dyn Fn(u64) -> Option<LinkFeedback>| {
             let mut rc = RateController::new(MAX, live_retarget);
-            rc.on_feedback(&fb(0, 0, MAX), 100_000, MAX);
-            let first = 100_000 + FEEDBACK_TIMEOUT_US;
-            let mut at = Vec::new();
-            for t in (100_000..=10_100_000).step_by(16_000) {
-                if rc.on_silence(t).is_some() {
-                    at.push(t);
+            let (mut cuts, mut changes) = (Vec::new(), 0);
+            for t in (START..=START + 10_000_000).step_by(16_000) {
+                if let Some(f) = reports(t - START) {
+                    let sent = rc.bitrate_kbps();
+                    if let Some(b) = rc.on_feedback(&f, t, sent).bitrate_kbps {
+                        rc.set_live(b, t);
+                        changes += 1;
+                    }
+                }
+                if let Some(b) = rc.on_silence(t) {
+                    rc.set_live(b, t);
+                    cuts.push(t - START);
+                    changes += 1;
                 }
             }
-            (rc, first, at)
+            (rc, cuts, changes)
         };
-        let (mut rc, first, at) = cuts(false);
-        assert_eq!(at.len(), 2, "{at:?}");
-        assert!(at[0] >= first && at[0] < first + 16_000, "{at:?}");
-        assert_eq!(
-            at[1] - at[0],
-            SLOW_INCREASE_INTERVAL_US.next_multiple_of(16_000)
-        );
+        let first_only = |t: u64| (t == 0).then(|| fb(0, 0, MAX));
+
+        // 10 s of silence after one report: a cut at the first timeout, the next 5 s later
+        // (both on a frame tick), instead of one per timeout.
+        let (mut rc, cuts, _) = run(false, &first_only);
+        assert_eq!(cuts, [512_000, 5_520_000]);
         assert_eq!(rc.bitrate_kbps(), 36_125, "0.85² × 50 000");
-        // A report ends the silence: the next one cuts at its first timeout again.
-        let back = 10_200_000;
+        // After a report the timeout runs again, and the spacing still holds.
+        let back = START + 10_200_000;
         rc.on_feedback(&fb(0, 0, 36_125), back, 36_125);
         assert_eq!(rc.on_silence(back + FEEDBACK_TIMEOUT_US), Some(30_706));
-        // A live encoder keeps cutting every timeout.
-        assert_eq!(
-            cuts(true).2.len(),
-            19,
-            "every 512 ms: the timeout rounded up to a frame"
-        );
+        // A live encoder keeps cutting every timeout (512 ms: rounded up to a frame).
+        assert_eq!(run(true, &first_only).1.len(), 19);
+
+        // Calm reports every 600 ms, just past the timeout (Wi-Fi power save): each report
+        // used to start a new "first" silence cut (16 IDRs, 50 000 → 3 710). Now 2 IDRs.
+        let late = |t: u64| (t % 600_000 < 16_000).then(|| fb(0, 0, MAX));
+        let (rc, cuts, changes) = run(false, &late);
+        assert_eq!((cuts.len(), changes), (2, 2), "{cuts:?}");
+        assert!(rc.bitrate_kbps() >= 36_125, "{}", rc.bitrate_kbps());
+
+        // An overuse cut at 400 ms, then silence: the silence cut waits 5 s after that IDR
+        // (it used to follow 512 ms later).
+        let overuse = |t: u64| match t {
+            0 => Some(fb(0, 0, MAX)),
+            400_000 => Some(fb(5_000, 0, 40_000)),
+            _ => None,
+        };
+        let (_, cuts, changes) = run(false, &overuse);
+        assert_eq!(changes, 1 + cuts.len());
+        assert!(cuts[0] >= 400_000 + SLOW_INCREASE_INTERVAL_US, "{cuts:?}");
     }
 
     #[test]

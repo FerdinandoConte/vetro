@@ -198,6 +198,74 @@ fn field(line: &str, name: &str) -> u64 {
 
 const CAP: u32 = 2_000;
 
+/// No encoder opens for the session (here: AV1 only, which Alder Lake cannot encode; on a CI
+/// runner without a GPU nothing opens at all): the host closes with code 4, host error, so
+/// the client retries, not code 1. A GPU that does encode AV1 answers `Configure` and the test
+/// prints why it passes.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_encoder_that_does_not_open_is_a_host_error() {
+    let cfg = Config {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        pattern: TestPattern::GpuBars,
+        ..Config::default()
+    };
+    let engine = Engine::bind(&cfg, &Identity::generate().unwrap()).unwrap();
+    let (addr, fp, token) = (
+        engine.local_addr().unwrap(),
+        engine.fingerprint(),
+        engine.start_pairing().unwrap(),
+    );
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let run = tokio::spawn(engine.run(async {
+        let _ = stopped.await;
+    }));
+    let client = Client::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        &Identity::generate().unwrap(),
+    )
+    .unwrap();
+    let mut session = client.connect(addr, fp, Some(token)).await.unwrap();
+    let caps = Capabilities {
+        display: Some(Display {
+            width: 1280,
+            height: 720,
+            refresh_mhz: 60_000,
+            density_dpi: 274,
+        }),
+        codecs: vec![CodecSupport {
+            profile: Profile::Av1Main,
+            max_width: 4096,
+            max_height: 4096,
+            max_refresh_mhz: 240_000,
+        }],
+    };
+    session
+        .control_tx
+        .send(&ControlMessage::Capabilities(caps))
+        .await
+        .unwrap();
+    match tokio::time::timeout(WAIT, session.control_rx.recv())
+        .await
+        .unwrap()
+    {
+        Ok(Some(ControlMessage::Configure(_))) => {
+            eprintln!("skipped: this GPU encodes AV1");
+        }
+        _ => {
+            let end = tokio::time::timeout(WAIT, session.closed()).await.unwrap();
+            let vetro_transport::Error::HostError = end else {
+                panic!("expected close code 4, got {end}");
+            };
+        }
+    }
+    stop.send(()).unwrap();
+    tokio::time::timeout(WAIT, run)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn gpu_bars_stream_real_hevc_and_follow_rate_control() {
     if !have_encoder() {

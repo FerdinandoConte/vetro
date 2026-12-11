@@ -375,6 +375,8 @@ impl Engine {
                     Ok(Some(m)) => match self.on_control(&mut s, m, &mut stream).await {
                         Ok(true) => {}
                         Ok(false) => break (End::Closed, close_code::NORMAL, "client said bye".into()),
+                        // No encoder opened (e.g. during a GPU reset): reconnecting may succeed.
+                        Err(Error::HostError) => break (End::Closed, close_code::HOST_ERROR, "video source did not open".into()),
                         Err(e) => break (End::Closed, close_code::PROTOCOL_ERROR, e.to_string()),
                     },
                     Ok(None) => break (End::Closed, close_code::NORMAL, "control stream finished".into()),
@@ -509,6 +511,7 @@ impl Engine {
     }
 
     /// Negotiates the codec, opens the source, answers `Configure` and starts the pump.
+    /// `Err(Error::HostError)`: the source did not open (the session closes with code 4).
     async fn start_stream(&self, s: &mut HostSession, caps: Capabilities) -> Result<Stream, Error> {
         let d = caps
             .display
@@ -527,7 +530,7 @@ impl Engine {
         let (source, profile, live_retarget) =
             tokio::task::spawn_blocking(move || open_source(pattern, &candidates, w, h, hz, kbps))
                 .await
-                .map_err(|_| Error::Protocol("source setup panicked"))??;
+                .map_err(|_| Error::HostError)??;
         if backend::is_experimental(profile) {
             log(format_args!("streaming {profile:?} (experimental)"));
         }
@@ -828,9 +831,10 @@ fn gpu_bars(
     use vetro_encode::d3d11::{Bars, Device};
     use vetro_encode::ffmpeg::{FfmpegEncoder, Surface};
 
+    // The GPU or its encoder failed (a reset, a driver update): code 4, the client retries.
     let fail = |e: vetro_encode::Error| {
         log(format_args!("encoder: {e}"));
-        Error::Protocol("no hardware encoder for the negotiated codecs")
+        Error::HostError
     };
     let device = Device::open(None).map_err(fail)?;
     let bars = Bars::new(&device, width, height).map_err(fail)?;

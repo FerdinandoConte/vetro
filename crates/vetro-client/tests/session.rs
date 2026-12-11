@@ -490,6 +490,41 @@ async fn retries_that_fail_before_configure_use_up_the_back_off_then_end_as_a_ho
 }
 
 #[tokio::test]
+async fn a_device_unpaired_during_the_back_off_stops_at_the_first_retry() {
+    // The owner unpairs the tablet, then the host fails: the retry's handshake is refused, and
+    // that ends it at once as a failed connection, not after 5 retries as a host error.
+    let rig = Rig::new(true);
+    let run = spawn(&rig, rig.config(None), vec![], None, true);
+    let h = configured(&rig, &run).await;
+    assert!(rig.host.unpair(&rig.client_fp));
+    let t = std::time::Instant::now();
+    h.close(close_code::HOST_ERROR);
+    // The host keeps accepting, as the engine does, and refuses the unpaired device.
+    let accept = async {
+        while let Some(c) = rig.host.accept().await {
+            let _ = c.establish().await;
+        }
+        std::future::pending().await
+    };
+    let r = tokio::select! {
+        r = within(run.task) => r.unwrap(),
+        () = accept => unreachable!(),
+    };
+    assert!(
+        matches!(r, Err(Error::Transport(TransportError::Handshake(_)))),
+        "{r:?}"
+    );
+    // One back-off wait (0.5 s), not the second (1 s more).
+    let first = session::Reconnect::FIRST_WAIT;
+    assert!(
+        (first..first + Duration::from_secs(1)).contains(&t.elapsed()),
+        "{:?}",
+        t.elapsed()
+    );
+    assert!(run.stats.snapshot().reconnecting);
+}
+
+#[tokio::test]
 async fn a_lost_frame_is_requested_as_a_keyframe_with_its_id() {
     let rig = Rig::new(true);
     let mut run = start(&rig, None, vec![]);

@@ -124,7 +124,8 @@ impl Reconnect {
 /// [`run`], reconnecting after [`Error::HostError`] as [`Reconnect`] allows; `stop` is honoured
 /// while waiting too. Once retrying, an attempt that ends before `Configure` with a connection
 /// error (the engine restarting, or an older engine closing with code 1 when its encoder does
-/// not open) counts as one more failure, like a host error. Gives [`Error::HostError`] once it
+/// not open) counts as one more failure, like a host error; a rejected TLS handshake (unpaired)
+/// does not, and ends it with that error. Gives [`Error::HostError`] once it
 /// gives up. While waiting and until the next `Configure`, `stats` reads as reconnecting.
 pub async fn run_reconnecting<D: Decoder>(
     client: &Client,
@@ -142,7 +143,13 @@ pub async fn run_reconnecting<D: Decoder>(
         let r = run_session(client, &cfg, decoder, stats, &mut stop, &mut configured).await;
         let retry = match &r {
             Err(Error::HostError) => true,
-            Err(Error::Transport(_)) => retrying && configured.is_none(),
+            // A rejected handshake (the device was unpaired, or the pin no longer matches)
+            // will not heal by retrying, and is not a host error: it ends at once.
+            Err(Error::Transport(e)) => {
+                retrying
+                    && configured.is_none()
+                    && !matches!(e, vetro_transport::Error::Handshake(_))
+            }
             _ => false,
         };
         if !retry {

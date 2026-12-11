@@ -4352,6 +4352,7 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
+ "vetro-encode",
  "vetro-engine",
  "vetro-protocol",
 ]

@@ -809,8 +809,11 @@ fn open_source(
         )),
         #[cfg(windows)]
         TestPattern::GpuBars => gpu_bars(candidates, width, height, refresh_mhz, bitrate_kbps),
+        #[cfg(windows)]
+        TestPattern::Scripted => gpu_bars(candidates, width, height, refresh_mhz, bitrate_kbps)
+            .map(|(src, p, live)| (Box::new(source::Scripted::new(src)) as _, p, live)),
         #[cfg(not(windows))]
-        TestPattern::GpuBars => {
+        TestPattern::GpuBars | TestPattern::Scripted => {
             let _ = (width, height);
             Err(Error::Protocol("gpu-bars needs Windows"))
         }

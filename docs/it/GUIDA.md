@@ -135,10 +135,16 @@ Lasciare il tablet collegato vuol dire "sì, puoi provare". Se non lo colleghi, 
 
 1. **Una volta sola**, in PowerShell nella cartella del progetto: `rustup target add aarch64-linux-android` (serve per compilare la parte del tablet). Se Claude te lo dice, anche `adb uninstall dev.vetro.app` (l'app sul tablet era firmata in un altro modo; cancella gli abbinamenti salvati nel tablet).
 2. Collega il **tablet** con il cavo USB, schermo acceso e sbloccato, sullo stesso Wi-Fi del PC. Il **PC** in carica. Se il motore di Vetro è già acceso, chiudilo (Ctrl+C nella sua finestra): la prova ne avvia uno suo.
-3. Avvia: `powershell -NoProfile -ExecutionPolicy Bypass -File tools\hil\run-hil.ps1 -Transport wifi -Issue 14`
+3. Avvia, per la prima prova: `powershell -NoProfile -ExecutionPolicy Bypass -File tools\hil\run-hil.ps1 -Transport wifi -Issue 14 -Pattern scripted -Seconds 120` (disegno "a fasi": 10 secondi di immagine in movimento e 10 secondi di schermo fermo, come un desktop su cui non succede niente, per 2 minuti). Quando Claude ti chiede di misurare la **base di confronto**, usa invece `powershell -NoProfile -ExecutionPolicy Bypass -File tools\hil\run-hil.ps1 -Transport wifi -Issue 14 -UpdateBaseline` (barre sempre in movimento: solo questa prova fa da base e da controllo).
 4. **Da quel momento non toccare il PC** (né mouse né tastiera): la misura vale solo dopo 10 minuti di PC fermo. Il tablet puoi toccarlo.
 5. Quando il PC fa **tre bip**, **sblocca il tablet** (lo schermo si accende da solo) e tocca **Pair**. Lascia il tablet sullo stream finché il comando non finisce (qualche minuto).
 6. Il riassunto finisce da solo sulla issue della tappa. Se il comando scrive "PROBLEMA", copia a Claude la riga.
+
+**Le righe nuove del riassunto, in parole semplici** (la prova "a fasi" non fa mai da controllo: il riassunto scrive "not gated"):
+- **Feedback silence** ("silenzio del tablet"): il tablet manda al PC un resoconto ogni decimo di secondo. Se per più di mezzo secondo non arriva nulla, il PC abbassa la qualità per prudenza. Qui vedi quante volte è successo, per quanto tempo in tutto, e quante immagini complete (keyframe, le più pesanti) e quanti abbassamenti di qualità ci sono stati in quei momenti. Meno è, meglio è.
+- **Scripted pattern** (solo con `-Pattern scripted`): i tempi di ogni passaggio divisi tra le fasi in movimento ("moving") e quelle ferme ("still"). Nelle fasi ferme il PC non manda immagini, quindi lì le righe sono quasi vuote: è giusto così.
+- **Moving / Still**: quante immagini complete e quanti cambi di qualità al minuto in ciascuna fase. Sullo schermo fermo i cambi di qualità sono sempre zero, perché non parte nessuna immagine: una decisione presa a schermo fermo si vede sulla prima immagine in movimento.
+- **Still→moving transitions**: quante volte lo schermo è ripartito dopo una pausa, e quante volte il PC ha abbassato la qualità nel primo secondo dopo la ripartenza. Quegli abbassamenti possono essere falsi allarmi: Claude li controlla.
 
 Se il PC non resta fermo abbastanza, la misura viene segnata **NOISY**: non è un errore, solo non conta per il controllo.
 

@@ -28,7 +28,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\hil\run-hil.ps1 -Trans
 | `-WaitIdleMinutes <n>` | How long to wait for `bench_ok` before measuring anyway as NOISY (default 30). |
 | `-Bind <ip:port>` | Engine address, e.g. the USB tethering adapter's IPv4 with port 47800. |
 | `-SkipBuild` | Use the binaries already in `target/`. |
-| `-UpdateBaseline` | Write this run's percentiles into `bench/baseline.json` (valid runs only); merge by PR. |
+| `-UpdateBaseline` | Write this run's percentiles into `bench/baseline.json` (valid `gpu-bars` runs only); merge by PR. |
 
 Exit code: 0 done (gate passed, noisy, or no baseline yet), 10 performance gate failed,
 2 wrong parameters (1 if PowerShell rejects one itself), 3 setup, device or run problem (the
@@ -92,7 +92,11 @@ is corrected; its error is at most min RTT / 2. The summary also reports:
   phase after the warm-up: n/p50/p99 of every stage, seconds, keyframes and bitrate changes per
   minute; and the still→moving transitions with the bitrate cuts on frames captured within 1 s of
   one (false overuse at motion start). Still phases send no frames, so their stages hold forced
-  keyframes only;
+  keyframes only and their bitrate changes per minute are zero by construction (a decision taken
+  while still shows on the next moving frame). Frames up to 500 ms after a silence window or
+  after the first second of a moving phase still count, because a replacement encoder's IDR
+  (QSV/AMF/MF) comes about 200 ms after the decision. A scripted run is never gated and
+  `-UpdateBaseline` refuses it: the baseline is gpu-bars only;
 - **ADR-0006 exit check**: `loopback_bench` (`crates/vetro-transport/examples`) runs QUIC and then
   raw UDP with the same fragments on the PC and, cross-compiled, on the tablet; the sum of the two
   p99 differences must be ≤ 1 ms. Each loopback pays send and receive on one device, so the sum

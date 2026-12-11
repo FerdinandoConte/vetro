@@ -99,6 +99,7 @@ function Wait-BuildSlot {
 }
 
 # ---- 1. Checks that need no build ---------------------------------------------------------
+if ($UpdateBaseline -and $Pattern -ne 'gpu-bars') { Stop-Run 2 'La base di confronto (-UpdateBaseline) si misura solo con -Pattern gpu-bars: togli uno dei due.' }
 if (-not $NoPost -and $Issue -le 0) { Stop-Run 2 'Manca -Issue (il numero della issue di tappa, per la M1 e'' 14), oppure usa -NoPost.' }
 
 $adb = (Get-Command adb -ErrorAction SilentlyContinue).Source

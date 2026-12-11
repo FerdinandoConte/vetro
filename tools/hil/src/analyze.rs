@@ -335,16 +335,27 @@ fn sessions(t: &Telemetry) -> BTreeMap<u32, Vec<&HostFrame>> {
     sessions
 }
 
-/// The host's silence timeout (ARCHITECTURE section 7, `RateController::on_silence`).
+/// The host's silence timeout (`vetro_encode::rate::FEEDBACK_TIMEOUT_US`; a test checks the
+/// copy).
 pub const SILENCE_US: u64 = 500_000;
 
+/// How long after a rate decision its frames may still show up. On QSV/AMF/MF a change opens a
+/// replacement encoder on a helper thread (about 200 ms on Iris Xe) and its first frame, the
+/// IDR at the new bitrate, comes only then; the margin is no longer than [`SILENCE_US`], so a
+/// frame is never counted for two silence windows.
+pub const ENCODER_SWAP_US: u64 = 500_000;
+const _: () = assert!(ENCODER_SWAP_US <= SILENCE_US);
+
 /// Feedback silence: from [`SILENCE_US`] after a `LinkFeedback` until the next one (or the
-/// session's last frame), when the host's silence timeout is armed.
+/// session's last frame), when the host's silence timeout is armed (on an encoder that cannot
+/// retarget live, a silence cut comes at most every 5 s).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Silence {
     pub windows: usize,
     pub seconds: f64,
-    /// Keyframes captured inside a window: silence cuts are IDRs on QSV/AMF/MF.
+    /// Keyframes and cuts captured inside a window or up to [`ENCODER_SWAP_US`] after it (an
+    /// upper bound: a cut right after the next report counts too). Silence cuts are IDRs on
+    /// QSV/AMF/MF.
     pub keyframes: usize,
     pub cuts: usize,
 }
@@ -372,7 +383,7 @@ fn silence(t: &Telemetry, sessions: &BTreeMap<u32, Vec<&HostFrame>>) -> Silence 
             s.windows += 1;
             s.seconds += (to - from) as f64 / 1e6;
             for (i, h) in frames.iter().enumerate() {
-                if h.capture_us > from && h.capture_us <= to {
+                if h.capture_us > from && h.capture_us <= to.saturating_add(ENCODER_SWAP_US) {
                     s.keyframes += usize::from(h.keyframe);
                     s.cuts += usize::from(i > 0 && h.bitrate_kbps < frames[i - 1].bitrate_kbps);
                 }
@@ -420,7 +431,8 @@ pub struct Scripted {
     pub still: Phase,
     /// Still→moving transitions after the warm-up.
     pub motion_starts: u64,
-    /// Bitrate cuts on frames captured within [`MOTION_START_US`] of one of them.
+    /// Bitrate cuts decided within [`MOTION_START_US`] of one of them: on frames captured up to
+    /// [`ENCODER_SWAP_US`] later still.
     pub motion_start_cuts: usize,
 }
 
@@ -437,7 +449,7 @@ pub fn scripted(t: &Telemetry, warmup_us: u64) -> Scripted {
     for frames in sessions(t).values() {
         let first = frames[0].capture_us;
         // Measured span, in time since the first frame.
-        let from = warmup_us.min(u64::MAX - first);
+        let from = warmup_us;
         let to = frames[frames.len() - 1].capture_us - first;
         if to > from {
             let moving = moving_us(to) - moving_us(from);
@@ -459,7 +471,7 @@ pub fn scripted(t: &Telemetry, warmup_us: u64) -> Scripted {
             // Since the start of this moving phase, which must be a counted transition.
             let into = elapsed % CYCLE;
             let phase_start = elapsed - into;
-            if into < MOTION_START_US && phase_start > 0 && phase_start >= from {
+            if into < MOTION_START_US + ENCODER_SWAP_US && phase_start > 0 && phase_start >= from {
                 motion_start_cuts += usize::from(prev.is_some_and(|b| h.bitrate_kbps < b));
             }
         }
@@ -605,6 +617,20 @@ pub enum Verdict {
     Noisy,
     /// No stage has a measured baseline yet: nothing to gate.
     NoBaseline,
+    /// Another pattern than [`GATED_PATTERN`]: not comparable with the baseline.
+    OtherPattern,
+}
+
+/// The baseline is measured, and the gate applied, on this pattern only (still phases change
+/// what the stages hold).
+pub const GATED_PATTERN: &str = "gpu-bars";
+
+/// `verdict` for a run of `pattern`: a pass or a failure of another pattern is not gated.
+pub fn for_pattern(verdict: Verdict, pattern: &str) -> Verdict {
+    match verdict {
+        Verdict::Pass | Verdict::Fail if pattern != GATED_PATTERN => Verdict::OtherPattern,
+        v => v,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -869,9 +895,11 @@ mod tests {
     fn idrs_and_cuts_during_feedback_silence_are_counted() {
         let mut t = run();
         let first = t.host[0].capture_us;
-        // Reports every 100 ms up to 3 s and from 4.2 s to 9 s; the run's last frame is at 9.99 s.
+        // Reports every 100 ms up to 3 s, from 4.2 s to 6 s and from 6.6 s to 9 s; the run's last
+        // frame is at 9.99 s.
         t.link = (0..=30)
-            .chain(42..=90)
+            .chain(42..=60)
+            .chain(66..=90)
             .map(|i| link(first + i * 100_000))
             .collect();
         t.host[340].keyframe = true; // 3.4 s: a gap, but under 500 ms
@@ -879,10 +907,16 @@ mod tests {
         for h in &mut t.host[390..] {
             h.bitrate_kbps = 42_500; // the silence cut at 3.9 s
         }
+        // A 600 ms hiccup: cut at 6.505 s, the replacement encoder's IDR at 6.7 s, after the
+        // next report (6.6 s).
+        t.host[670].keyframe = true;
+        for h in &mut t.host[670..] {
+            h.bitrate_kbps = 36_125;
+        }
         let s = analyze(&t, 0).silence;
-        // (3.5 s, 4.2 s] and (9.5 s, 9.99 s].
-        assert_eq!((s.windows, s.keyframes, s.cuts), (2, 1, 1), "{s:?}");
-        assert!((s.seconds - 1.19).abs() < 1e-9, "{s:?}");
+        // (3.5 s, 4.2 s], (6.5 s, 6.6 s] and (9.5 s, 9.99 s].
+        assert_eq!((s.windows, s.keyframes, s.cuts), (3, 2, 2), "{s:?}");
+        assert!((s.seconds - 1.29).abs() < 1e-9, "{s:?}");
 
         t.link.clear();
         assert_eq!(
@@ -900,8 +934,8 @@ mod tests {
     }
 
     /// 45 s of `--test-pattern scripted` at 100 fps: moving 0–10 s, 20–30 s, 40–45 s; the still
-    /// phases send only a forced keyframe at 15 s. Cuts at 20.5 s (motion start) and 25 s, a
-    /// raise at 40.3 s.
+    /// phases send only a forced keyframe at 15 s. A cut seen at 21.3 s (decided at motion start,
+    /// live after the replacement encoder's lag) and one at 25 s, a raise at 40.3 s.
     fn scripted_run() -> Telemetry {
         let host: Vec<_> = (0..4500u32)
             .filter(|i| script_moving(u64::from(*i) * 10_000) || *i == 1500)
@@ -909,8 +943,8 @@ mod tests {
                 let mut h = host(0, i, BEHIND + 1_000_000 + u64::from(i) * 10_000);
                 h.keyframe |= i == 1500;
                 h.bitrate_kbps = match i {
-                    ..2050 => 50_000,
-                    2050..2500 => 40_000,
+                    ..2130 => 50_000,
+                    2130..2500 => 40_000,
                     2500..4030 => 30_000,
                     _ => 35_000,
                 };
@@ -1098,6 +1132,17 @@ mod tests {
         );
         let missing = [("encode", None), ("decode", pct(9.0))];
         assert_eq!(gate(true, &missing, &base, Transport::Usb).0, Verdict::Fail);
+    }
+
+    #[test]
+    fn only_the_gated_pattern_gates() {
+        for v in [Verdict::Pass, Verdict::Fail] {
+            assert_eq!(for_pattern(v, "gpu-bars"), v);
+            assert_eq!(for_pattern(v, "scripted"), Verdict::OtherPattern);
+        }
+        for v in [Verdict::Noisy, Verdict::NoBaseline] {
+            assert_eq!(for_pattern(v, "scripted"), v);
+        }
     }
 
     #[test]

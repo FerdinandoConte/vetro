@@ -2,8 +2,8 @@
 //! labels only: no paths, addresses, serial numbers or names.
 
 use crate::analyze::{
-    Analysis, Check, GateRow, MOTION_START_US, Pct, QUIC_BUDGET_MS, QuicOverhead, SCRIPT_PHASE_US,
-    SILENCE_US, Scripted, Transport, Verdict, budget_p50_ms,
+    Analysis, Check, ENCODER_SWAP_US, GateRow, MOTION_START_US, Pct, QUIC_BUDGET_MS, QuicOverhead,
+    SCRIPT_PHASE_US, SILENCE_US, Scripted, Transport, Verdict, budget_p50_ms,
 };
 use crate::parse::Guard;
 use std::fmt::Write;
@@ -52,6 +52,7 @@ pub fn render(
         Transport::Wifi => "Wi-Fi",
     };
     let valid = verdict != Verdict::Noisy;
+    let gated = valid && verdict != Verdict::OtherPattern;
     let _ = writeln!(
         m,
         "## HIL run {} · {transport} · `{}` · {}\n",
@@ -68,6 +69,8 @@ pub fn render(
             Verdict::Noisy =>
                 "not gated (noisy run: ADR-0012 needs idle ≥ 10 min, AC power, CPU < 20 %)",
             Verdict::NoBaseline => "not gated (no measured baseline for this transport yet)",
+            Verdict::OtherPattern =>
+                "not gated (only gpu-bars runs are compared with the baseline)",
         }
     );
     for (i, g) in guards.iter().enumerate() {
@@ -100,7 +103,7 @@ pub fn render(
     for ((name, p), row) in a.stages.iter().zip(rows) {
         let budget = budget_p50_ms(run.transport, name);
         let over = matches!((p, budget), (Some(p), Some(b)) if p.p50 > b);
-        let gate = match (row.base_p99, row.run_p99, valid) {
+        let gate = match (row.base_p99, row.run_p99, gated) {
             (None, ..) => "–",
             (Some(_), None, true) => "MISSING",
             (Some(_), None, false) => "missing (not gated)",
@@ -208,12 +211,13 @@ pub fn render(
     let sl = &a.silence;
     let _ = writeln!(
         m,
-        "### Feedback silence (no LinkFeedback for over {} ms)\n\n- {} windows, {:.1} s in all (from {0} ms after a report to the next one); keyframes inside {}, bitrate cuts inside {}\n",
+        "### Feedback silence (no LinkFeedback for over {} ms)\n\n- {} windows, {:.1} s in all (from {0} ms after a report to the next one); keyframes inside {}, bitrate cuts inside {} (frames up to {} ms after a window count: a replacement encoder's lag)\n",
         SILENCE_US / 1000,
         sl.windows,
         sl.seconds,
         sl.keyframes,
         sl.cuts,
+        ENCODER_SWAP_US / 1000,
     );
 
     if let Some(s) = scripted {
@@ -246,10 +250,11 @@ pub fn render(
         }
         let _ = writeln!(
             m,
-            "- Still→moving transitions {}, bitrate cuts within {} s after one {} (false overuse at motion start)\n\nA still phase sends no frames (as a still desktop), so its stages hold forced keyframes only.\n",
+            "- Still→moving transitions {}, bitrate cuts within {} s after one {} (false overuse at motion start; frames up to {} ms later count, a replacement encoder's lag)\n\nA still phase sends no frames (as a still desktop), so its stages hold forced keyframes only and its bitrate changes are zero by construction: a decision taken while still shows on the next moving frame.\n",
             s.motion_starts,
             MOTION_START_US / 1_000_000,
             s.motion_start_cuts,
+            ENCODER_SWAP_US / 1000,
         );
     }
 
@@ -417,9 +422,23 @@ mod tests {
             motion_start_cuts: 1,
         };
         let q = quic_overhead(&[]);
-        let md = render(&run(), &[], &a, Some(&s), Verdict::Noisy, &rows(), &q);
+        let md = render(
+            &run(),
+            &[],
+            &a,
+            Some(&s),
+            Verdict::OtherPattern,
+            &rows(),
+            &q,
+        );
+        assert!(md.contains("**Gate: not gated (only gpu-bars"), "{md}");
         assert!(
-            md.contains("- 2 windows, 1.2 s in all (from 500 ms after a report to the next one); keyframes inside 1, bitrate cuts inside 3"),
+            md.contains("· VALID\n")
+                && md.contains("worse (not gated)")
+                && !md.contains("REGRESSED")
+        );
+        assert!(
+            md.contains("- 2 windows, 1.2 s in all (from 500 ms after a report to the next one); keyframes inside 1, bitrate cuts inside 3 (frames up to 500 ms"),
             "{md}"
         );
         assert!(

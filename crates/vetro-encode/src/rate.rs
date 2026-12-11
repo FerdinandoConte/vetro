@@ -501,14 +501,21 @@ mod tests {
         let (mut rc, first, at) = cuts(false);
         assert_eq!(at.len(), 2, "{at:?}");
         assert!(at[0] >= first && at[0] < first + 16_000, "{at:?}");
-        assert_eq!(at[1] - at[0], SLOW_INCREASE_INTERVAL_US.next_multiple_of(16_000));
+        assert_eq!(
+            at[1] - at[0],
+            SLOW_INCREASE_INTERVAL_US.next_multiple_of(16_000)
+        );
         assert_eq!(rc.bitrate_kbps(), 36_125, "0.85² × 50 000");
         // A report ends the silence: the next one cuts at its first timeout again.
         let back = 10_200_000;
         rc.on_feedback(&fb(0, 0, 36_125), back, 36_125);
         assert_eq!(rc.on_silence(back + FEEDBACK_TIMEOUT_US), Some(30_706));
         // A live encoder keeps cutting every timeout.
-        assert_eq!(cuts(true).2.len(), 19, "every 512 ms: the timeout rounded up to a frame");
+        assert_eq!(
+            cuts(true).2.len(),
+            19,
+            "every 512 ms: the timeout rounded up to a frame"
+        );
     }
 
     #[test]

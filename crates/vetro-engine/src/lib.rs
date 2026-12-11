@@ -380,7 +380,10 @@ impl Engine {
                     while let Some(m) = ready_msg(&mut client_telemetry) {
                         match m {
                             Ok(m) => self.on_telemetry(session_no, &mut stream, m),
-                            Err(e) => break 'session (End::Closed, close_code::PROTOCOL_ERROR, e.to_string()),
+                            Err(e) => {
+                                let why = e.to_string();
+                                break 'session (End::Closed, close_code::PROTOCOL_ERROR, why);
+                            }
                         }
                     }
                     if let Some(st) = &mut stream
@@ -410,7 +413,11 @@ impl Engine {
                 if let Some(st) = stream {
                     st.on_feedback(&fb, host_us);
                 }
-                self.telemetry.record(Record::Link { session, host_us, fb });
+                self.telemetry.record(Record::Link {
+                    session,
+                    host_us,
+                    fb,
+                });
             }
             Some(TelemetryMessage::ClientFrame(t)) => {
                 self.telemetry.record(Record::Client { session, t });
@@ -852,7 +859,12 @@ mod tests {
         let addr = host.local_addr().unwrap();
         let (h, c) = tokio::join!(
             async { host.accept().await.unwrap().establish().await.unwrap() },
-            async { client.connect(addr, host_id.fingerprint(), None).await.unwrap() },
+            async {
+                client
+                    .connect(addr, host_id.fingerprint(), None)
+                    .await
+                    .unwrap()
+            },
         );
         let mut c = c;
         let mut rx = None;
@@ -861,7 +873,11 @@ mod tests {
         let streams = h.stream_acceptor();
         c.telemetry_tx.send(&report(1)).await.unwrap();
         while rx.is_none() {
-            match tokio::time::timeout(WAIT, streams.accept()).await.unwrap().unwrap() {
+            match tokio::time::timeout(WAIT, streams.accept())
+                .await
+                .unwrap()
+                .unwrap()
+            {
                 PeerStream::Telemetry(r) => rx = Some(r),
                 PeerStream::Input(_) => {}
             }
@@ -878,7 +894,10 @@ mod tests {
                 "report {g}"
             );
         }
-        assert!(matches!(ready_msg(&mut rx), Some(Ok(None))), "end of stream");
+        assert!(
+            matches!(ready_msg(&mut rx), Some(Ok(None))),
+            "end of stream"
+        );
         assert!(rx.is_none() && ready_msg(&mut rx).is_none());
     }
 
@@ -896,7 +915,12 @@ mod tests {
         let addr = host.local_addr().unwrap();
         let (h, mut c) = tokio::join!(
             async { host.accept().await.unwrap().establish().await.unwrap() },
-            async { client.connect(addr, host_id.fingerprint(), None).await.unwrap() },
+            async {
+                client
+                    .connect(addr, host_id.fingerprint(), None)
+                    .await
+                    .unwrap()
+            },
         );
         c.telemetry_tx.send(&report(0)).await.unwrap();
         let mut rx = loop {

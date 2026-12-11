@@ -6,11 +6,11 @@
 //!   the difference. The interval's sample is the *minimum* over its fragments: a frame's first
 //!   fragment, so the time a large frame (a keyframe, or every frame once the screen starts
 //!   moving) takes to arrive in full is not read as queueing, and the positive noise of encode
-//!   time drops out too; queueing raises every sample, the minimum too. The gradient is this interval's minimum
-//!   minus the previous one's, which is used for at most [`MAX_REFERENCE_AGE_US`]: after a
-//!   longer still screen the gradient is 0 and the new minimum becomes the reference, because
-//!   clock drift between the two devices (up to hundreds of ppm when Android slews its clock)
-//!   would otherwise add up to a false overuse.
+//!   time drops out too; queueing raises every sample, the minimum too. The gradient is this
+//!   interval's minimum minus the previous one's, which is used for at most
+//!   [`MAX_REFERENCE_AGE_US`]: after a longer still screen the gradient is 0 and the new minimum
+//!   becomes the reference, because clock drift between the two devices (up to hundreds of ppm
+//!   when Android slews its clock) would otherwise add up to a false overuse.
 //! - **Received rate:** fragment payload bytes received in the interval, scaled by each frame's
 //!   data share (`data ÷ frag_count`), so it is in the encoder's units (no parity, no headers)
 //!   and directly comparable with its bitrate. Fragments count whether or not their frame

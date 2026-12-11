@@ -438,7 +438,11 @@ async fn after_a_host_error_the_client_reconnects_by_itself() {
     reconnecting(&run.stats, true).await;
     // A new session after the first back-off; it reads as streaming again once configured.
     let h = configured(&rig, &run).await;
-    assert!(t.elapsed() >= session::Reconnect::FIRST_WAIT, "{:?}", t.elapsed());
+    assert!(
+        t.elapsed() >= session::Reconnect::FIRST_WAIT,
+        "{:?}",
+        t.elapsed()
+    );
     reconnecting(&run.stats, false).await;
     assert!(run.stats.snapshot().streaming);
     // `stop` still ends it, also from a back-off wait.

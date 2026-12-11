@@ -136,15 +136,18 @@ async fn handle(
             *events = Some(rx);
             result_line(id, &now)
         }
-        Request::PairingStart => match control.start_pairing_leased() {
+        Request::PairingStart => match control.start_pairing() {
             Ok((p, lease)) => {
                 window.lease = Some(lease);
                 result_line(id, &p)
             }
             Err(e) => failed(e),
         },
+        // Only the window this connection opened: another tray's or `--pair`'s stays.
         Request::PairingStop => {
-            control.stop_pairing();
+            if let Some(lease) = window.lease.take() {
+                control.release_pairing(lease);
+            }
             result_line(id, &Empty {})
         }
         Request::DevicesList => result_line(
@@ -232,22 +235,37 @@ mod tests {
         assert!(line.contains("\"id\":2"), "{line}");
     }
 
-    /// Opens a window over a new connection; returns the client end and the serving task.
-    async fn tray_with_window(
-        control: &Control,
-    ) -> (
-        tokio::io::DuplexStream,
-        tokio::task::JoinHandle<io::Result<()>>,
-    ) {
-        let (mut client, server) = tokio::io::duplex(4096);
-        let task = tokio::spawn(serve_for(server, control.clone(), IDLE_LIMIT));
-        let line = Request::PairingStart.to_line(1);
-        client.write_all(line.as_bytes()).await.unwrap();
+    type Tray = tokio::io::DuplexStream;
+    type Serving = tokio::task::JoinHandle<io::Result<()>>;
+
+    /// One request, one reply line.
+    async fn call(tray: &mut Tray, req: Request) -> String {
+        tray.write_all(req.to_line(1).as_bytes()).await.unwrap();
         let mut reply = String::new();
-        let mut rd = BufReader::new(&mut client);
-        rd.read_line(&mut reply).await.unwrap();
+        BufReader::new(tray).read_line(&mut reply).await.unwrap();
+        reply
+    }
+
+    fn tray(control: &Control) -> (Tray, Serving) {
+        let (client, server) = tokio::io::duplex(4096);
+        (
+            client,
+            tokio::spawn(serve_for(server, control.clone(), IDLE_LIMIT)),
+        )
+    }
+
+    /// A new connection that has opened a window.
+    async fn tray_with_window(control: &Control) -> (Tray, Serving) {
+        let (mut client, task) = tray(control);
+        let reply = call(&mut client, Request::PairingStart).await;
         assert!(reply.contains("\"uri\""), "{reply}");
         (client, task)
+    }
+
+    /// The status and the transport agree: a live token iff the window shows as open.
+    fn window_is(control: &Control, open: bool, why: &str) {
+        assert_eq!(control.status().pairing, open, "status: {why}");
+        assert_eq!(control.0.host.pairing_open(), open, "token: {why}");
     }
 
     #[tokio::test]
@@ -261,40 +279,64 @@ mod tests {
 
         // Its own window closes when the tray drops.
         let (tray, task) = tray_with_window(&control).await;
-        assert!(control.status().pairing);
+        window_is(&control, true, "opened");
         drop(tray);
         task.await.unwrap().unwrap();
-        assert!(
-            !control.status().pairing,
-            "the crashed tray's window closes"
-        );
+        window_is(&control, false, "the crashed tray's window closes");
 
         // A window opened since by another tray survives; that tray's own end closes it.
         let (first, first_task) = tray_with_window(&control).await;
         let (second, second_task) = tray_with_window(&control).await;
         drop(first);
         first_task.await.unwrap().unwrap();
-        assert!(
-            control.status().pairing,
-            "the second tray's window survives"
-        );
+        window_is(&control, true, "the second tray's window survives");
         drop(second);
         second_task.await.unwrap().unwrap();
-        assert!(!control.status().pairing);
+        window_is(&control, false, "the second tray's end closes it");
 
         // A `--pair` window (no connection) survives the end of a tray opened before it.
         let (tray, task) = tray_with_window(&control).await;
         engine.start_pairing().unwrap();
         drop(tray);
         task.await.unwrap().unwrap();
-        assert!(control.status().pairing, "the --pair window survives");
+        window_is(&control, true, "the --pair window survives");
 
-        // A window already stopped is not stopped again over a newer one.
-        let (tray, task) = tray_with_window(&control).await;
-        control.stop_pairing();
+        // A window the tray already stopped is not stopped again over a newer one.
+        let (mut tray, task) = tray_with_window(&control).await;
+        call(&mut tray, Request::PairingStop).await;
+        window_is(&control, false, "stopped by its tray");
         engine.start_pairing().unwrap();
         drop(tray);
         task.await.unwrap().unwrap();
-        assert!(control.status().pairing, "the newer window survives");
+        window_is(&control, true, "the newer window survives");
+    }
+
+    #[tokio::test]
+    async fn pairing_stop_closes_only_the_window_of_its_own_connection() {
+        let cfg = Config {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            ..Config::default()
+        };
+        let engine = Engine::bind(&cfg, &Identity::generate().unwrap()).unwrap();
+        let control = engine.control();
+
+        // A tray that opened no window cannot stop another's.
+        let (mut first, _first_task) = tray_with_window(&control).await;
+        let (mut nothing, _nothing_task) = tray(&control);
+        call(&mut nothing, Request::PairingStop).await;
+        window_is(&control, true, "a stop from a tray without a window");
+
+        // Nor can a tray whose window another tray replaced.
+        let (mut second, _second_task) = tray_with_window(&control).await;
+        call(&mut first, Request::PairingStop).await;
+        window_is(
+            &control,
+            true,
+            "a stop from a tray whose window was replaced",
+        );
+
+        // A tray stops its own.
+        call(&mut second, Request::PairingStop).await;
+        window_is(&control, false, "a stop from the tray that opened it");
     }
 }

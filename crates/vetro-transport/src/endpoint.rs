@@ -258,6 +258,11 @@ impl Host {
         self.trust.stop_pairing();
     }
 
+    /// Whether a pairing window is open (a live token): unknown devices may finish the handshake.
+    pub fn pairing_open(&self) -> bool {
+        self.trust.pairing_open(Instant::now())
+    }
+
     /// Forgets a client: its next handshake is rejected. Returns whether it was paired.
     /// Sessions already running are the caller's to close (M1-12).
     pub fn unpair(&self, client: &Fingerprint) -> bool {

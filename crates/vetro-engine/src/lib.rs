@@ -127,7 +127,7 @@ struct Shared {
 /// Names one pairing window, so its opener can close that window and no other. Every open or
 /// close of a window bumps a counter that only grows, so a lease never matches a later window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PairingLease(u64);
+pub(crate) struct PairingLease(u64);
 
 /// The tray's handle on a running engine (ARCHITECTURE section 5.6). Cheap to clone; every
 /// call is cold-path and never waits on the session loop.
@@ -643,14 +643,9 @@ impl Control {
         self.0.status.subscribe()
     }
 
-    /// Opens a pairing window and returns the QR content. Without a LAN address for the URI
-    /// the window is closed again and the call fails.
-    pub fn start_pairing(&self) -> Result<PairingStarted, Error> {
-        self.start_pairing_leased().map(|(started, _)| started)
-    }
-
-    /// [`Self::start_pairing`], also returning the lease on the window it opened.
-    pub fn start_pairing_leased(&self) -> Result<(PairingStarted, PairingLease), Error> {
+    /// Opens a pairing window and returns the QR content, with the lease on that window.
+    /// Without a LAN address for the URI the window is closed again and the call fails.
+    pub(crate) fn start_pairing(&self) -> Result<(PairingStarted, PairingLease), Error> {
         let (token, generation) = self.0.start_pairing()?;
         let lease = PairingLease(generation);
         match self.0.pair_uri(&token) {
@@ -668,20 +663,9 @@ impl Control {
         }
     }
 
-    /// Closes whatever window is open.
-    pub fn stop_pairing(&self) {
-        let _one_change = self
-            .0
-            .pairing_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        self.0.host.stop_pairing();
-        self.0.close_pairing();
-    }
-
     /// Closes the window `lease` was issued for, only if it is still the open one: a window
     /// opened since (by another tray or `--pair`), or closed since, is left alone.
-    pub fn release_pairing(&self, lease: PairingLease) {
+    pub(crate) fn release_pairing(&self, lease: PairingLease) {
         let _one_change = self
             .0
             .pairing_lock

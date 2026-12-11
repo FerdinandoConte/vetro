@@ -3,7 +3,8 @@ name = "vetro-tray"
 description = "Vetro tray UI (Tauri 2): status, pairing QR, devices, settings; talks to the engine over the per-user pipe"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# tauri 2.13, wry 0.58 and tao 0.38 need Rust 1.92 (the workspace stays on 1.88).
+rust-version = "1.92"
 license.workspace = true
 authors.workspace = true
 publish.workspace = true

@@ -236,9 +236,9 @@ impl Sent {
     }
 }
 
-/// Sends each complete line. Ends at EOF, on a read error or a line `parse_server_message`
-/// would reject as over `MAX_MESSAGE` (the reader stops one byte past it; the caller drops the
-/// connection on that parse error); the receiver then sees the channel close.
+/// Sends each complete line. Ends at EOF, on a read error or a line with no newline within
+/// `MAX_MESSAGE + 1` bytes; the receiver then sees the channel close. A complete line of
+/// exactly `MAX_MESSAGE + 1` bytes is forwarded and rejected by `parse_server_message`.
 async fn read_lines<R: AsyncRead + Unpin>(rd: R, tx: mpsc::Sender<Vec<u8>>) {
     let mut rd = BufReader::new(rd);
     loop {
@@ -579,11 +579,16 @@ mod tests {
         e.method("subscribe").await;
         e.wr.write_all(&vec![b'a'; MAX_MESSAGE * 2]).await.unwrap();
         rig.view(|v| v.mode == Mode::Stopped).await;
-        // A complete line that is one byte too long (newline included).
+        // A complete, valid line that is one byte too long (newline included): `read_lines`
+        // forwards it and `parse_server_message` rejects it. `vetro-ipc` tests that the same
+        // line one byte shorter parses.
         let mut e = rig.connect();
         e.method("subscribe").await;
-        let mut line = vec![b' '; MAX_MESSAGE];
+        let event = json!({"jsonrpc": "2.0", "method": "status", "params": status(false, None)});
+        let mut line = event.to_string().into_bytes();
+        line.resize(MAX_MESSAGE, b' ');
         line.push(b'\n');
+        assert_eq!(line.len(), MAX_MESSAGE + 1);
         e.wr.write_all(&line).await.unwrap();
         rig.view(|v| v.mode == Mode::Stopped).await;
         // And the tray still works afterwards.

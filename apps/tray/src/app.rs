@@ -72,6 +72,34 @@ fn quit(app: &AppHandle) {
     });
 }
 
+/// Starts the headless engine next to this exe when the pipe does not exist (autostart runs only the
+/// tray, so the engine has no console window to flash). Installed builds only: a dev tray never
+/// starts an engine of its own. A second engine is harmless: the pipe's first-instance flag makes
+/// it exit (ARCHITECTURE section 5.5).
+async fn start_engine_if_absent() {
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    if cfg!(debug_assertions) {
+        return;
+    }
+    let absent = matches!(
+        vetro_ipc::pipe::connect(vetro_ipc::PIPE_NAME).await,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    );
+    let Ok(exe) = std::env::current_exe().map(|p| p.with_file_name("vetro-engine.exe")) else {
+        return;
+    };
+    if absent && exe.exists() {
+        let _ = std::process::Command::new(exe)
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+}
+
 fn icon_for(mode: Mode) -> Image<'static> {
     Image::new_owned(icon::rgba(mode), icon::SIZE, icon::SIZE)
 }
@@ -144,11 +172,15 @@ pub fn run() {
                     let _ = tray.set_icon(Some(icon_for(v.mode)));
                 }
             };
-            tauri::async_runtime::spawn(conn::run(
-                || vetro_ipc::pipe::connect(vetro_ipc::PIPE_NAME),
-                cmd_rx,
-                publish,
-            ));
+            tauri::async_runtime::spawn(async move {
+                start_engine_if_absent().await;
+                conn::run(
+                    || vetro_ipc::pipe::connect(vetro_ipc::PIPE_NAME),
+                    cmd_rx,
+                    publish,
+                )
+                .await
+            });
             Ok(())
         })
         .run(tauri::generate_context!());

@@ -1,0 +1,28 @@
+{
+  "bundle": {
+    "active": true,
+    "targets": [
+      "nsis"
+    ],
+    "icon": [
+      "icons/icon.ico"
+    ],
+    "publisher": "Vetro contributors",
+    "copyright": "Vetro contributors",
+    "shortDescription": "Vetro: turns an Android tablet into an extended monitor",
+    "resources": {
+      "../../target/release/vetro-engine.exe": "vetro-engine.exe",
+      "../../third_party/ffmpeg/bin/avutil-60.dll": "avutil-60.dll",
+      "../../third_party/ffmpeg/bin/avcodec-62.dll": "avcodec-62.dll",
+      "../../third_party/ffmpeg/bin/swresample-6.dll": "swresample-6.dll",
+      "../../third_party/vdd/**/*": "vdd/",
+      "../../target/installer/THIRD-PARTY-NOTICES.md": "THIRD-PARTY-NOTICES.md"
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "installerHooks": "../../installer/hooks.nsh"
+      }
+    }
+  }
+}

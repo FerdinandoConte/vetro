@@ -1,0 +1,135 @@
+name: Pre-release
+
+# Skeleton of the release pipeline (M1-15, issue #29). It builds the UNSIGNED installer and a debug-signed APK
+# and publishes them as a GitHub pre-release. Signing is not wired yet: the steps are marked TODO(signing) and
+# switched off with `if: false` until the owner has done the steps listed on issue #29.
+on:
+  push:
+    tags: ["v*-pre*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Pre-release tag to create, e.g. v0.1.0-pre1 (must contain -pre)"
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  tag:
+    name: check tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      name: ${{ steps.t.outputs.name }}
+    steps:
+      - id: t
+        env:
+          TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-pre[0-9A-Za-z.]*$ ]] || { echo "bad tag: $TAG"; exit 1; }
+          echo "name=$TAG" >> "$GITHUB_OUTPUT"
+
+  windows:
+    name: installer (unsigned)
+    needs: tag
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/build-installer.ps1
+      # TODO(signing): SignPath CI signing (issue #29, owner steps). Upload the installer as an unsigned artifact,
+      # submit it with the SignPath GitHub action (pinned by SHA), download the signed file, and release that one.
+      # Needs the repo secret SIGNPATH_API_TOKEN and the variables SIGNPATH_ORGANIZATION_ID, SIGNPATH_PROJECT_SLUG,
+      # SIGNPATH_SIGNING_POLICY_SLUG. Also sign vetro-engine.exe and Vetro.exe inside the installer (a second
+      # signing request before the bundle step), or SmartScreen still flags the installed programs.
+      - name: Sign installer with SignPath
+        if: false
+        run: echo "TODO(signing)"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vetro-installer
+          path: target/release/bundle/nsis/*-setup.exe
+          if-no-files-found: error
+
+  android:
+    name: debug APK
+    needs: tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          targets: aarch64-linux-android,x86_64-linux-android
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-ndk@4.1.2
+      - uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1.6.0
+        id: ndk
+        with:
+          ndk-version: r28c
+          link-to-sdk: true
+      - name: Build libvetro_client.so
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+          ANDROID_NDK_ROOT: ${{ steps.ndk.outputs.ndk-path }}
+        run: cargo ndk -t arm64-v8a -t x86_64 -o android/app/src/main/jniLibs build -p vetro-client --release
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          validate-wrappers: true
+      - name: Debug APK
+        run: ./gradlew assembleDebug --stacktrace
+        working-directory: android
+      # TODO(signing): APK release signing (issue #29, owner steps). Replace the debug build above with
+      # `./gradlew assembleRelease`, decode the keystore from the secret ANDROID_KEYSTORE_BASE64 into a temp file,
+      # pass ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS and ANDROID_KEY_PASSWORD, and add the signingConfigs to
+      # android/app/build.gradle.kts (it has none today). Delete the keystore file at the end of the job.
+      - name: Sign APK with the release key
+        if: false
+        run: echo "TODO(signing)"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vetro-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+  publish:
+    name: publish pre-release
+    needs: [tag, windows, android]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums and release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.tag.outputs.name }}
+        run: |
+          cd dist
+          mv app-debug.apk "Vetro-$TAG-debug.apk"
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+            --title "$TAG (unsigned pre-release)" \
+            --notes "Unsigned pre-release: Windows shows a SmartScreen warning and the APK is debug-signed. The VDD driver in the installer's vdd folder is not installed by the installer. Checksums: SHA256SUMS.txt." \
+            *

@@ -245,6 +245,21 @@ Due casi in cui il motore **si rifiuta di partire** e scrive perché:
 
 ---
 
+## 14 ter. Provare l'installer di Windows (tappa M1-15, versione non firmata)
+
+L'installer mette sul PC i programmi Vetro (la finestra **Vetro** e il motore) con un doppio clic, senza compilare niente. Per ora è **non firmato**: non ha ancora la firma digitale (arriva con SignPath, vedi la issue #29), quindi Windows ti avvisa. Il lavoro vero (collegare il tablet) resta quello della sezione 14 bis.
+
+1. **Scarica l'installer.** Come per l'app del tablet: apri PowerShell nella cartella del progetto e scrivi (Claude ti dice il numero della prova automatica, qui `NUMERO`):
+   `gh run download NUMERO --name vetro-unsigned-installer --dir $env:TEMP\vetro-installer`
+   Il file si chiama `Vetro_0.0.0_x64-setup.exe` (circa 35 MB). Il file sta fuori dal progetto, in una cartella temporanea.
+2. **Avvialo** con doppio clic. Windows mostra **"Windows ha protetto il PC"** (SmartScreen): è normale perché non è firmato. Premi **Ulteriori informazioni**, poi **Esegui comunque**. Fallo solo per un file che hai scaricato tu col comando qui sopra.
+3. **Non chiede i permessi di amministratore**: si installa solo per il tuo utente, nella cartella `%LOCALAPPDATA%\Vetro`. Se manca WebView2 (su Windows 11 c'è già) lo scarica da solo.
+4. **Si avvia da solo** quando accedi a Windows: parte la finestra **Vetro** (icona vicino all'orologio) e questa avvia il motore in silenzio. Per non farlo partire: Impostazioni, App, **Avvio**, spegni **Vetro**.
+5. **Lo schermo virtuale NON viene installato.** I file del driver (VDD) sono nella cartella `%LOCALAPPDATA%\Vetro\vdd`, ma installare un driver richiede i permessi di amministratore, quindi è un passo a parte: quando arriva la tappa M1-8 Claude ti prepara il comando esatto e ti spiega cosa fa; lo esegui tu, una volta sola, da PowerShell aperto come amministratore. Fino ad allora il motore installato non parte da solo (gli serve ancora `--no-vdd`, sezione 14 bis) e l'icona resta grigia.
+6. **Per toglierlo:** Impostazioni, App, App installate, **Vetro**, Disinstalla. Toglie anche l'avvio automatico. Non toglie il driver dello schermo virtuale (passo a parte) e non cancella i tablet abbinati.
+
+---
+
 ## 15. Come fermare tutto
 
 - **Fermare il lavoro adesso:** nella sessione premi il pulsante **Stop**.

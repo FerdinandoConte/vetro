@@ -10,6 +10,7 @@ object VetroCore {
     const val STATE_NOT_PAIRED = 3
     const val STATE_FAILED = 4
     const val STATE_HOST_ERROR = 5
+    const val STATE_RECONNECTING = 6
 
     init {
         System.loadLibrary("vetro_client")

@@ -43,8 +43,8 @@ use vetro_encode::rate::RateController;
 use vetro_ipc::{Device, PairingStarted, Settings, Status};
 use vetro_protocol::Fragmenter;
 use vetro_protocol::messages::{
-    Capabilities, ClockSyncResponse, Configure, ControlMessage, PairToken, Profile,
-    TelemetryMessage,
+    Capabilities, ClockSyncResponse, Configure, ControlMessage, LINK_FEEDBACK_INTERVAL_US,
+    PairToken, Profile, TelemetryMessage,
 };
 use vetro_transport::{
     Error, Fingerprint, Host, HostSession, Identity, MsgReceiver, PAIR_TOKEN_TTL, PeerStream,
@@ -70,20 +70,48 @@ pub(crate) fn log(args: fmt::Arguments<'_>) {
 struct Stream {
     pump: Pump,
     rate: RateController,
-    /// Bytes sent since the last `LinkFeedback`, and since when (host clock).
-    sent_bytes: u64,
-    sent_since_us: u64,
+    sent: Sent,
 }
 
 impl Stream {
     /// Rate control input: one client report plus what the host sent over the same time.
     fn on_feedback(&mut self, fb: &vetro_protocol::messages::LinkFeedback, now_us: u64) {
-        let dt = now_us.saturating_sub(self.sent_since_us).max(1);
-        let sent_kbps = u32::try_from(self.sent_bytes * 8_000 / dt).unwrap_or(u32::MAX);
-        (self.sent_bytes, self.sent_since_us) = (0, now_us);
+        let sent_kbps = self.sent.kbps(now_us);
         if let Some(kbps) = self.rate.on_feedback(fb, now_us, sent_kbps).bitrate_kbps {
             self.pump.set_bitrate(kbps);
         }
+    }
+}
+
+/// What the host sent between two `LinkFeedback`s, for the app-limited rule.
+struct Sent {
+    bytes: u64,
+    /// Start of the window (host clock).
+    since_us: u64,
+    /// The last measurement.
+    kbps: u32,
+}
+
+impl Sent {
+    fn new(now_us: u64) -> Self {
+        Self {
+            bytes: 0,
+            since_us: now_us,
+            kbps: 0,
+        }
+    }
+
+    /// The sent rate for a report taken at `now_us`. Reports closer together than half an
+    /// interval (several taken at once after a stall of the session loop) share the last
+    /// measurement: the bytes sent meanwhile belong to all of them, and a window of a few µs
+    /// would read 0, as if the stream were idle (app-limited).
+    fn kbps(&mut self, now_us: u64) -> u32 {
+        let dt = now_us.saturating_sub(self.since_us);
+        if dt >= u64::from(LINK_FEEDBACK_INTERVAL_US / 2) {
+            self.kbps = u32::try_from(self.bytes * 8_000 / dt).unwrap_or(u32::MAX);
+            (self.bytes, self.since_us) = (0, now_us);
+        }
+        self.kbps
     }
 }
 
@@ -503,8 +531,7 @@ impl Engine {
         Ok(Stream {
             pump: Pump::start(source, self.clock)?,
             rate: RateController::new(kbps, live_retarget),
-            sent_bytes: 0,
-            sent_since_us: self.clock.now_us(),
+            sent: Sent::new(self.clock.now_us()),
         })
     }
 
@@ -523,7 +550,7 @@ impl Engine {
         let send_us = self.clock.now_us();
         let out = match res {
             Ok(datagrams) => {
-                stream.sent_bytes += frame.data.len() as u64;
+                stream.sent.bytes += frame.data.len() as u64;
                 stream.rate.set_live(frame.meta.bitrate_kbps, send_us);
                 // A client that stopped reporting gets a back-off (section 7).
                 if let Some(kbps) = stream.rate.on_silence(send_us) {
@@ -845,6 +872,22 @@ mod tests {
             received_kbps: 1_000,
             frames_lost: 0,
         })
+    }
+
+    #[test]
+    fn reports_taken_together_share_the_last_sent_rate() {
+        let mut sent = Sent::new(0);
+        // 125 000 bytes in 500 ms: 2 Mbit/s.
+        sent.bytes = 125_000;
+        assert_eq!(sent.kbps(500_000), 2_000);
+        // Two more reports drained right after it (a stalled loop): the same rate, not 0.
+        sent.bytes += 1_000;
+        assert_eq!(sent.kbps(500_020), 2_000);
+        assert_eq!(sent.kbps(500_040), 2_000);
+        // The next one, an interval later, measures the window since the first of them: the
+        // 12 500 bytes sent after 500 ms, over 100 ms.
+        sent.bytes += 11_500;
+        assert_eq!(sent.kbps(600_000), 1_000);
     }
 
     /// The drain before `on_silence`: what already arrived is taken without waiting, in order,

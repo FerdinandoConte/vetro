@@ -239,6 +239,12 @@ async fn gpu_bars_stream_real_hevc_and_follow_rate_control() {
     let want: Vec<(u32, bool)> = (0..30).map(|i| (i, i == 0)).collect();
     assert_eq!(ids, want);
 
+    // A calm report first, so the host's sent-rate window for the next one covers steady
+    // frames (about 1.2 Mbit/s); the first window also spans the encoder's start-up and can
+    // read under half the cap, which is app-limited (hold).
+    e.feedback(0, 1_500).await;
+    assert_eq!(e.frames(15, WAIT, true).await.len(), 15);
+
     // Queues building at 1.5 Mbit/s delivered: rate control backs off to 0.85 × 1500 and the
     // replacement encoder (QSV) comes in with an IDR. The later reports arrive before the cut
     // is live, so they cut nothing more.

@@ -9,6 +9,7 @@ use vetro_protocol::messages::ClientFrameTimes;
 #[derive(Debug, Default)]
 pub struct Stats {
     streaming: AtomicBool,
+    reconnecting: AtomicBool,
     frames_complete: AtomicU64,
     frames_decoded: AtomicU64,
     frames_lost: AtomicU64,
@@ -28,6 +29,9 @@ pub struct StatsSnapshot {
     /// The host sent `Configure`: the session is set up and, on a first connection, the
     /// pairing is confirmed (the host redeems the token before it sends anything else).
     pub streaming: bool,
+    /// The host failed and the client is reconnecting (`session::run_reconnecting`), until the
+    /// next `Configure`.
+    pub reconnecting: bool,
     /// Frames reassembled (after FEC).
     pub frames_complete: u64,
     /// Frames the decoder reported as decoded.
@@ -50,6 +54,7 @@ impl Stats {
         let rtt = self.clock_rtt_plus_one_us.load(Relaxed);
         StatsSnapshot {
             streaming: self.streaming.load(Relaxed),
+            reconnecting: self.reconnecting.load(Relaxed),
             frames_complete: self.frames_complete.load(Relaxed),
             frames_decoded: self.frames_decoded.load(Relaxed),
             frames_lost: self.frames_lost.load(Relaxed),
@@ -67,6 +72,11 @@ impl Stats {
 
     pub(crate) fn set_streaming(&self) {
         self.streaming.store(true, Relaxed);
+        self.reconnecting.store(false, Relaxed);
+    }
+
+    pub(crate) fn set_reconnecting(&self) {
+        self.reconnecting.store(true, Relaxed);
     }
 
     pub(crate) fn frame_complete(&self, fec_recovered: u16) {

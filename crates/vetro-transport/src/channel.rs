@@ -62,6 +62,7 @@ impl<M: StreamMessage> MsgReceiver<M> {
 
     /// The next message, or `None` when the peer finished the stream cleanly. A protocol
     /// violation stops the stream and returns `Err`; the caller should close the session.
+    /// Cancel-safe: partial frames stay in `buf`, so a dropped call loses nothing.
     pub async fn recv(&mut self) -> Result<Option<M>, Error> {
         loop {
             match decode_framed::<M>(&self.buf) {

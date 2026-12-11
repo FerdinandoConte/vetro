@@ -7,7 +7,7 @@
   Reads the PE import tables (normal and delay-load) of each file. An imported DLL is accepted when it is
     - listed in -Bundled (the DLLs the installer puts next to the exe), or
     - an API set (api-ms-win-*, ext-ms-win-*), or
-    - present in %WINDIR%\System32 (part of Windows), unless it is the VC++ runtime (VCRUNTIME*, MSVCP*, MSVCR*, CONCRT*), which
+    - present in %WINDIR%\System32 (part of Windows), unless it is the VC++ runtime (VCRUNTIME*, MSVCP*, MSVCR*, CONCRT*, VCOMP*, VCCORLIB*, MFC*, UCRTBASED), which
       Windows may have for other programs but the installer does not install; the universal CRT (ucrtbase.dll) is part of Windows 10+.
   Anything else fails the check. Reads files only.
 
@@ -26,7 +26,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $bundledNames = @($Bundled -split ',' | Where-Object { $_ } | ForEach-Object { $_.Trim().ToLowerInvariant() })
 $system32 = Join-Path $env:WINDIR 'System32'
-$vcRuntime = '^(vcruntime\d*(_\d+)?|msvcp\d+(_\d+)?|msvcr\d+|concrt\d+)\.dll$'
+$vcRuntime = '^(vcruntime|msvcp|msvcr|concrt|vcomp|vccorlib|mfc)\d+.*\.dll$|^ucrtbased\.dll$'
 
 function Get-PeImports([string]$File) {
     $b = [IO.File]::ReadAllBytes($File)
@@ -52,7 +52,8 @@ function Get-PeImports([string]$File) {
         param([long]$rva)
         $o = & $toOff $rva
         $e = $o
-        while ($b[$e] -ne 0) { $e++ }
+        while ($e -lt $b.Length -and $b[$e] -ne 0) { $e++ }
+        if ($e -ge $b.Length) { throw "${File}: unterminated DLL name" }
         [Text.Encoding]::ASCII.GetString($b, $o, $e - $o)
     }
     $names = New-Object 'System.Collections.Generic.List[string]'

@@ -183,6 +183,61 @@ pub fn moving_bars(seq: u32, len: usize, out: &mut Vec<u8>) {
     out.extend((0..len).map(|i| ((((i % 256) / 32 + shift) % 8) * 32) as u8));
 }
 
+/// Length of each phase of `--test-pattern scripted` (`tools/hil` keeps a copy and a test
+/// checks they agree).
+pub const SCRIPT_PHASE_US: u64 = 10_000_000;
+
+/// The schedule of `--test-pattern scripted`, `elapsed_us` after the session's first frame:
+/// moving for [`SCRIPT_PHASE_US`], then still for as long, repeated.
+pub fn script_moving(elapsed_us: u64) -> bool {
+    (elapsed_us / SCRIPT_PHASE_US).is_multiple_of(2)
+}
+
+/// `--test-pattern scripted`: `inner` (gpu-bars) during the moving phases of [`script_moving`];
+/// during the still phases no frame at all, as damage-driven capture gives for a still desktop
+/// (ARCHITECTURE section 5.2), except a forced keyframe, which `inner` makes (one bar step on).
+pub struct Scripted {
+    inner: Box<dyn VideoSource>,
+    /// Host clock of the first call.
+    start_us: Option<u64>,
+}
+
+impl Scripted {
+    pub fn new(inner: Box<dyn VideoSource>) -> Self {
+        Self {
+            inner,
+            start_us: None,
+        }
+    }
+}
+
+impl VideoSource for Scripted {
+    fn next_frame(
+        &mut self,
+        force_keyframe: bool,
+        clock: &Clock,
+        out: &mut Vec<u8>,
+    ) -> Option<FrameMeta> {
+        let now = clock.now_us();
+        let elapsed = now.saturating_sub(*self.start_us.get_or_insert(now));
+        if force_keyframe || script_moving(elapsed) {
+            return self.inner.next_frame(force_keyframe, clock, out);
+        }
+        // Still: wait like a capture that saw no damage, waking at the next phase.
+        let to_next = SCRIPT_PHASE_US - elapsed % SCRIPT_PHASE_US;
+        std::thread::sleep(MAX_BLOCK.min(Duration::from_micros(to_next)));
+        None
+    }
+
+    fn set_bitrate(&mut self, kbps: u32) {
+        self.inner.set_bitrate(kbps);
+    }
+
+    fn fatal(&self) -> bool {
+        self.inner.fatal()
+    }
+}
+
 /// Fills an encoder surface with frame `seq` (on the GPU).
 pub type Painter<S> = Box<dyn FnMut(&S, u32) + Send>;
 
@@ -324,6 +379,53 @@ mod tests {
         assert_eq!(a[32], 32);
         assert_eq!(b[0], a[32]);
         assert_eq!(&b[..224], &a[32..]);
+    }
+
+    #[test]
+    fn script_alternates_moving_and_still_from_the_first_frame() {
+        let p = SCRIPT_PHASE_US;
+        for (t, moving) in [
+            (0, true),
+            (p - 1, true),
+            (p, false),
+            (2 * p - 1, false),
+            (2 * p, true),
+            (3 * p, false),
+            (u64::MAX, (u64::MAX / p).is_multiple_of(2)),
+        ] {
+            assert_eq!(script_moving(t), moving, "{t} µs");
+        }
+    }
+
+    #[test]
+    fn scripted_sends_nothing_while_still_except_forced_keyframes() {
+        // A clock 30 s old, so the phase can be moved by setting `start_us`.
+        let clock = Clock(
+            Instant::now()
+                .checked_sub(Duration::from_secs(30))
+                .expect("uptime above 30 s"),
+        );
+        let mut s = Scripted::new(Box::new(MovingBars::new(1_000_000, 8_000)));
+        let mut buf = Vec::new();
+        let m = s.next_frame(false, &clock, &mut buf).unwrap();
+        assert!(m.keyframe, "moving first: the opening frame comes at once");
+        assert!(s.next_frame(false, &clock, &mut buf).is_some());
+
+        // 15 s in: still.
+        s.start_us = Some(clock.now_us() - 15_000_000);
+        let t = Instant::now();
+        assert!(s.next_frame(false, &clock, &mut buf).is_none());
+        assert!(t.elapsed() < MAX_BLOCK * 5, "blocked {:?}", t.elapsed());
+        let m = s.next_frame(true, &clock, &mut buf).unwrap();
+        assert!(m.keyframe, "a forced keyframe still comes");
+        assert!(s.next_frame(false, &clock, &mut buf).is_none());
+
+        // 25 s in: moving again; the bitrate reaches the inner source.
+        s.start_us = Some(clock.now_us() - 25_000_000);
+        s.set_bitrate(4_000);
+        let m = s.next_frame(false, &clock, &mut buf).unwrap();
+        assert!(!m.keyframe && m.bitrate_kbps == 4_000);
+        assert!(!s.fatal());
     }
 
     /// Writes the painted sequence number as the "bitstream"; fails when told to.

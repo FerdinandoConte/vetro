@@ -140,6 +140,18 @@ Lasciare il tablet collegato vuol dire "sì, puoi provare". Se non lo colleghi, 
 5. Quando il PC fa **tre bip**, **sblocca il tablet** (lo schermo si accende da solo) e tocca **Pair**. Lascia il tablet sullo stream finché il comando non finisce (qualche minuto).
 6. Il riassunto finisce da solo sulla issue della tappa. Se il comando scrive "PROBLEMA", copia a Claude la riga.
 
+**Quale disegno di prova usare.** Per la prima prova con te presente usa il disegno "a fasi", che alterna 10 secondi di immagine in movimento e 10 secondi di schermo fermo (come un desktop su cui non succede niente), e una misura di 2 minuti:
+
+`powershell -NoProfile -ExecutionPolicy Bypass -File tools\hil\run-hil.ps1 -Transport wifi -Issue 14 -Pattern scripted -Seconds 120`
+
+Senza `-Pattern scripted` la prova usa le barre sempre in movimento, come prima.
+
+**Le righe nuove del riassunto, in parole semplici:**
+- **Feedback silence** ("silenzio del tablet"): il tablet manda al PC un resoconto ogni decimo di secondo. Se per più di mezzo secondo non arriva nulla, il PC abbassa la qualità per prudenza. Qui vedi quante volte è successo, per quanto tempo in tutto, e quante immagini complete (keyframe, le più pesanti) e quanti abbassamenti di qualità ci sono stati in quei momenti. Meno è, meglio è.
+- **Scripted pattern** (solo con `-Pattern scripted`): i tempi di ogni passaggio divisi tra le fasi in movimento ("moving") e quelle ferme ("still"). Nelle fasi ferme il PC non manda immagini, quindi lì le righe sono quasi vuote: è giusto così.
+- **Moving / Still**: quante immagini complete e quanti cambi di qualità al minuto in ciascuna fase. Sullo schermo fermo dovrebbero essere vicini a zero.
+- **Still→moving transitions**: quante volte lo schermo è ripartito dopo una pausa, e quante volte il PC ha abbassato la qualità nel primo secondo dopo la ripartenza. Quegli abbassamenti sono quasi sempre "falsi allarmi": se sono più di zero, Claude ne tiene conto.
+
 Se il PC non resta fermo abbastanza, la misura viene segnata **NOISY**: non è un errore, solo non conta per il controllo.
 
 ---

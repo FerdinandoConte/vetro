@@ -16,13 +16,15 @@ pub const DEFAULT_BIND: &str = "0.0.0.0:47800";
 pub const DEFAULT_BITRATE_KBPS: u32 = 50_000;
 
 pub const USAGE: &str = "\
-usage: vetro-engine --no-vdd [--test-pattern moving-bars|gpu-bars] [--bind <addr:port>]
+usage: vetro-engine --no-vdd [--test-pattern moving-bars|gpu-bars|scripted] [--bind <addr:port>]
                     [--telemetry-out <file.jsonl>] [--pair] [--pipe <name>]
 
   --no-vdd                  synthetic source, no virtual display driver (required until M1-8)
   --test-pattern <name>     moving-bars (default): opaque frames, no codec
                             gpu-bars: bars drawn on the GPU and encoded by the GPU's
                             hardware encoder through FFmpeg (Windows, needs FFmpeg)
+                            scripted: gpu-bars moving for 10 s, then a still screen (no
+                            frames) for 10 s, repeated from the session's first frame
   --bind <addr:port>        listening address (default 0.0.0.0:47800)
   --telemetry-out <file>    write one JSON line per sent frame (host clock, microseconds)
   --pair                    open a pairing window and print the pairing URI on stdout
@@ -38,6 +40,8 @@ pub enum TestPattern {
     MovingBars,
     /// Real encoder: GPU-drawn bars through FFmpeg, zero-copy (Windows).
     GpuBars,
+    /// `GpuBars` with still phases (`source::Scripted`), for the HIL run (ARCHITECTURE section 11).
+    Scripted,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,11 +89,14 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Config>,
                 cfg.pattern = match value(flag)?.to_str() {
                     Some("moving-bars") => TestPattern::MovingBars,
                     Some("gpu-bars") if cfg!(windows) => TestPattern::GpuBars,
-                    Some("gpu-bars") => return Err("--test-pattern gpu-bars needs Windows".into()),
+                    Some("scripted") if cfg!(windows) => TestPattern::Scripted,
+                    Some(p @ ("gpu-bars" | "scripted")) => {
+                        return Err(format!("--test-pattern {p} needs Windows"));
+                    }
                     _ => {
-                        return Err(
-                            "--test-pattern: unknown pattern (known: moving-bars, gpu-bars)".into(),
-                        );
+                        return Err("--test-pattern: unknown pattern (known: moving-bars, \
+                                    gpu-bars, scripted)"
+                            .into());
                     }
                 }
             }
@@ -172,11 +179,16 @@ mod tests {
         assert_eq!(cfg.telemetry_out.as_deref(), Some(Path::new("t.jsonl")));
         assert!(cfg.pair);
         assert!(parse(args("--bind [::1]:9")).unwrap_err().contains("M1-8"));
-        let gpu = parse(args("--no-vdd --test-pattern gpu-bars"));
-        if cfg!(windows) {
-            assert_eq!(gpu.unwrap().unwrap().pattern, TestPattern::GpuBars);
-        } else {
-            assert!(gpu.is_err());
+        for (name, want) in [
+            ("gpu-bars", TestPattern::GpuBars),
+            ("scripted", TestPattern::Scripted),
+        ] {
+            let p = parse(args(&format!("--no-vdd --test-pattern {name}")));
+            if cfg!(windows) {
+                assert_eq!(p.unwrap().unwrap().pattern, want);
+            } else {
+                assert!(p.unwrap_err().contains("needs Windows"));
+            }
         }
     }
 

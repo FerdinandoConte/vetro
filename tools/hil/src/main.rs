@@ -17,6 +17,8 @@ usage: vetro-hil --telemetry <file.jsonl> --transport usb|wifi --baseline <basel
   --guard           idle-guard output taken before and after the run; any check that is not
                     bench_ok makes the run NOISY (never gated)
   --bench           loopback_bench output (PC and tablet) for the ADR-0006 exit check
+  --pattern         the engine's --test-pattern (default gpu-bars); scripted adds the
+                    per-phase section, and only gpu-bars runs gate or write the baseline
   --warmup-ms       leave each session's first frames out of the stage percentiles (default 2000)
   --write-baseline  store this run's percentiles as the new baseline (valid runs only)
 
@@ -41,6 +43,7 @@ struct Args {
 fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut a = Args {
         warmup_ms: 2_000,
+        pattern: analyze::GATED_PATTERN.into(),
         ..Args::default()
     };
     while let Some(flag) = it.next() {
@@ -62,6 +65,12 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--write-baseline" => a.write_baseline = Some(value()?.into()),
             other => return Err(format!("unknown argument {other}")),
         }
+    }
+    if a.write_baseline.is_some() && a.pattern != analyze::GATED_PATTERN {
+        return Err(format!(
+            "--write-baseline needs --pattern {}",
+            analyze::GATED_PATTERN
+        ));
     }
     Ok(a)
 }
@@ -104,9 +113,11 @@ fn run(a: Args) -> Result<bool, String> {
         benches.extend(parse::bench(&read(p)?));
     }
 
-    let analysis = analyze::analyze(&t, a.warmup_ms.saturating_mul(1000));
+    let warmup_us = a.warmup_ms.saturating_mul(1000);
+    let analysis = analyze::analyze(&t, warmup_us);
     let valid = analyze::valid(&guards);
     let (verdict, rows) = analyze::gate(valid, &analysis.stages, &baseline, transport);
+    let verdict = analyze::for_pattern(verdict, &a.pattern);
     let quic = analyze::quic_overhead(&benches);
     let info = Run {
         transport,
@@ -115,7 +126,16 @@ fn run(a: Args) -> Result<bool, String> {
         device: &a.device,
         pattern: &a.pattern,
     };
-    let md = report::render(&info, &guards, &analysis, verdict, &rows, &quic);
+    let scripted = (a.pattern == "scripted").then(|| analyze::scripted(&t, warmup_us));
+    let md = report::render(
+        &info,
+        &guards,
+        &analysis,
+        scripted.as_ref(),
+        verdict,
+        &rows,
+        &quic,
+    );
     match &a.out {
         Some(p) => std::fs::write(p, &md).map_err(|e| format!("{}: {e}", p.display()))?,
         None => print!("{md}"),
@@ -159,5 +179,27 @@ fn main() -> ExitCode {
             eprintln!("vetro-hil: {e}");
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(s: &str) -> Result<Args, String> {
+        parse_args(s.split_whitespace().map(String::from))
+    }
+
+    #[test]
+    fn only_gpu_bars_runs_write_the_baseline() {
+        assert_eq!(args("--telemetry t").unwrap().pattern, "gpu-bars");
+        assert!(args("--write-baseline b.json").is_ok());
+        assert!(args("--pattern gpu-bars --write-baseline b.json").is_ok());
+        let e = args("--pattern scripted --write-baseline b.json")
+            .err()
+            .unwrap();
+        assert!(e.contains("--pattern gpu-bars"), "{e}");
+        assert!(args("--write-baseline b.json --pattern scripted").is_err());
+        assert!(args("--pattern scripted").is_ok());
     }
 }

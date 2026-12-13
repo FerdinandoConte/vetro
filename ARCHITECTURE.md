@@ -344,7 +344,7 @@ vetro/
 | HIL | real tablet + real PC, per-stage percentiles, performance gate | local, nightly or on demand |
 | Manual | checklists in `docs/manual-tests/` (physical steps by the owner, on-screen steps by Antigravity) | once per milestone |
 
-CI also runs `cargo fmt --check`, `cargo clippy -D warnings`, `cargo deny` (licence allowlist: MIT, Apache-2.0, BSD, ISC, Zlib, Unicode, MPL-2.0; one crate exception: `target-lexicon` under Apache-2.0 WITH LLVM-exception, a Tauri/GTK build-time dependency) and `cargo audit`.
+CI also runs `cargo fmt --check`, `cargo clippy -D warnings`, `cargo deny` (licence allowlist: MIT, Apache-2.0, BSD, ISC, Zlib, Unicode, MPL-2.0; one crate exception: `target-lexicon` under Apache-2.0 WITH LLVM-exception, a Tauri/GTK build-time dependency) and `cargo audit`. A yanked crate in `Cargo.lock` fails `cargo deny` (`yanked = "deny"`), so an upstream yank turns every PR red until a lockfile-only bump lands.
 
 ## 16. Compatibility
 

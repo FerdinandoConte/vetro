@@ -76,16 +76,14 @@ A run fails when either of two checks fails.
   - S is the spread of the five p99s.
   - A stage missing in any of the five runs is `null` (never gated), and the baseline PR says why.
 - **Per transport:** the frame rate (median of the five) and R_base.
-- **Per run:** date, commit, seconds, frame rate, the largest per-session min RTT, the idle-guard readings (idle minutes, CPU %, AC, free RAM), and the setup:
-  - the Windows build (major.minor.build.UBR);
-  - the GPU driver version;
-  - the tablet's `ro.build.fingerprint`;
-  - on Wi-Fi, the PC's Wi-Fi band and channel.
+- **Per run:** date, commit, seconds, frame rate, the largest per-session min RTT, the idle-guard readings (idle minutes, CPU %, AC, free RAM), and the setup, in two groups:
+  - **Keys** (a change makes the baseline stale): the Windows build without UBR (major.minor.build, which changes only with a feature update), the tablet's Android version (`ro.build.version.release`), and on Wi-Fi the band (2.4/5/6 GHz).
+  - **Information only** (shown, never makes the baseline stale): the Windows UBR, the GPU driver version, the tablet's `ro.build.fingerprint`, and on Wi-Fi the channel. These change about monthly (cumulative updates, drivers through Windows Update, Android security patches) or by themselves (auto-channel, DFS), so keying on them would turn "once per milestone" into about once a month.
   - No serial number or address is stored.
 
 **Refresh:**
 - **Each milestone:** the baseline is refreshed before the milestone is tagged.
-- **Setup change:** `run-hil.ps1` records the same setup fields on every run. When any one differs from the baseline, the verdict is STALE BASELINE: reported, not gated, and a refresh is needed.
+- **Setup change:** `run-hil.ps1` records the same setup fields on every run. When a key differs from the baseline, the verdict is STALE BASELINE: reported, not gated, and a refresh is needed. When only an information field differs, the summary lists it ("changed since baseline") and the run is gated as usual. If such a run gives a confirmed FAIL, the lead first reruns main once: if main fails the same way, the setup moved (most likely the GPU driver, which encode depends on), the baseline is refreshed and the PR is not blamed. That costs the extra main run and a refresh only when it happens.
 - **A deliberate slowdown:** a PR that moves a stage on purpose carries the refreshed baseline. If that refresh raises any stage's p99 by more than its T, the owner approves it in the PR. Without this rule the baseline could ratchet up one refresh at a time. The SLO cap (check A) bounds that ratchet on `total` in any case.
 
 **Transports:**
@@ -128,7 +126,7 @@ A run fails when either of two checks fails.
 - Its floors come from what the system can resolve: the worst-case clock error, and sub-ms changes that no user sees against a 20 ms SLO.
 - It measures the noise instead of guessing it.
 - With five baseline runs and one confirming rerun, the model gives 4.5 % of runs needing a rerun and 0.6 % blocking falsely; the real rate is higher with stalls.
-- The owner pays 5 taps per gated transport per milestone (Wi-Fi only in M1), plus 1 tap only when a run fails.
+- The owner pays 5 taps per gated transport per milestone (Wi-Fi only in M1), plus 1 tap only when a run fails. Extra refreshes come only with a Windows feature update, a new Android version or a Wi-Fi band change, or when a confirmed FAIL turns out to be a driver update.
 - The code change stays inside `tools/hil`, plus the telemetry drop counter it needs as a precondition.
 
 Its costs:
@@ -152,7 +150,7 @@ If Option 2 is accepted:
   - `updated_baseline` builds a stage from five `Analysis` values.
   - The test `regression_rule_is_ten_percent_or_one_ms` is replaced by a rule-table test.
   - New property test: T is never below any of its three terms.
-  - New tests for the cap, completeness, confirmation, a stale setup and the five-run baseline round trip.
+  - New tests for the cap, completeness, confirmation, a stale key against a changed information field, and the five-run baseline round trip.
 - **`tools/hil/src/parse.rs`:** `Guard` reads `free_ram_gb`, and a setup record is parsed.
 - **`tools/hil/src/main.rs`:**
   - `--write-baseline` accepts five telemetry/guard/setup sets.
@@ -163,12 +161,12 @@ If Option 2 is accepted:
   - It shows the frame rate, the completeness ratios, the drop count and the setup fields.
 - **`tools/hil/run-hil.ps1`:**
   - `-Seconds` defaults to 120.
-  - It records the setup fields (Windows build, GPU driver, `adb shell getprop ro.build.fingerprint`, Wi-Fi band and channel), reading them only.
+  - It records the setup fields, reading them only: keys (Windows major.minor.build, `adb shell getprop ro.build.version.release`, Wi-Fi band) and information (UBR, GPU driver, `ro.build.fingerprint`, Wi-Fi channel).
   - `-UpdateBaseline` runs five sessions, with one Pair tap each.
   - New `-Confirm`.
   - It maps vetro-hil's exit 3 to a **new exit 11 "rerun needed"** (exit 3 already means a setup problem), with an Italian message asking for one rerun.
 - **`bench/baseline.json`:**
-  - Schema 2: per-stage `p99_spread`, a per-transport frame rate and R_base, and per-run conditions and setup.
+  - Schema 2: per-stage `p99_spread`, a per-transport frame rate and R_base, and per-run conditions and setup (keys and information fields kept apart).
   - The schema-1 file (all `null`) is replaced, never migrated.
 - **Docs:**
   - ARCHITECTURE §4 (last sentence) and §11 (the Gate bullet, and the clock bound now worded as an approximation);
@@ -178,6 +176,7 @@ If Option 2 is accepted:
   - the M1 status row (by the lead).
 - **Owner cost:**
   - one five-run baseline session per gated transport per milestone: about 5 × (2 min + reconnect) after the idle wait; in M1, Wi-Fi only;
+  - an extra five-run session only after a Windows feature update, a new Android version, a Wi-Fi band change, or a confirmed FAIL that main reproduces (for example after a GPU driver update): monthly updates alone do not force one;
   - one extra run only after a first failure.
 - **Not changed:** the validity rule, the gpu-bars-only gate, the SLOs and the camera G2G method of ADR-0012.
 
@@ -205,10 +204,10 @@ Le scelte sono tre:
 2. Fissare un limite che non si supera mai (i tempi promessi: 40 ms via cavo, 80 ms via Wi-Fi). Poi misurare la base di confronto con 5 prove di fila, così il programma vede quanto "balla" ogni fase, e ripetere una volta la prova prima di dire che qualcosa è peggiorato.
 3. A ogni modifica mettere a confronto la versione vecchia e quella nuova, alternandole: 4 prove e 4 tocchi su "Pair" ogni volta.
 
-Con la 2, secondo il calcolo, circa una prova su 22 va ripetuta e circa una su 170 blocca una modifica per sbaglio. I suoi costi:
+Con la 2, secondo il calcolo, circa una prova su 22 va ripetuta (in pratica un po' di più, fino a circa una su 10) e circa una su 170 blocca una modifica per sbaglio. I suoi costi:
 - ogni prova dura 2 minuti invece di 1;
 - sul Wi-Fi il controllo è grossolano: vede solo peggioramenti grandi, ma il limite fisso resta;
-- la base di confronto costa 5 tocchi su "Pair" per ogni collegamento, una volta per tappa (in M1 solo Wi-Fi), più un tocco solo quando una prova va male.
+- la base di confronto costa 5 tocchi su "Pair" per ogni collegamento, una volta per tappa (in M1 solo Wi-Fi), più un tocco solo quando una prova va male. Va rifatta anche dopo un grande aggiornamento di Windows o di Android, o se cambi la banda del Wi-Fi; gli aggiornamenti mensili non bastano a rifarla.
 
 La 3 diventerà conveniente quando il tablet si ricollegherà da solo.
 

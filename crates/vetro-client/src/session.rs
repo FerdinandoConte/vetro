@@ -12,7 +12,7 @@ use crate::feedback::{self, LinkMeter};
 use crate::telemetry::{FrameTimes, Stats};
 use std::future::Future;
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
 use vetro_protocol::datagram::{Datagram, FragmentHeader, FrameFlags, FrameInfo, decode_datagram};
@@ -92,6 +92,85 @@ const CONTROL_QUEUE: usize = 16;
 /// Telemetry messages waiting for the stream (one per frame); dropped when full.
 const TELEMETRY_QUEUE: usize = 64;
 
+/// Back-off for reconnecting after [`Error::HostError`] (close code 4: the host's encoder kept
+/// failing, and a new session opens a new one): waits of 0.5, 1, 2, 4 and 8 s, then it gives
+/// up. A session that streamed for [`Reconnect::STABLE`] starts the count again, so a rare
+/// failure in a long session is retried while an encoder that fails at once is not, forever.
+#[derive(Debug, Default)]
+pub struct Reconnect {
+    failures: u32,
+}
+
+impl Reconnect {
+    pub const FIRST_WAIT: Duration = Duration::from_millis(500);
+    pub const ATTEMPTS: u32 = 5;
+    pub const STABLE: Duration = Duration::from_secs(30);
+
+    /// A session ended with a host error `streamed` after its `Configure`: the wait before the
+    /// next connection, or `None` to give up.
+    pub fn after_host_error(&mut self, streamed: Duration) -> Option<Duration> {
+        if streamed >= Self::STABLE {
+            self.failures = 0;
+        }
+        if self.failures >= Self::ATTEMPTS {
+            return None;
+        }
+        let wait = Self::FIRST_WAIT * (1 << self.failures);
+        self.failures += 1;
+        Some(wait)
+    }
+}
+
+/// [`run`], reconnecting after [`Error::HostError`] as [`Reconnect`] allows; `stop` is honoured
+/// while waiting too. Once retrying, an attempt that ends before `Configure` with a connection
+/// error (the engine restarting, or an older engine closing with code 1 when its encoder does
+/// not open) counts as one more failure, like a host error; a rejected TLS handshake (unpaired)
+/// does not, and ends it with that error. Gives [`Error::HostError`] once it
+/// gives up. While waiting and until the next `Configure`, `stats` reads as reconnecting.
+pub async fn run_reconnecting<D: Decoder>(
+    client: &Client,
+    cfg: &Config,
+    decoder: &mut D,
+    stats: &Stats,
+    stop: impl Future<Output = ()>,
+) -> Result<End, Error> {
+    tokio::pin!(stop);
+    let mut policy = Reconnect::default();
+    let mut cfg = cfg.clone();
+    let mut retrying = false;
+    loop {
+        let mut configured = None;
+        let r = run_session(client, &cfg, decoder, stats, &mut stop, &mut configured).await;
+        let retry = match &r {
+            Err(Error::HostError) => true,
+            // A rejected handshake (the device was unpaired, or the pin no longer matches)
+            // will not heal by retrying, and is not a host error: it ends at once.
+            Err(Error::Transport(e)) => {
+                retrying
+                    && configured.is_none()
+                    && !matches!(e, vetro_transport::Error::Handshake(_))
+            }
+            _ => false,
+        };
+        if !retry {
+            return r;
+        }
+        retrying = true;
+        let streamed = configured.map_or(Duration::ZERO, |t: Instant| t.elapsed());
+        let Some(wait) = policy.after_host_error(streamed) else {
+            return Err(Error::HostError);
+        };
+        stats.set_reconnecting();
+        // The host redeemed the token when the first session was set up: retries are the
+        // reconnects of a paired device.
+        cfg.pair_token = None;
+        tokio::select! {
+            () = tokio::time::sleep(wait) => {}
+            () = &mut stop => return Ok(End::Stopped),
+        }
+    }
+}
+
 /// Runs one session until `stop` resolves (`Ok(End::Stopped)`), the host says `Bye`, or
 /// something fails. `stop` is honoured at every point, also while connecting. Updates `stats`
 /// as it goes. On return the connection is closed: code 1 after [`Error::Protocol`], else 0.
@@ -102,6 +181,18 @@ pub async fn run<D: Decoder>(
     decoder: &mut D,
     stats: &Stats,
     stop: impl Future<Output = ()>,
+) -> Result<End, Error> {
+    run_session(client, cfg, decoder, stats, stop, &mut None).await
+}
+
+/// [`run`], also setting `configured` to when the host's `Configure` arrived.
+async fn run_session<D: Decoder>(
+    client: &Client,
+    cfg: &Config,
+    decoder: &mut D,
+    stats: &Stats,
+    stop: impl Future<Output = ()>,
+    configured: &mut Option<Instant>,
 ) -> Result<End, Error> {
     tokio::pin!(stop);
     let setup = async {
@@ -181,6 +272,7 @@ pub async fn run<D: Decoder>(
                         v.keys.flush(clock.now_us(), rtt_us(), &request);
                         video = Some(v);
                         stats.set_streaming();
+                        *configured = Some(Instant::now());
                     }
                     Some(ControlMessage::ClockSyncResponse(r)) => {
                         let now_us = clock.now_us();
@@ -207,13 +299,12 @@ pub async fn run<D: Decoder>(
                                 let mut completed = None;
                                 let pushed = v.reassembler.push(received_us, &header, payload);
                                 if pushed.is_ok() {
-                                    v.meter.fragment(&header, payload.len());
+                                    v.meter.fragment(&header, payload.len(), received_us);
                                 }
                                 match pushed {
                                     Ok(PushOutcome::Complete(frame)) => {
                                         stats.frame_complete(frame.fec_recovered);
                                         let info = frame.info;
-                                        v.meter.frame(received_us, info.capture_ts_us);
                                         completed = Some(info);
                                         let decode_in_us = clock.now_us();
                                         if decoder.decode(&info, frame.data).map_err(Error::Decoder)? {
@@ -575,5 +666,29 @@ mod tests {
         );
         assert!(video_fragment(&cursor, &stats).is_none());
         assert_eq!(stats.snapshot().bad_datagrams, 2);
+    }
+
+    #[test]
+    fn reconnect_backs_off_gives_up_and_starts_over_after_a_stable_session() {
+        let ms = Duration::from_millis;
+        let mut p = Reconnect::default();
+        // An encoder that fails at once: five tries, doubling waits, then give up for good.
+        let waits: Vec<_> = (0..6).map(|_| p.after_host_error(ms(300))).collect();
+        assert_eq!(
+            waits,
+            [500, 1_000, 2_000, 4_000, 8_000]
+                .map(|w| Some(ms(w)))
+                .into_iter()
+                .chain([None])
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(p.after_host_error(ms(300)), None);
+        // A session that streamed long enough was a success: the count starts over.
+        assert_eq!(p.after_host_error(Reconnect::STABLE), Some(ms(500)));
+        assert_eq!(p.after_host_error(ms(300)), Some(ms(1_000)));
+        assert_eq!(
+            p.after_host_error(Reconnect::STABLE - ms(1)),
+            Some(ms(2_000))
+        );
     }
 }

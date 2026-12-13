@@ -10,6 +10,7 @@ use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 use tokio::sync::{mpsc, oneshot};
 use vetro_tray::conn::{self, Cmd};
 use vetro_tray::core::{Core, Mode, UserAction, View};
+use vetro_tray::engine_start;
 use vetro_tray::icon;
 
 struct Ui {
@@ -70,6 +71,30 @@ fn quit(app: &AppHandle) {
         }
         app.exit(0);
     });
+}
+
+/// Starts the headless engine next to this exe when the pipe does not exist (the decision is
+/// `engine_start::should_start_engine`). A second engine would be harmless: the pipe's first-instance
+/// flag makes it exit (ARCHITECTURE section 5.6).
+async fn start_engine_if_absent() {
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let pipe_error = vetro_ipc::pipe::connect(vetro_ipc::PIPE_NAME)
+        .await
+        .err()
+        .map(|e| e.kind());
+    let Ok(exe) = std::env::current_exe().map(|p| p.with_file_name("vetro-engine.exe")) else {
+        return;
+    };
+    if engine_start::should_start_engine(!cfg!(debug_assertions), pipe_error, exe.exists()) {
+        let _ = std::process::Command::new(exe)
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
 }
 
 fn icon_for(mode: Mode) -> Image<'static> {
@@ -144,11 +169,15 @@ pub fn run() {
                     let _ = tray.set_icon(Some(icon_for(v.mode)));
                 }
             };
-            tauri::async_runtime::spawn(conn::run(
-                || vetro_ipc::pipe::connect(vetro_ipc::PIPE_NAME),
-                cmd_rx,
-                publish,
-            ));
+            tauri::async_runtime::spawn(async move {
+                start_engine_if_absent().await;
+                conn::run(
+                    || vetro_ipc::pipe::connect(vetro_ipc::PIPE_NAME),
+                    cmd_rx,
+                    publish,
+                )
+                .await
+            });
             Ok(())
         })
         .run(tauri::generate_context!());

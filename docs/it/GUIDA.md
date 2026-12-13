@@ -135,10 +135,16 @@ Lasciare il tablet collegato vuol dire "sì, puoi provare". Se non lo colleghi, 
 
 1. **Una volta sola**, in PowerShell nella cartella del progetto: `rustup target add aarch64-linux-android` (serve per compilare la parte del tablet). Se Claude te lo dice, anche `adb uninstall dev.vetro.app` (l'app sul tablet era firmata in un altro modo; cancella gli abbinamenti salvati nel tablet).
 2. Collega il **tablet** con il cavo USB, schermo acceso e sbloccato, sullo stesso Wi-Fi del PC. Il **PC** in carica. Se il motore di Vetro è già acceso, chiudilo (Ctrl+C nella sua finestra): la prova ne avvia uno suo.
-3. Avvia: `powershell -NoProfile -ExecutionPolicy Bypass -File tools\hil\run-hil.ps1 -Transport wifi -Issue 14`
+3. Avvia, per la prima prova: `powershell -NoProfile -ExecutionPolicy Bypass -File tools\hil\run-hil.ps1 -Transport wifi -Issue 14 -Pattern scripted -Seconds 120` (disegno "a fasi": 10 secondi di immagine in movimento e 10 secondi di schermo fermo, come un desktop su cui non succede niente, per 2 minuti). Quando Claude ti chiede di misurare la **base di confronto**, usa invece `powershell -NoProfile -ExecutionPolicy Bypass -File tools\hil\run-hil.ps1 -Transport wifi -Issue 14 -UpdateBaseline` (barre sempre in movimento: solo questa prova fa da base e da controllo).
 4. **Da quel momento non toccare il PC** (né mouse né tastiera): la misura vale solo dopo 10 minuti di PC fermo. Il tablet puoi toccarlo.
 5. Quando il PC fa **tre bip**, **sblocca il tablet** (lo schermo si accende da solo) e tocca **Pair**. Lascia il tablet sullo stream finché il comando non finisce (qualche minuto).
 6. Il riassunto finisce da solo sulla issue della tappa. Se il comando scrive "PROBLEMA", copia a Claude la riga.
+
+**Le righe nuove del riassunto, in parole semplici** (la prova "a fasi" non fa mai da controllo: il riassunto scrive "not gated"):
+- **Feedback silence** ("silenzio del tablet"): il tablet manda al PC un resoconto ogni decimo di secondo. Se per più di mezzo secondo non arriva nulla, il PC abbassa la qualità per prudenza. Qui vedi quante volte è successo, per quanto tempo in tutto, e quante immagini complete (keyframe, le più pesanti) e quanti abbassamenti di qualità ci sono stati in quei momenti. Meno è, meglio è.
+- **Scripted pattern** (solo con `-Pattern scripted`): i tempi di ogni passaggio divisi tra le fasi in movimento ("moving") e quelle ferme ("still"). Nelle fasi ferme il PC non manda immagini, quindi lì le righe sono quasi vuote: è giusto così.
+- **Moving / Still**: quante immagini complete e quanti cambi di qualità al minuto in ciascuna fase. Sullo schermo fermo i cambi di qualità sono sempre zero, perché non parte nessuna immagine: una decisione presa a schermo fermo si vede sulla prima immagine in movimento.
+- **Still→moving transitions**: quante volte lo schermo è ripartito dopo una pausa, e quante volte il PC ha abbassato la qualità nel primo secondo dopo la ripartenza. Quegli abbassamenti possono essere falsi allarmi: Claude li controlla.
 
 Se il PC non resta fermo abbastanza, la misura viene segnata **NOISY**: non è un errore, solo non conta per il controllo.
 
@@ -234,7 +240,7 @@ Questo è il controllo fisico della tappa M1-6: collegare il tablet al motore. S
    - **A mano:** apri Vetro sul tablet, premi **Pair a new PC** e scrivi la riga nel campo.
    Se hai un QR di quella riga (anche non fatto dalla finestra Vetro), basta inquadrarlo con la camera (la prima volta Android chiede il permesso **Fotocamera**). Il QR va fatto solo con un programma che funziona senza internet, **mai** con un sito: il codice è un segreto.
 6. **Sul tablet premi Pair.** Sullo schermo intero compare "Connecting...", poi **Streaming**, e sotto `panel 120 Hz, vsync 120/s`. Nel terminale del motore compare `session with ... (newly paired)`.
-7. **Scrivi a Claude cosa hai visto**: le due righe del tablet (testo e Hz) e se il PC ha scritto `newly paired`. Se compare **Not paired**, il codice era scaduto o già usato: riavvia il motore (punto 3) e riprova dal punto 4. Se compare **PC error**, il PC non riesce più a codificare il video: torna indietro e riconnetti; se succede di nuovo, dillo a Claude. Per uscire dallo schermo intero usa il gesto "indietro". Tre dita insieme sullo schermo mostrano o nascondono la scritta.
+7. **Scrivi a Claude cosa hai visto**: le due righe del tablet (testo e Hz) e se il PC ha scritto `newly paired`. Se compare **Not paired**, il codice era scaduto o già usato: riavvia il motore (punto 3) e riprova dal punto 4. Se compare **PC error: reconnecting...**, il PC ha avuto un problema con il video e il tablet si sta ricollegando da solo: aspetta qualche secondo. Se compare **PC error** senza "reconnecting", il PC non riesce più a codificare il video nemmeno dopo vari tentativi: torna indietro e riconnetti; se succede di nuovo, dillo a Claude. Per uscire dallo schermo intero usa il gesto "indietro". Tre dita insieme sullo schermo mostrano o nascondono la scritta.
 8. **Controlla l'elenco dei PC (ricerca automatica):** apri la schermata iniziale di Vetro con il motore acceso. Entro 8 secondi sotto **PCs on this Wi-Fi** deve comparire il tuo PC e, se è già abbinato, **Connect** deve avviare lo stream. Poi imposta la rete del PC su **Pubblica** (sezione 13) e riapri l'app: non deve trovare nulla e compare l'avviso **No PC found**. Rimetti la rete su **Privata** quando hai finito. Scrivi a Claude cosa hai visto.
 
 Il motore ora **si ricorda i tablet abbinati** anche dopo un riavvio: li tiene nel file `paired.json`, nella cartella `%LOCALAPPDATA%\Vetro` (accanto a `identity.bin`). Quindi abbini un tablet una volta sola. Nella schermata iniziale dell'app c'è ora l'elenco **PCs on this Wi-Fi**: mostra i PC trovati in automatico sul Wi-Fi; per quelli già abbinati compare **Connect**, per gli altri serve ancora il codice (**Pair a new PC**). Se dopo qualche secondo non trova nulla, l'app scrive **No PC found**: controlla che tablet e PC siano sullo stesso Wi-Fi e che sul PC la rete sia **Privata**.
@@ -242,6 +248,21 @@ Il motore ora **si ricorda i tablet abbinati** anche dopo un riavvio: li tiene n
 Due casi in cui il motore **si rifiuta di partire** e scrive perché:
 - **"is another vetro-engine running?"**: c'è già un motore acceso (magari in un'altra finestra PowerShell). Chiudi quella finestra, oppure premi **Ctrl+C** dentro, poi riprova.
 - **Un messaggio che nomina `paired.json`**: il file dei tablet abbinati è rovinato. Il motore non lo tocca, per non perdere i tuoi abbinamenti. Scrivi a Claude il messaggio esatto. Se vuoi ripartire subito, cancella quel file: il motore riparte, ma **dimentica tutti i tablet** e dovrai abbinarli di nuovo.
+
+---
+
+## 14 ter. Provare l'installer di Windows (tappa M1-15, versione non firmata)
+
+L'installer mette sul PC i programmi Vetro (la finestra **Vetro** e il motore) con un doppio clic, senza compilare niente. Per ora è **non firmato**: non ha ancora la firma digitale (arriva con SignPath, vedi la issue #29), quindi Windows ti avvisa. Il lavoro vero (collegare il tablet) resta quello della sezione 14 bis.
+
+1. **Scarica l'installer.** Come per l'app del tablet: apri PowerShell nella cartella del progetto e scrivi (Claude ti dice il numero della prova automatica, qui `NUMERO`):
+   `gh run download NUMERO --name vetro-unsigned-installer --dir $env:TEMP\vetro-installer`
+   Il file si chiama `Vetro_0.0.0_x64-setup.exe` (circa 35 MB). Il file sta fuori dal progetto, in una cartella temporanea.
+2. **Avvialo** con doppio clic. Windows mostra **"Windows ha protetto il PC"** (SmartScreen): è normale perché non è firmato. Premi **Ulteriori informazioni**, poi **Esegui comunque**. Fallo solo per un file che hai scaricato tu col comando qui sopra.
+3. **Non chiede i permessi di amministratore**: si installa solo per il tuo utente, nella cartella `%LOCALAPPDATA%\Vetro`. Se manca WebView2 (su Windows 11 c'è già) lo scarica da solo.
+4. **Si avvia da solo** quando accedi a Windows: parte la finestra **Vetro** (icona vicino all'orologio) e questa avvia il motore in silenzio. Per non farlo partire: Impostazioni, App, **Avvio**, spegni **Vetro**.
+5. **Lo schermo virtuale NON viene installato.** I file del driver (VDD) sono nella cartella `%LOCALAPPDATA%\Vetro\vdd`, ma installare un driver richiede i permessi di amministratore, quindi è un passo a parte: quando arriva la tappa M1-8 Claude ti prepara il comando esatto e ti spiega cosa fa; lo esegui tu, una volta sola, da PowerShell aperto come amministratore. Fino ad allora il motore installato non parte da solo (gli serve ancora `--no-vdd`, sezione 14 bis) e l'icona resta grigia.
+6. **Per toglierlo:** Impostazioni, App, App installate, **Vetro**, Disinstalla. Toglie anche l'avvio automatico. Non toglie il driver dello schermo virtuale (passo a parte). La disinstallazione chiede se cancellare anche i dati dell'app: se spunti la casella, vanno via anche la chiave privata del PC e l'elenco dei tablet abbinati (dovrai abbinare di nuovo); se non la spunti restano.
 
 ---
 

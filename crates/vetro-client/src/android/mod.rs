@@ -37,7 +37,9 @@
 //! States: `0` connecting, `1` streaming (the host sent `Configure`), `2` ended (stopped, or the
 //! host said `Bye`), `3` not paired (wrong, used or expired token; also when the host closes with
 //! code 2 right after connecting), `4` failed (anything else, a panic included), `5` host error
-//! (the host closed with code 4: its encoder kept failing; reconnecting may succeed).
+//! (the host closed with code 4: its encoder kept failing, and the reconnects below failed too),
+//! `6` reconnecting (after a host error the session reconnects by itself with a bounded back-off,
+//! `session::Reconnect`; it reads as streaming again once the host sends `Configure`).
 //!
 //! `nativeStart` returns 0 for: a non-IP `host`, port 0 or out of range, a fingerprint that is
 //! not 32 bytes, a token that is not null or 16 bytes, a path that is not valid UTF-8, a mode
@@ -74,6 +76,7 @@ const STATE_ENDED: i32 = 2;
 const STATE_NOT_PAIRED: i32 = 3;
 const STATE_FAILED: i32 = 4;
 const STATE_HOST_ERROR: i32 = 5;
+const STATE_RECONNECTING: i32 = 6;
 
 /// How long the session thread waits for the close packet to leave.
 const CLOSE_FLUSH: Duration = Duration::from_millis(100);
@@ -193,7 +196,11 @@ pub unsafe extern "system" fn Java_dev_vetro_app_VetroCore_nativeState(
     // SAFETY: guaranteed by the caller: a live `Handle` from `nativeStart`.
     let h = unsafe { &*(handle as *const Handle) };
     match h.state.load(Ordering::Acquire) {
-        STATE_CONNECTING if h.stats.snapshot().streaming => STATE_STREAMING,
+        STATE_CONNECTING => match h.stats.snapshot() {
+            s if s.reconnecting => STATE_RECONNECTING,
+            s if s.streaming => STATE_STREAMING,
+            _ => STATE_CONNECTING,
+        },
         s => s,
     }
 }
@@ -262,7 +269,7 @@ fn session_thread(
         let stop = async {
             let _ = stop.await;
         };
-        let r = session::run(&client, &cfg, &mut decoder, stats, stop).await;
+        let r = session::run_reconnecting(&client, &cfg, &mut decoder, stats, stop).await;
         // `run` closed the connection; let the close packet leave before the runtime is
         // dropped, or the host only notices after its idle timeout. Bounded, because
         // `nativeStop` blocks the caller until this thread ends.

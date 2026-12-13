@@ -4,6 +4,7 @@
 
 pub mod conn;
 pub mod core;
+pub mod engine_start;
 pub mod icon;
 pub mod qr;
 pub mod settings;

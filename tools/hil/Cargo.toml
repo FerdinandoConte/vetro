@@ -16,4 +16,5 @@ serde_json = "1.0.145"
 proptest = { version = "1.11.0", default-features = false, features = ["std"] }
 # Round-trip tests against the real JSONL writer.
 vetro-engine = { path = "../../crates/vetro-engine" }
+vetro-encode = { path = "../../crates/vetro-encode" }
 vetro-protocol = { path = "../../crates/vetro-protocol" }

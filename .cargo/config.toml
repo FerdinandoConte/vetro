@@ -1,0 +1,6 @@
+# Static C runtime for the MSVC target: vetro-engine.exe (and every other exe) must run on a PC without the
+# Visual C++ Redistributable, because the per-user installer installs nothing system-wide (M1-15).
+# tauri-build already links the tray's runtime statically; this covers the engine. tools/check-crt.ps1
+# fails the installer build if a shipped exe still imports VCRUNTIME/MSVCP.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

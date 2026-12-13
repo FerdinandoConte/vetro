@@ -24,10 +24,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\hil\run-hil.ps1 -Trans
 | `-Issue <n>` | Tracking issue to comment on (M1: 14). Required unless `-NoPost`. |
 | `-NoPost` | Write the summary locally only. |
 | `-Seconds <n>` | Measured time after the tablet connects (default 60; the first 2 s are warm-up). |
+| `-Pattern gpu-bars\|scripted` | Engine test pattern (default `gpu-bars`, always moving). `scripted`: moving 10 s, then still 10 s (no frames, as a still desktop), repeated from the session's first frame; adds the per-phase section. Use it with `-Seconds 120` (six motion starts). |
 | `-WaitIdleMinutes <n>` | How long to wait for `bench_ok` before measuring anyway as NOISY (default 30). |
 | `-Bind <ip:port>` | Engine address, e.g. the USB tethering adapter's IPv4 with port 47800. |
 | `-SkipBuild` | Use the binaries already in `target/`. |
-| `-UpdateBaseline` | Write this run's percentiles into `bench/baseline.json` (valid runs only); merge by PR. |
+| `-UpdateBaseline` | Write this run's percentiles into `bench/baseline.json` (valid `gpu-bars` runs only); merge by PR. |
 
 Exit code: 0 done (gate passed, noisy, or no baseline yet), 10 performance gate failed,
 2 wrong parameters (1 if PowerShell rejects one itself), 3 setup, device or run problem (the
@@ -82,6 +83,21 @@ is corrected; its error is at most min RTT / 2. The summary also reports:
   transport of keyframes versus other frames;
 - **rate control**: cap, settled bitrate (median of the second half) against the cap and against
   the highest rate the client reported receiving, cuts, loss;
+- **feedback silence** (every pattern): windows with no `link_feedback` line for over 500 ms
+  (from 500 ms after a report to the next one, or to the session's last frame; none before the
+  first report), their total time, and the keyframes and bitrate cuts captured inside them: the
+  IDRs the host's silence timeout costs on QSV/AMF/MF;
+- **scripted pattern** (`-Pattern scripted` only): the schedule is replayed from each session's
+  first frame (the engine's zero too; it ends each moving phase up to 40 ms early, so every frame
+  is filed in the phase it was captured in) (`vetro_engine::source::script_moving`, a copy here checked by a test), then per
+  phase after the warm-up: n/p50/p99 of every stage, seconds, keyframes and bitrate changes per
+  minute; and the still→moving transitions with the bitrate cuts on frames captured within 1 s of
+  one (false overuse at motion start). Still phases send no frames, so their stages hold forced
+  keyframes only and their bitrate changes per minute are zero by construction (a decision taken
+  while still shows on the next moving frame). Frames up to 500 ms after a silence window or
+  after the first second of a moving phase still count, because a replacement encoder's IDR
+  (QSV/AMF/MF) comes about 200 ms after the decision. A scripted run is never gated and
+  `-UpdateBaseline` refuses it: the baseline is gpu-bars only;
 - **ADR-0006 exit check**: `loopback_bench` (`crates/vetro-transport/examples`) runs QUIC and then
   raw UDP with the same fragments on the PC and, cross-compiled, on the tablet; the sum of the two
   p99 differences must be ≤ 1 ms. Each loopback pays send and receive on one device, so the sum

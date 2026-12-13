@@ -1,15 +1,19 @@
 //! The client's `LinkFeedback` for delay-based rate control (ARCHITECTURE section 7), one report
 //! every [`LINK_FEEDBACK_INTERVAL_US`].
 //!
-//! - **Delay gradient:** each complete frame gives a one-way delay sample, its completion time
-//!   (client clock) minus its `capture_ts_us` (host clock). The unknown clock offset cancels in
-//!   the difference. The interval's sample is the *minimum* over its frames, which drops the
-//!   positive noise of encode time and of large frames (keyframes) taking longer to arrive;
-//!   queueing raises every sample, the minimum too. The gradient is this interval's minimum
-//!   minus the previous one's, which is used for at most [`MAX_REFERENCE_AGE_US`]: after a
-//!   longer still screen the gradient is 0 and the new minimum becomes the reference, because
-//!   clock drift between the two devices (up to hundreds of ppm when Android slews its clock)
-//!   would otherwise add up to a false overuse.
+//! - **Delay gradient:** each fragment gives a one-way delay sample, its arrival time (client
+//!   clock) minus its frame's `capture_ts_us` (host clock). The unknown clock offset cancels in
+//!   the difference. The interval's sample is the *minimum* over its fragments: a frame's first
+//!   fragment, so the time a large frame (a keyframe, or every frame once the screen starts
+//!   moving) takes to arrive in full is not read as queueing, and the positive noise of encode
+//!   time drops out too; queueing raises every sample, the minimum too. The first fragment still
+//!   includes the frame's encode time, so a systematic rise of encode time at motion start can
+//!   still read as overuse (measured on #25; the fix would be a host send timestamp in the
+//!   fragment header, a protocol change). The gradient is this
+//!   interval's minimum minus the previous one's, which is used for at most
+//!   [`MAX_REFERENCE_AGE_US`]: after a longer still screen the gradient is 0 and the new minimum
+//!   becomes the reference, because clock drift between the two devices (up to hundreds of ppm
+//!   when Android slews its clock) would otherwise add up to a false overuse.
 //! - **Received rate:** fragment payload bytes received in the interval, scaled by each frame's
 //!   data share (`data ÷ frag_count`), so it is in the encoder's units (no parity, no headers)
 //!   and directly comparable with its bitrate. Fragments count whether or not their frame
@@ -77,8 +81,12 @@ impl LinkMeter {
     }
 
     /// A fragment the reassembler accepted (also one it ignored as no longer needed), with
-    /// `payload` bytes.
-    pub(crate) fn fragment(&mut self, h: &FragmentHeader, payload: usize) {
+    /// `payload` bytes, received at `received_us` (client clock).
+    pub(crate) fn fragment(&mut self, h: &FragmentHeader, payload: usize, received_us: u64) {
+        // Two clocks: only differences of this value mean anything. Saturating, so a host bug
+        // (a timestamp past i64::MAX wraps negative) cannot overflow.
+        let delay = (received_us as i64).saturating_sub(h.capture_ts_us as i64);
+        self.min_delay = Some(self.min_delay.map_or(delay, |m| m.min(delay)));
         let count = u64::from(h.frag_count.max(1));
         self.bytes += payload as u64 * u64::from(h.data_count()) / count;
         let s = &mut self.slots[h.frame_id as usize % SLOTS];
@@ -102,14 +110,6 @@ impl LinkMeter {
             got: 1,
             live: true,
         };
-    }
-
-    /// A frame completed at `received_us` (client clock).
-    pub(crate) fn frame(&mut self, received_us: u64, capture_ts_us: u64) {
-        // Two clocks: only differences of this value mean anything. Saturating, so a host bug
-        // (a timestamp past i64::MAX wraps negative) cannot overflow.
-        let delay = (received_us as i64).saturating_sub(capture_ts_us as i64);
-        self.min_delay = Some(self.min_delay.map_or(delay, |m| m.min(delay)));
     }
 
     /// Closes the interval at `now_us`; `lost_frames` is the reassembler's running count.
@@ -171,8 +171,17 @@ mod tests {
     /// Frame `id` with `got` of `count` fragments.
     fn frags(m: &mut LinkMeter, id: u32, count: u16, got: u16) {
         for _ in 0..got {
-            m.fragment(&header(id, count), 0);
+            m.fragment(&header(id, count), 0, 0);
         }
+    }
+
+    /// A one-fragment frame captured at `capture_ts_us` (host clock), received at `received_us`.
+    fn sample(m: &mut LinkMeter, received_us: u64, capture_ts_us: u64) {
+        let h = FragmentHeader {
+            capture_ts_us,
+            ..header(0, 1)
+        };
+        m.fragment(&h, 0, received_us);
     }
 
     #[test]
@@ -186,7 +195,7 @@ mod tests {
                 ..header(id, 10)
             };
             for _ in 0..9 {
-                m.fragment(&h, 1_250);
+                m.fragment(&h, 1_250, 0);
             }
         }
         // 90 000 bytes in 100 ms = 7.2 Mbit/s.
@@ -202,7 +211,7 @@ mod tests {
         let mut m = LinkMeter::new(0);
         // Interval 1: 10 ms base delay, one slow frame (encode-time noise).
         for (cap, delay) in [(0, 10_000), (16_000, 25_000), (33_000, 10_000)] {
-            m.frame(cap + delay, AHEAD + cap);
+            sample(&mut m, cap + delay, AHEAD + cap);
         }
         assert_eq!(
             m.report(100_000, 0).delay_gradient_us,
@@ -211,19 +220,51 @@ mod tests {
         );
         // Interval 2: a queue builds 3 ms.
         for (cap, delay) in [(100_000, 13_000), (116_000, 14_000), (133_000, 30_000)] {
-            m.frame(cap + delay, AHEAD + cap);
+            sample(&mut m, cap + delay, AHEAD + cap);
         }
         assert_eq!(m.report(200_000, 0).delay_gradient_us, 3_000);
         // Interval 3: no frame (still screen), then interval 4 drains 2 ms against interval 2.
         assert_eq!(m.report(300_000, 0).delay_gradient_us, 0);
-        m.frame(400_000 + 11_000, AHEAD + 400_000);
+        sample(&mut m, 400_000 + 11_000, AHEAD + 400_000);
         assert_eq!(m.report(500_000, 0).delay_gradient_us, -2_000);
+    }
+
+    #[test]
+    fn a_large_frame_taking_longer_to_arrive_is_not_queueing() {
+        let mut m = LinkMeter::new(0);
+        // Still screen: one-fragment frames, 10 ms from capture to arrival.
+        for cap in [0, 16_000, 33_000] {
+            sample(&mut m, cap + 10_000, cap);
+        }
+        m.report(100_000, 0);
+        // The screen starts moving: 40-fragment frames whose first fragment still arrives after
+        // 10 ms and the last 4 ms later, the frame's own transfer time on a slower Wi-Fi. No
+        // queue built, so no gradient (the completion time would read +4 ms: an overuse).
+        for (id, cap) in [(3, 100_000), (4, 116_000), (5, 133_000)] {
+            let h = FragmentHeader {
+                capture_ts_us: cap,
+                ..header(id, 40)
+            };
+            for i in 0..40 {
+                m.fragment(&h, 1_200, cap + 10_000 + i * 100);
+            }
+        }
+        assert_eq!(m.report(200_000, 0).delay_gradient_us, 0);
+        // A queue still shows: every fragment 3 ms later.
+        let h = FragmentHeader {
+            capture_ts_us: 200_000,
+            ..header(6, 40)
+        };
+        for i in 0..40 {
+            m.fragment(&h, 1_200, 200_000 + 13_000 + i * 100);
+        }
+        assert_eq!(m.report(300_000, 0).delay_gradient_us, 3_000);
     }
 
     #[test]
     fn after_a_long_still_screen_the_old_minimum_is_not_a_reference() {
         let mut m = LinkMeter::new(0);
-        m.frame(10_000, 0);
+        sample(&mut m, 10_000, 0);
         m.report(100_000, 0);
         // 5 s without a frame, then the delay reads 3 ms higher: clock drift, not a queue.
         let mut now = 100_000;
@@ -231,11 +272,11 @@ mod tests {
             now += 100_000;
             assert_eq!(m.report(now, 0).delay_gradient_us, 0);
         }
-        m.frame(now + 13_000, now);
+        sample(&mut m, now + 13_000, now);
         now += 100_000;
         assert_eq!(m.report(now, 0).delay_gradient_us, 0, "stale reference");
         // That frame is the new reference.
-        m.frame(now + 15_000, now);
+        sample(&mut m, now + 15_000, now);
         assert_eq!(m.report(now + 100_000, 0).delay_gradient_us, 2_000);
     }
 
@@ -286,12 +327,9 @@ mod tests {
         let n: u32 = 20_000_000;
         let t = std::time::Instant::now();
         for i in 0..n {
-            // 40 fragments per frame, one completion per frame, a report every 600 frames.
+            // 40 fragments per frame, a report every 600 frames.
             let id = i / 40;
-            m.fragment(std::hint::black_box(&header(id, 40)), 1_200);
-            if i % 40 == 39 {
-                m.frame(u64::from(i), u64::from(id));
-            }
+            m.fragment(std::hint::black_box(&header(id, 40)), 1_200, u64::from(i));
             if i % 24_000 == 0 {
                 std::hint::black_box(m.report(u64::from(i), 0));
             }
@@ -321,8 +359,11 @@ mod tests {
             // Timestamps over the whole u64 range (a buggy host): nothing may overflow.
             let mut m = LinkMeter::new(0);
             for (id, count, rx, cap, bytes, report, now, lost) in events {
-                m.fragment(&header(id, count), bytes);
-                m.frame(rx, cap);
+                let h = FragmentHeader {
+                    capture_ts_us: cap,
+                    ..header(id, count)
+                };
+                m.fragment(&h, bytes, rx);
                 if report {
                     let fb = m.report(now, lost);
                     prop_assert!(fb.loss_permille <= 1000);

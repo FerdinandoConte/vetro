@@ -94,7 +94,7 @@ impl PartialEq for PairToken {
 
 ### 4.2 Session setup: how a device becomes paired
 
-`crates/vetro-transport/src/endpoint.rs:409-442`. Look for: any path where an unpaired peer gets past `Hello`; the check-then-redeem gap; the host sending anything before the token check.
+`crates/vetro-transport/src/endpoint.rs:409-453`. Look for: any path where an unpaired peer gets past `Hello`; the check-then-redeem gap; the host sending anything before the token check.
 
 ```rust
     async fn run(incoming: quinn::Incoming, trust: Arc<Trust>) -> Result<HostSession, Error> {
@@ -192,7 +192,7 @@ The engine side, `crates/vetro-engine/src/lib.rs:248-261` (setup task), `351-355
 
 `PairingLease` and `token_used` are **not on `main`**; they are in open PR #61 (section 6).
 
-`paired.json`, `crates/vetro-engine/src/paired.rs:46-82`. Look for: strictness of the load, atomicity of the save.
+`paired.json`, `crates/vetro-engine/src/paired.rs:46-83`. Look for: strictness of the load, atomicity of the save.
 
 ```rust
 pub fn parse(bytes: &[u8]) -> Result<Vec<Fingerprint>, &'static str> {

@@ -83,7 +83,10 @@ A run fails when either of two checks fails.
 
 **Refresh:**
 - **Each milestone:** the baseline is refreshed before the milestone is tagged.
-- **Setup change:** `run-hil.ps1` records the same setup fields on every run. When a key differs from the baseline, the verdict is STALE BASELINE: reported, not gated, and a refresh is needed. When only an information field differs, the summary lists it ("changed since baseline") and the run is gated as usual. If such a run gives a confirmed FAIL, the lead first reruns main once: if main fails the same way, the setup moved (most likely the GPU driver, which encode depends on), the baseline is refreshed and the PR is not blamed. That costs the extra main run and a refresh only when it happens.
+- **Setup change:** `run-hil.ps1` records the same setup fields on every run. When a key differs from the baseline, the verdict is STALE BASELINE: reported, not gated, and a refresh is needed. When only an information field differs, the summary lists it ("changed since baseline") and the run is gated as usual. If such a run gives a confirmed FAIL, the lead first reruns main's commit once against the same baseline.
+  - **Main fails the same way** when that rerun is valid and complete and fails every stage (and the cap, if the cap was named) that the PR's confirmed FAIL named. Then the setup moved (most likely the GPU driver, which encode depends on). A new baseline is measured on main's commit (five runs, like any baseline), and the PR is gated again against it under the normal rules, confirmation included. The PR is not blamed for the setup change, but it is never excused: it still has to pass against the new baseline.
+  - **Otherwise** (main passes, fails only some of those stages, or the rerun is NOISY or INCOMPLETE and no valid, complete rerun of main follows), the PR's confirmed FAIL stands.
+  - The extra main run, and the refresh when main does fail the same way, cost owner taps only when this happens.
 - **A deliberate slowdown:** a PR that moves a stage on purpose carries the refreshed baseline. If that refresh raises any stage's p99 by more than its T, the owner approves it in the PR. Without this rule the baseline could ratchet up one refresh at a time. The SLO cap (check A) bounds that ratchet on `total` in any case.
 
 **Transports:**

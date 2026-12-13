@@ -196,7 +196,12 @@ fn field(line: &str, name: &str) -> u64 {
     digits.parse().unwrap()
 }
 
-const CAP: u32 = 2_000;
+/// Rate control holds while a stream sends under half its target (app-limited). The 720p bars
+/// send about 1.2 Mbit/s (2527-byte P-frames) at any cap from 1.5 to 3 Mbit/s, so at a 2 Mbit/s
+/// cap a frame-rate dip of 18 % in a loaded debug build read as app-limited and nothing was
+/// cut (#60). At 1.6 Mbit/s it takes a dip to 40 frames/s. Not lower: at 1.4 Mbit/s QSV sends
+/// near-empty P-frames.
+const CAP: u32 = 1_600;
 
 /// No encoder opens for the session (here: AV1 only, which Alder Lake cannot encode; on a CI
 /// runner without a GPU nothing opens at all): the host closes with code 4, host error, so
@@ -279,8 +284,6 @@ async fn gpu_bars_stream_real_hevc_and_follow_rate_control() {
         &tele,
         (1280, 720, 60),
         &[Profile::Av1Main, Profile::HevcMain, Profile::H264High],
-        // Low enough that the 720p bars (about 1.2 Mbit/s) use it: rate control holds while a
-        // stream sends under half its target (app-limited).
         CAP,
     )
     .await;
@@ -320,10 +323,12 @@ async fn gpu_bars_stream_real_hevc_and_follow_rate_control() {
         e.feedback(8_000, 1_500).await;
     }
     // Then calm reports at least every 200 ms, as a live client keeps sending even while the
-    // replacement encoder opens: 500 ms of silence would back off further.
-    let mut later = Vec::new();
+    // replacement encoder opens: 500 ms of silence would back off further. Until the IDR: the
+    // replacement opens in 0.3–0.5 s in a release build but 0.8–2.2 s in the debug build
+    // `cargo test` makes, past the 120 frames (2 s) this loop used to stop at (#60).
+    let mut later: Vec<(u32, bool, Vec<u8>)> = Vec::new();
     let until = Instant::now() + Duration::from_secs(5);
-    while later.len() < 120 && Instant::now() < until {
+    while !later.iter().any(|f| f.1) && Instant::now() < until {
         later.extend(e.frames(10, Duration::from_millis(200), true).await);
         e.feedback(0, 1_275).await;
     }

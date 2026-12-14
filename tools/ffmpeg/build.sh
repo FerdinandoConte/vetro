@@ -106,18 +106,23 @@ PKG_CONFIG_LIBDIR="$W/prefix/lib/pkgconfig:$W/prefix/share/pkgconfig" ./configur
 	--enable-d3d11va --enable-ffnvcodec --enable-nvenc --enable-amf --enable-libvpl --enable-mediafoundation \
 	--enable-encoder=$ENCODERS --enable-decoder=hevc
 
-# Same flags as configure chose, plus a linker map per DLL: the map is the closure (every object
-# and archive member that went into the DLL). $$@ survives library.mak's $(eval) as $@, the DLL being linked.
+# Same flags as configure chose, plus a link.exe-style map per DLL (lld-link /map): it names every archive member that went
+# into the DLL as "<archive>:<member>", and every object given on the command line by its file name. $$@ survives
+# library.mak's $(eval) as $@, the DLL being linked.
 ldso=$(sed -n 's/^LDSOFLAGS=//p' ffbuild/config.mak)
-make -j "$JOBS" "LDSOFLAGS=$ldso -Wl,--Map=\$\$@.map" >/dev/null
+make -j "$JOBS" "LDSOFLAGS=$ldso -Wl,-Xlink=-map:\$\$@.map" >/dev/null
 
 for d in libavutil/avutil-60.dll libavcodec/avcodec-62.dll; do
 	x86_64-w64-mingw32-strip -s -o "$W/stage/bin/${d#*/}" "$d"
 done
-# Input lines of the lld map are "<addr> <size> <align> <file>:(<section>)". Paths are made
-# relative to the work folder so the list is the same on every machine.
-sed -nE 's/^ *[0-9a-fA-F]+ +[0-9a-fA-F]+ +[0-9]+ +(.+):\([^)]*\)$/\1/p' libavutil/avutil-60.dll.map libavcodec/avcodec-62.dll.map |
-	sed -E -e ':a' -e 's#/[^/]+/\.\./#/#; ta' -e "s#^$W/##" | LC_ALL=C sort -u >"$W/stage/closure.txt"
+# The closure: the last column ("Lib:Object") of the map's symbol lines. A bare object name is FFmpeg's own when FFmpeg's
+# build tree has an object of that name (then "ffmpeg:<name>"); anything else stays as the map has it.
+awk 'NF >= 4 && $1 ~ /^[0-9a-f]+:[0-9a-f]+$/ { print $NF }' libavutil/avutil-60.dll.map libavcodec/avcodec-62.dll.map |
+	LC_ALL=C sort -u | while read -r f; do
+		if [[ $f != *:* ]] && [ -n "$(find libavutil libavcodec compat -name "$f" -print -quit)" ]; then echo "ffmpeg:$f"; else echo "$f"; fi
+	done | LC_ALL=C sort -u >"$W/stage/closure.txt"
+wc -l "$W/stage/closure.txt"
+sed -n '/Publics by Value/,+6p' libavcodec/avcodec-62.dll.map # TEMP: map format
 
 # Licence texts, taken from the pinned sources themselves.
 cat COPYING.LGPLv2.1 <(printf '\n\n--- LICENSE.md ---\n\n') LICENSE.md >"$W/stage/licenses/ffmpeg.txt"

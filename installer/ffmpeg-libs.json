@@ -3,13 +3,13 @@
   "name": "FFmpeg (libavutil, libavcodec)",
   "license": "LGPL-2.1-or-later",
   "url": "https://ffmpeg.org/",
-  "match": "^(libavutil|libavcodec|compat)/"
+  "match": "^ffmpeg:"
  },
  "libvpl": {
   "name": "Intel VPL dispatcher (libvpl)",
   "license": "MIT",
   "url": "https://github.com/intel/libvpl",
-  "match": "^prefix/lib/libvpl\\.a\\("
+  "match": "^libvpl:"
  },
  "llvm-runtimes": {
   "name": "LLVM libc++ (with libc++abi), libunwind and compiler-rt builtins",

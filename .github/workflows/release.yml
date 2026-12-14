@@ -51,6 +51,7 @@ jobs:
           toolchain: stable
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # FFmpeg from the release asset pinned in tools/fetch-ffmpeg.ps1 (ADR-0018): the owner publishes it before the first tag.
       - shell: pwsh
         run: |
           powershell -NoProfile -ExecutionPolicy Bypass -File tools/fetch-ffmpeg.ps1

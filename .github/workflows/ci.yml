@@ -20,6 +20,9 @@ env:
 # Required status checks on main: "rust (windows-latest)", "rust (ubuntu-latest)",
 # "supply-chain (windows-latest)", "supply-chain (ubuntu-latest)", "android".
 # Renaming a job, a matrix entry or a runner renames the check and breaks the required-check rule on main.
+# "rust" needs "ffmpeg" (the Windows tests run against its build). It runs with `if: !cancelled()` so both required rust
+# checks always report: when ffmpeg fails, rust (windows-latest) fails at its first step and rust (ubuntu-latest) runs
+# as usual. Without that `if`, a failed ffmpeg would skip rust, and GitHub counts a skipped required check as passing.
 jobs:
   # Vetro's own minimal LGPL FFmpeg (issue #67): built on Linux only when tools/ffmpeg/build.sh changes, cached otherwise.
   ffmpeg:
@@ -28,6 +31,7 @@ jobs:
   rust:
     name: rust (${{ matrix.os }})
     needs: ffmpeg
+    if: ${{ !cancelled() }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -35,6 +39,10 @@ jobs:
       matrix:
         os: [windows-latest, ubuntu-latest]
     steps:
+      - if: runner.os == 'Windows' && needs.ffmpeg.result != 'success'
+        run: |
+          echo "::error::ffmpeg job result: ${{ needs.ffmpeg.result }}"
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:

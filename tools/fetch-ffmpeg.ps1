@@ -11,8 +11,8 @@
       otherwise       the asset of the GitHub release $Release of this repository (published by the owner, see docs/adr/0018).
     Either way the SHA-256 must match, otherwise the file is deleted and nothing is installed (fail closed).
   - Nothing from the archive is executed. No administrator rights needed. It does not change environment variables: it prints the command to run.
-  - third_party/ffmpeg/.pin holds the installed file name. If it matches the pin, nothing is installed again; if it differs (e.g. the
-    earlier BtbN build), the folder is replaced. A folder without .pin is never touched: the script stops and asks you to delete it.
+  - third_party/ffmpeg/.pin holds the SHA-256 of the installed zip. If it matches the pin, nothing is installed again; if it differs
+    (another build, or the earlier BtbN one), the folder is replaced. A folder without .pin is never touched: the script stops and asks you to delete it.
 
 .EXAMPLE
   powershell -NoProfile -ExecutionPolicy Bypass -File tools\fetch-ffmpeg.ps1
@@ -40,10 +40,10 @@ $Dlls       = 'avutil-60.dll', 'avcodec-62.dll'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $ProgressPreference = 'SilentlyContinue'
 
-$installedAsset = if (Test-Path $Pin) { (Get-Content -Path $Pin -Raw).Trim() } else { '' }
+$installed = if (Test-Path $Pin) { (Get-Content -Path $Pin -Raw).Trim() } else { '' }
 
-if ($installedAsset -eq $Asset -and -not @($Dlls | Where-Object { -not (Test-Path (Join-Path $Dest "bin\$_")) })) {
-    Write-Host "Already installed: $Dest (pin matches $Asset; not installed again)."
+if ($installed -eq $Sha256 -and -not @($Dlls | Where-Object { -not (Test-Path (Join-Path $Dest "bin\$_")) })) {
+    Write-Host "Already installed: $Dest ($Asset, SHA-256 matches the pin; not installed again)."
 } else {
     # Checked first: a folder we did not install is never deleted.
     if ((Test-Path $Dest) -and -not (Test-Path $Pin)) {
@@ -81,11 +81,11 @@ if ($installedAsset -eq $Asset -and -not @($Dlls | Where-Object { -not (Test-Pat
         if ($Inner.Count -ne 1) { throw "Unexpected archive layout: $($Inner.Count) top-level folders." }
 
         if (Test-Path $Dest) {
-            Write-Host "Replacing $Dest (installed: '$installedAsset', pinned: '$Asset')."
+            Write-Host "Replacing $Dest (installed: '$installed', pinned: $Asset $Sha256)."
             Remove-Item -Recurse -Force -Path $Dest
         }
         Move-Item -Path $Inner[0].FullName -Destination $Dest
-        Set-Content -Path $Pin -Value $Asset -Encoding ascii
+        Set-Content -Path $Pin -Value $Sha256 -Encoding ascii
     }
     finally {
         Remove-Item -Recurse -Force -Path $Work -ErrorAction SilentlyContinue

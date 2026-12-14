@@ -11,7 +11,12 @@
 //!
 //! The host numbers frames +1 per frame for the whole stream, also across encoder resets, and a
 //! new stream gets a new reassembler (ADR-0019). So a fragment of a frame older than the newest
-//! finished one, however much older, is late and ignored: the numbering never restarts.
+//! finished one, however much older, is late and ignored: the numbering never restarts. If the
+//! host breaks that anyway (a new numbering below the newest finished id, or a bogus far-ahead
+//! id that became the newest finished one), a watchdog starts over: a late fragment that arrives
+//! after [`WATCHDOG_INTERVALS`] frame timeouts in which no frame left a slot counts one lost
+//! frame (so a keyframe is requested) and opens a slot. Limit: after a stall or still screen
+//! that long, a genuinely late fragment costs that extra keyframe request too.
 //!
 //! Allocation: slot buffers and the Reed–Solomon work space grow to their high-water mark during
 //! the first frames and are reused afterwards, so steady-state reassembly allocates nothing.
@@ -151,12 +156,20 @@ fn is_newer(a: u32, b: u32) -> bool {
     (a.wrapping_sub(b) as i32) > 0
 }
 
+/// Late fragments while no frame has left a slot for this many frame intervals: the newest
+/// finished id was bogus (a far-ahead id, against ADR-0019), so the reassembler starts over.
+const WATCHDOG_INTERVALS: u64 = 64;
+
 pub struct Reassembler {
     cfg: ReassemblerConfig,
     slots: Vec<Slot>,
     decoder: Option<ReedSolomonDecoder>,
     /// Newest frame that left a slot (completed or dropped).
     last_finished: Option<u32>,
+    /// When `last_finished` last moved (client clock).
+    finished_us: u64,
+    /// Client clock of the latest `expire`.
+    now_us: u64,
     lost: u64,
     last_lost: Option<u32>,
 }
@@ -173,6 +186,8 @@ impl Reassembler {
             cfg,
             decoder: None,
             last_finished: None,
+            finished_us: 0,
+            now_us: 0,
             lost: 0,
             last_lost: None,
         }
@@ -203,6 +218,7 @@ impl Reassembler {
     /// Drops frames still incomplete `frame_timeout_us` after their first fragment. Call it at
     /// least once per frame interval even when no datagram arrives. Returns how many it dropped.
     pub fn expire(&mut self, now_us: u64) -> u32 {
+        self.now_us = now_us;
         let mut dropped = 0;
         for i in 0..self.slots.len() {
             let s = &self.slots[i];
@@ -254,7 +270,15 @@ impl Reassembler {
                     .last_finished
                     .is_some_and(|l| !is_newer(header.frame_id, l))
                 {
-                    return Ok(PushOutcome::Ignored);
+                    let stuck = WATCHDOG_INTERVALS.saturating_mul(self.cfg.frame_timeout_us);
+                    if now_us.saturating_sub(self.finished_us) <= stuck {
+                        return Ok(PushOutcome::Ignored);
+                    }
+                    // Fragments keep coming but nothing has finished for that long: start over
+                    // from this frame, and ask for a keyframe before it.
+                    self.last_finished = None;
+                    self.lost += 1;
+                    self.last_lost = Some(header.frame_id.wrapping_sub(1));
                 }
                 let Some(i) = self.free_slot(header.frame_id) else {
                     return Ok(PushOutcome::Ignored);
@@ -364,6 +388,7 @@ impl Reassembler {
             }
         }
         self.last_finished = Some(frame_id);
+        self.finished_us = self.now_us;
     }
 
     fn note_lost(&mut self, id: u32) {
@@ -813,6 +838,142 @@ mod tests {
         }
     }
 
+    const T: u64 = 8_333;
+
+    /// Ids completed by feeding `dgrams`.
+    fn ids(r: &mut Reassembler, now: u64, dgrams: &[Vec<u8>]) -> Vec<u32> {
+        feed(r, now, dgrams)
+            .into_iter()
+            .map(|f| f.0.frame_id)
+            .collect()
+    }
+
+    /// Live frames 1001.. one per interval after `disturb` ran at t = 0 on a reassembler that
+    /// finished 1000. Returns the live ids not delivered and the first one delivered after them.
+    fn live_after(disturb: impl FnOnce(&mut Reassembler)) -> (Vec<u32>, Option<u32>, u64) {
+        let mut r = Reassembler::new(cfg());
+        assert_eq!(ids(&mut r, 0, &fragments(1000, &[1; 10], 1200, 0)), [1000]);
+        disturb(&mut r);
+        let mut missing = Vec::new();
+        let mut recovered = None;
+        for k in 1..=600u32 {
+            let (id, now) = (1000 + k, u64::from(k) * T);
+            r.expire(now);
+            let lost = r.lost_frames();
+            if ids(&mut r, now, &fragments(id, &[1; 10], 1200, 0)) == [id] {
+                if !missing.is_empty() && recovered.is_none() {
+                    recovered = Some(id);
+                    // The watchdog asks for a keyframe before the first frame it lets through.
+                    assert_eq!(r.lost_frames(), lost + 1);
+                    assert_eq!(r.last_lost_frame(), Some(id - 1));
+                }
+            } else {
+                assert!(recovered.is_none(), "frame {id} ignored after recovery");
+                missing.push(id);
+            }
+        }
+        (missing, recovered, r.lost_frames())
+    }
+
+    /// One stray fragment of a frame 65 behind the newest finished one (a late datagram, or a
+    /// buggy host re-sending an old FEC fragment): every live frame is still delivered (PR #82).
+    #[test]
+    fn a_stray_old_fragment_does_not_freeze_the_live_stream() {
+        let (missing, _, lost) = live_after(|r| {
+            assert_eq!(
+                push(r, 0, &fragments(935, &[3; 5000], 1200, 0)[0]),
+                Ok(PushOutcome::Ignored)
+            );
+        });
+        assert_eq!((missing, lost), (vec![], 0));
+    }
+
+    /// A late fragment whose header is out of bounds is an error, not ignored, and changes no
+    /// slot or numbering state (PR #82).
+    #[test]
+    fn an_oversized_late_fragment_is_rejected_not_ignored() {
+        let (missing, _, lost) = live_after(|r| {
+            let h = FragmentHeader {
+                frame_id: 900,
+                frag_index: 0,
+                frag_count: MAX_FRAGMENTS,
+                fec_parity: 0,
+                flags: FrameFlags::empty(),
+                capture_ts_us: 0,
+            };
+            assert_eq!(r.push(0, &h, &[0; 1100]), Err(ReassemblyError::TooLarge));
+        });
+        assert_eq!((missing, lost), (vec![], 0));
+    }
+
+    /// A stalled client (#77) across a Wi-Fi outage drains 1001..=1010 and 1111..=1200 at once
+    /// (100 frames lost on the air), then goes live: every frame is delivered, in order.
+    #[test]
+    fn a_backlog_with_a_gap_is_delivered() {
+        let mut r = Reassembler::new(cfg());
+        assert_eq!(ids(&mut r, 0, &fragments(1000, &[1; 10], 1200, 0)), [1000]);
+        let t0 = 200 * T;
+        let mut got = Vec::new();
+        for id in (1001..=1010).chain(1111..=1200) {
+            got.extend(ids(&mut r, t0, &fragments(id, &[1; 10], 1200, 0)));
+        }
+        for k in 1..=80u32 {
+            let now = t0 + u64::from(k) * T;
+            r.expire(now);
+            got.extend(ids(&mut r, now, &fragments(1200 + k, &[1; 10], 1200, 0)));
+        }
+        assert_eq!(got, (1001..=1010).chain(1111..=1280).collect::<Vec<_>>());
+        assert_eq!(r.lost_frames(), 100);
+    }
+
+    /// One fragment (1 of 5) with a bogus far-ahead id (against ADR-0019). When its slot expires
+    /// it becomes the newest finished frame and live frames look late; the watchdog starts over
+    /// within 65 intervals and asks for a keyframe (PR #82 re-check).
+    fn recovers_from_a_bogus_id(jump: u32) {
+        let (missing, recovered, _) = live_after(|r| {
+            let bogus = 1000u32.wrapping_add(jump);
+            assert_eq!(
+                push(r, 0, &fragments(bogus, &[3; 5000], 1200, 0)[0]),
+                Ok(PushOutcome::Pending)
+            );
+        });
+        assert!(recovered.is_some());
+        assert!(missing.len() <= 65, "{} frames frozen", missing.len());
+    }
+
+    #[test]
+    fn a_bogus_far_future_id_recovers_within_65_intervals() {
+        recovers_from_a_bogus_id((1 << 31) - 1);
+    }
+
+    #[test]
+    fn a_bogus_id_100k_ahead_recovers_within_65_intervals() {
+        recovers_from_a_bogus_id(100_000);
+    }
+
+    /// The host restarts its numbering (against ADR-0019): 0, 1, 2... look late, so they are
+    /// ignored until the watchdog starts over 64 intervals after the last frame finished.
+    #[test]
+    fn a_numbering_restart_recovers_within_65_intervals() {
+        let mut r = Reassembler::new(cfg());
+        assert_eq!(ids(&mut r, 0, &fragments(1000, &[1; 10], 1200, 0)), [1000]);
+        let mut first = None;
+        for k in 1..=100u32 {
+            let (id, now) = (k - 1, u64::from(k) * T);
+            r.expire(now);
+            let got = ids(&mut r, now, &fragments(id, &[7; 10], 1200, 0));
+            if first.is_none() && got == [id] {
+                first = Some(k);
+                assert_eq!(r.last_lost_frame(), Some(id.wrapping_sub(1)));
+            }
+            if let Some(f) = first {
+                assert_eq!(got, [id], "frame {id} after recovery at interval {f}");
+            }
+        }
+        assert_eq!(first, Some(65));
+        assert_eq!(r.lost_frames(), 1);
+    }
+
     fn shuffle<T>(v: &mut [T], mut seed: u64) {
         for i in (1..v.len()).rev() {
             seed = seed
@@ -820,121 +981,5 @@ mod tests {
                 .wrapping_add(1442695040888963407);
             v.swap(i, (seed >> 33) as usize % (i + 1));
         }
-    }
-}
-
-#[cfg(test)]
-mod adversarial {
-    use super::*;
-    use crate::Fragmenter;
-    use crate::datagram::{Datagram, FrameFlags, decode_datagram};
-
-    const T: u64 = 8_333;
-
-    fn cfg() -> ReassemblerConfig {
-        ReassemblerConfig::for_refresh(120_000)
-    }
-
-    fn frags(id: u32, len: usize) -> Vec<Vec<u8>> {
-        let info = FrameInfo {
-            frame_id: id,
-            flags: FrameFlags::empty(),
-            capture_ts_us: u64::from(id) * T,
-        };
-        Fragmenter::new()
-            .fragment(info, &vec![3u8; len], 1200, 0)
-            .unwrap()
-            .map(<[u8]>::to_vec)
-            .collect()
-    }
-
-    /// Pushes datagrams; returns ids completed.
-    fn feed(r: &mut Reassembler, now: u64, ds: &[Vec<u8>]) -> Vec<u32> {
-        let mut out = Vec::new();
-        for d in ds {
-            let Ok(Datagram::Video { header, payload }) = decode_datagram(d) else {
-                panic!()
-            };
-            if let Ok(PushOutcome::Complete(f)) = r.push(now, &header, payload) {
-                out.push(f.info.frame_id);
-            }
-        }
-        out
-    }
-
-    /// One stray fragment of a frame 65 behind the newest finished one (a late datagram, or a
-    /// buggy host re-sending an old FEC fragment). The live stream continues at 1001, 1002, ...
-    /// one per interval. Every live frame must still be delivered (PR #82 review).
-    #[test]
-    fn a_stray_old_fragment_does_not_freeze_the_live_stream() {
-        let mut r = Reassembler::new(cfg());
-        assert_eq!(feed(&mut r, 0, &frags(1000, 10)), vec![1000]);
-        // First of 5 fragments of frame 935.
-        let stray = frags(935, 5000).swap_remove(0);
-        feed(&mut r, 0, &[stray]);
-        let mut missing = Vec::new();
-        for k in 1..=80u32 {
-            let now = u64::from(k) * T;
-            r.expire(now);
-            if feed(&mut r, now, &frags(1000 + k, 10)) != vec![1000 + k] {
-                missing.push(1000 + k);
-            }
-        }
-        assert!(
-            missing.is_empty(),
-            "{} live frames ignored: {:?}..{:?}",
-            missing.len(),
-            missing.first(),
-            missing.last()
-        );
-        assert_eq!(r.lost_frames(), 0);
-    }
-
-    /// Same with a fragment the reassembler rejects (TooLarge): the header is checked before
-    /// anything else, so a rejected fragment changes no state (PR #82 review).
-    #[test]
-    fn a_rejected_old_fragment_does_not_freeze_the_live_stream() {
-        let mut r = Reassembler::new(cfg());
-        assert_eq!(feed(&mut r, 0, &frags(1000, 10)), vec![1000]);
-        let h = crate::datagram::FragmentHeader {
-            frame_id: 900,
-            frag_index: 0,
-            frag_count: 8192,
-            fec_parity: 0,
-            flags: FrameFlags::empty(),
-            capture_ts_us: 0,
-        };
-        assert_eq!(r.push(0, &h, &[0u8; 1100]), Err(ReassemblyError::TooLarge));
-        let mut missing = 0;
-        for k in 1..=80u32 {
-            let now = u64::from(k) * T;
-            r.expire(now);
-            if feed(&mut r, now, &frags(1000 + k, 10)) != vec![1000 + k] {
-                missing += 1;
-            }
-        }
-        assert_eq!((missing, r.lost_frames()), (0, 0));
-    }
-
-    /// The client stalls (#77) across a Wi-Fi outage: its backlog holds 1001..=1010, then
-    /// 1111..=1200 (100 frames lost on the air). Drained at once, then live. (The reviewer's
-    /// version had a numbering restart before the backlog, which ADR-0019 rules out.)
-    #[test]
-    fn a_backlog_with_a_gap_is_delivered() {
-        let mut r = Reassembler::new(cfg());
-        assert_eq!(feed(&mut r, 0, &frags(1000, 10)), vec![1000]);
-        let t0 = 200 * T; // drain time
-        let mut got = Vec::new();
-        for id in (1001..=1010).chain(1111..=1200) {
-            got.extend(feed(&mut r, t0, &frags(id, 10)));
-        }
-        for k in 1..=80u32 {
-            let now = t0 + u64::from(k) * T;
-            r.expire(now);
-            got.extend(feed(&mut r, now, &frags(1200 + k, 10)));
-        }
-        let want: Vec<u32> = (1001..=1010).chain(1111..=1280).collect();
-        assert_eq!(got, want);
-        assert_eq!(r.lost_frames(), 100);
     }
 }

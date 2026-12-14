@@ -32,9 +32,6 @@ use vetro_protocol::messages::{LINK_FEEDBACK_INTERVAL_US, LinkFeedback};
 /// Frames whose fragments are still being counted: the reassembler keeps 4 in flight too, and
 /// more slots only delay the loss signal (8 cost one more cut in the end-to-end test).
 const SLOTS: usize = 4;
-/// A frame id this much older than a slot's is a numbering restart, not a late fragment (the
-/// reassembler's rule, ARCHITECTURE section 7.1).
-const RESTART_BACKWARDS: i32 = 64;
 
 /// The oldest previous minimum a gradient is taken against: 10 intervals. Drift over 1 s stays
 /// well under a millisecond even at 500 ppm, below the host's 2 ms overuse threshold.
@@ -96,8 +93,8 @@ impl LinkMeter {
         }
         // Reinterpreting the wrapped difference as signed gives the direction.
         let ahead = h.frame_id.wrapping_sub(s.id) as i32;
-        if s.live && (-RESTART_BACKWARDS..=0).contains(&ahead) {
-            // A late fragment of a frame already counted.
+        if s.live && ahead <= 0 {
+            // A late fragment, however old: numbering never restarts within a stream (ADR-0019).
             return;
         }
         if s.live {
@@ -301,12 +298,26 @@ mod tests {
     }
 
     #[test]
-    fn a_numbering_restart_is_not_a_late_fragment() {
+    fn a_fragment_far_back_is_ignored() {
         let mut m = LinkMeter::new(0);
-        frags(&mut m, 1_000, 4, 2);
-        // 1000 frames back: the host restarted, the slot is taken over and frame 1000 closed.
-        frags(&mut m, 0, 4, 4);
-        assert_eq!(m.report(100_000, 0).loss_permille, 500);
+        frags(&mut m, 1_000, 4, 4);
+        // 1000 frames back, same slot: a stray fragment, it must not take the slot over.
+        frags(&mut m, 0, 4, 1);
+        frags(&mut m, 1_004, 4, 4);
+        assert_eq!(m.report(100_000, 0).loss_permille, 0);
+    }
+
+    #[test]
+    fn a_bogus_far_ahead_fragment_reports_no_false_loss() {
+        let mut m = LinkMeter::new(0);
+        frags(&mut m, 1_000, 4, 4);
+        // One fragment of a bogus id far ahead (the reassembler's watchdog case): its slot never
+        // closes, so its missing fragments never count, and live frames behind it are skipped.
+        frags(&mut m, 101_000, 5, 1);
+        for id in 1_001..=1_020 {
+            frags(&mut m, id, 4, 4);
+        }
+        assert_eq!(m.report(100_000, 0).loss_permille, 0);
     }
 
     #[test]

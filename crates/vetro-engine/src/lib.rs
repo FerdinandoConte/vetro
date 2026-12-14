@@ -488,7 +488,10 @@ impl Engine {
         match msg {
             ControlMessage::Capabilities(caps) => {
                 // shortcut: a later Capabilities (mode change) is ignored until the virtual
-                // display can follow it (M1-8).
+                // display can follow it (M1-8). Then the new stream must continue the frame
+                // numbering across its `Configure` (the client's fresh reassembler would let a
+                // late fragment of the old stream open a slot), or a new ADR adds a stream epoch
+                // to the fragment header (ADR-0019).
                 if stream.is_none() {
                     *stream = Some(self.start_stream(s, caps).await?);
                 }

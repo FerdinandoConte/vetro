@@ -21,12 +21,17 @@ Meanwhile, the host never restarts numbering inside a stream:
 ## Decision
 - Invariant: the host numbers frames from 0, +1 per frame, for the whole stream. A new stream always comes with a new `Configure`.
 - The client has no restart detection. A fragment of a frame not newer than the newest finished one is late and `Ignored`, however far back it is. `Reassembler::stream_restarts`, `RESTART_WINDOW`, the forced (rate-limit-free) keyframe request and `StatsSnapshot::stream_restarts` are removed.
-- The reassembler validates a fragment's header and size before any state is consulted or changed.
+- A rejected fragment (bad header or size) changes no slot or numbering state: the reassembler checks it before the age test.
+- A no-progress watchdog bounds a broken invariant: a late fragment arriving after 64 frame intervals in which no frame left a slot makes the reassembler start over from that fragment's frame, with one lost frame counted, so a normal keyframe request follows.
 
 ## Consequences
 - A stray, resent or late fragment of any age costs nothing: no loss, no keyframe, no freeze. #80 cannot happen.
-- If the host ever broke the invariant inside a stream, the video would freeze until the new numbering passed the old one. The invariant is therefore load-bearing. Any host change that starts a new numbering must also send a new `Configure`, and M1-8's mid-connection `Configure` must handle the old stream's late fragments (continue the numbering, or have the client ignore them).
-- Less code on the client's datagram path: one comparison instead of a window, a restart path and a grace period.
+- If the host ever broke the invariant inside a stream, the cost is a freeze of up to 64 frame intervals (0.53 s at 120 Hz), then a reset and a normal keyframe request:
+  - *backward* (a new numbering below the newest finished id): the new frames are ignored until 64 intervals after the last old frame finished, then the next fragment resets;
+  - *forward* (one fragment with a bogus far-ahead id, also as a stream's first fragment): its slot expires after one interval, the bogus id becomes the newest finished one, and the skipped ids count once as lost (one `frames_lost` jump and one request naming it). Live frames are then ignored for up to 64 intervals until the reset.
+- Limits of the watchdog: a late fragment that arrives after more than 64 intervals with no finished frame (a client stall that long, or a long still screen when the host sends nothing) also resets. That costs one extra keyframe request, and the frames between that late frame and the next live one count once as lost. The link meter ignores fragments of frames older than its slot's, so a bogus far-ahead fragment adds no false loss.
+- The invariant stays load-bearing. Any host change that starts a new numbering must also send a new `Configure`. For M1-8's mid-connection `Configure`, the host continues the numbering across it, or a new ADR adds a stream epoch: the client's fresh reassembler would let a late fragment of the old stream open a slot, so the client cannot simply ignore them.
+- Less code on the client's datagram path: one comparison and a timestamp instead of a window, a restart path and a grace period.
 
 ## Alternatives
 - **Keep the safety net, add a grace period** (PR #82, first rounds): failed the three adversarial cases above. The suggested fix (reach measured on the host capture clock) relies on that clock being monotonic across a restart, which nothing guarantees, and it adds more state.

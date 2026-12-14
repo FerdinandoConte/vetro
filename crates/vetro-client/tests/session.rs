@@ -170,6 +170,11 @@ async fn within<T>(f: impl Future<Output = T>) -> T {
 /// Accepts the session, checks the client's `Capabilities` and configures a 1 Hz stream (see
 /// [`configure`]); waits until the client has taken the `Configure`.
 async fn configured(rig: &Rig, run: &Running) -> HostSession {
+    configured_at(rig, run, 1_000).await
+}
+
+/// [`configured`] at `refresh_mhz`.
+async fn configured_at(rig: &Rig, run: &Running, refresh_mhz: u32) -> HostSession {
     let mut h = within(async { rig.host.accept().await.unwrap().establish().await })
         .await
         .unwrap();
@@ -183,7 +188,7 @@ async fn configured(rig: &Rig, run: &Running) -> HostSession {
         }
         other => panic!("expected Capabilities, got {other:?}"),
     }
-    configure(&mut h).await;
+    configure_at(&mut h, refresh_mhz).await;
     within(async {
         while !run.stats.snapshot().streaming {
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -198,11 +203,15 @@ async fn configured(rig: &Rig, run: &Running) -> HostSession {
 /// runs between two fragments of one frame; at 240 Hz (4.2 ms) a debug build expired frames
 /// in most runs (#60). No test here is about that deadline; the reassembler's own tests are.
 async fn configure(h: &mut HostSession) {
+    configure_at(h, 1_000).await;
+}
+
+async fn configure_at(h: &mut HostSession, refresh_mhz: u32) {
     let c = Configure {
         profile: Profile::HevcMain,
         width: DISPLAY.width,
         height: DISPLAY.height,
-        refresh_mhz: 1_000,
+        refresh_mhz,
         bitrate_kbps: 20_000,
     };
     h.control_tx
@@ -615,6 +624,62 @@ async fn frames_older_than_the_newest_are_ignored() {
     expect_frames(&mut run, [101]).await;
     let s = run.stats.snapshot();
     assert_eq!((s.frames_lost, s.keyframe_requests), (0, 0));
+}
+
+#[tokio::test]
+async fn a_bogus_far_ahead_frame_id_does_not_freeze_the_stream() {
+    // 20 Hz: the reassembler's watchdog (64 intervals) fires after about 3.2 s.
+    const INTERVAL: Duration = Duration::from_millis(50);
+    let rig = Rig::new(true);
+    let mut run = start(&rig, None, vec![]);
+    let mut h = configured_at(&rig, &run, 20_000).await;
+
+    let mut frag = Fragmenter::new();
+    send(&h, &mut frag, 100, 0);
+    expect_frames(&mut run, [100]).await;
+    // One fragment of a frame 100 000 ids ahead (against ADR-0019): when it expires, live
+    // frames look late until the watchdog starts over.
+    let bogus = FrameInfo {
+        frame_id: 100_100,
+        flags: FrameFlags::empty(),
+        capture_ts_us: 1,
+    };
+    let max = h.max_datagram_size().unwrap();
+    let first = frag
+        .fragment(bogus, &[1; 20_000], max, 0)
+        .unwrap()
+        .map(<[u8]>::to_vec)
+        .next()
+        .unwrap();
+    h.send_raw_datagram(&first).unwrap();
+    let mut id = 100;
+    let mut last = 100;
+    let recovered = within(async {
+        loop {
+            id += 1;
+            send(&h, &mut frag, id, 0);
+            tokio::time::sleep(INTERVAL).await;
+            while let Ok((got, _)) = run.frames.try_recv() {
+                if got > last + 1 {
+                    return got;
+                }
+                last = got;
+            }
+        }
+    })
+    .await;
+    assert!(
+        recovered > 102,
+        "no freeze: the watchdog case was not reached"
+    );
+    // One request when the bogus frame was dropped, one for the frame before the first through.
+    assert_eq!(keyframe_request(&rig, &mut h).await, 100_100);
+    assert_eq!(keyframe_request(&rig, &mut h).await, recovered - 1);
+    // Frames flow again.
+    for next in recovered + 1..recovered + 4 {
+        send(&h, &mut frag, next, 0);
+    }
+    expect_frames(&mut run, recovered + 1..recovered + 4).await;
 }
 
 #[tokio::test]

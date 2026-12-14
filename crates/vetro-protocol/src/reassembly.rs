@@ -17,7 +17,10 @@
 //! [`WATCHDOG_INTERVALS`] frames older than the newest finished one, arriving after that many
 //! frame timeouts in which no frame left a slot, is still ignored, but its frame counts as lost
 //! (so a keyframe is requested) and becomes the newest finished one, so the next frame goes
-//! through. It never opens a slot, so nothing is delivered twice or out of order.
+//! through. It never opens a slot from that fragment. Rare limit: if that fragment was a
+//! genuine stray (after a still screen or stall longer than the watchdog), the newest finished id
+//! moved back, so until the next live frame finishes a trailing fragment of the previous newest
+//! frame can deliver it again, and a second stray can be delivered out of order.
 //!
 //! Allocation: slot buffers and the Reed–Solomon work space grow to their high-water mark during
 //! the first frames and are reused afterwards, so steady-state reassembly allocates nothing.

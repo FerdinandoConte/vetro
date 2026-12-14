@@ -103,6 +103,7 @@ impl LinkMeter {
         }
         // Reinterpreting the wrapped difference as signed gives the direction.
         let ahead = h.frame_id.wrapping_sub(s.id) as i32;
+        let mut got = 1;
         if s.live && ahead <= 0 {
             let broken = ahead.unsigned_abs() > STALE_FRAMES
                 && received_us.saturating_sub(s.last_us) > self.stale_us;
@@ -110,7 +111,9 @@ impl LinkMeter {
                 // A late fragment: numbering never restarts within a stream (ADR-0019).
                 return;
             }
-            // The slot's frame is from before the break: dropped uncounted.
+            // The slot's frame is from before the break: dropped uncounted. The new one may be a
+            // stray whose other fragments are long gone, so it never counts as loss either.
+            got = h.frag_count.max(1);
         } else if s.live {
             self.expected += u64::from(s.count);
             self.received += u64::from(s.got);
@@ -118,7 +121,7 @@ impl LinkMeter {
         *s = Slot {
             id: h.frame_id,
             count: h.frag_count.max(1),
-            got: 1,
+            got,
             live: true,
             last_us: received_us,
         };
@@ -354,6 +357,27 @@ mod tests {
             }
         }
         assert!(m.report(2_000_000, 0).loss_permille >= 400);
+    }
+
+    /// A still screen of 100 intervals, then one fragment (1 of 20) of a stray old frame: it
+    /// takes a slot over but must not count its missing fragments as loss (PR #82 review).
+    #[test]
+    fn a_stray_after_a_still_screen_reports_no_loss() {
+        const T: u64 = 8_333;
+        let mut m = LinkMeter::new(0, T);
+        let at = |m: &mut LinkMeter, id: u32, count: u16, got: u16, k: u64| {
+            for _ in 0..got {
+                m.fragment(&header(id, count), 0, k * T);
+            }
+        };
+        for id in 1_000..=1_003u32 {
+            at(&mut m, id, 4, 4, u64::from(id - 1_000));
+        }
+        at(&mut m, 900, 20, 1, 103);
+        for id in 1_004..=1_043u32 {
+            at(&mut m, id, 4, 4, u64::from(id - 1_000) + 100);
+        }
+        assert_eq!(m.report(1_000_000, 0).loss_permille, 0);
     }
 
     #[test]

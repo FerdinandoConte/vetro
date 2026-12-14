@@ -600,21 +600,21 @@ async fn a_frame_the_decoder_had_no_room_for_is_requested_as_a_keyframe() {
 }
 
 #[tokio::test]
-async fn a_numbering_restart_requests_a_keyframe() {
+async fn frames_older_than_the_newest_are_ignored() {
     let rig = Rig::new(true);
     let mut run = start(&rig, None, vec![]);
-    let mut h = configured(&rig, &run).await;
+    let h = configured(&rig, &run).await;
 
     let mut frag = Fragmenter::new();
     send(&h, &mut frag, 100, 0);
     expect_frames(&mut run, [100]).await;
-    // 90 frames older than the newest, past `RESTART_WINDOW`: the host restarted its numbering.
+    // 90 frames older than the newest: late, however far back (ADR-0018), never a restart.
     send(&h, &mut frag, 10, 0);
     send(&h, &mut frag, 11, 0);
-    expect_frames(&mut run, [10, 11]).await;
-    // `last_lost_frame` is None after a restart: the request names the frame before the restart.
-    assert_eq!(keyframe_request(&rig, &mut h).await, 9);
-    assert_eq!(run.stats.snapshot().stream_restarts, 1);
+    send(&h, &mut frag, 101, 0);
+    expect_frames(&mut run, [101]).await;
+    let s = run.stats.snapshot();
+    assert_eq!((s.frames_lost, s.keyframe_requests), (0, 0));
 }
 
 #[tokio::test]

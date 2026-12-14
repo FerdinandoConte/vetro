@@ -13,7 +13,11 @@
 //! a safety net, a new frame id more than [`RESTART_WINDOW`] frames *older* than the newest
 //! finished frame is taken as a numbering restart: everything in flight is dropped and
 //! [`Reassembler::stream_restarts`] grows (request a keyframe). A smaller backwards step is a late
-//! fragment and is ignored.
+//! fragment and is ignored. For [`RESTART_WINDOW`] frame timeouts after a restart, late fragments
+//! of the old numbering are ignored too (#80): an id within [`RESTART_WINDOW`] of the old
+//! numbering's newest one, or ahead of the new numbering's first id, is old unless the new
+//! numbering could have reached it (that first id + [`RESTART_WINDOW`] + one per frame timeout
+//! since the restart).
 //!
 //! Allocation: slot buffers and the Reed–Solomon work space grow to their high-water mark during
 //! the first frames and are reused afterwards, so steady-state reassembly allocates nothing.
@@ -153,6 +157,16 @@ impl Slot {
 /// far past the one-interval timeout, and bounds the freeze after a host-side reset.
 pub const RESTART_WINDOW: u32 = 64;
 
+/// The numbering before the last restart, remembered for [`RESTART_WINDOW`] frame timeouts.
+#[derive(Clone, Copy)]
+struct Grace {
+    /// Newest id of the old numbering (finished or in flight).
+    old_head: u32,
+    /// Id that started the new numbering.
+    base: u32,
+    since_us: u64,
+}
+
 /// `a` is newer than `b` in wrapping (RFC 1982) order.
 fn is_newer(a: u32, b: u32) -> bool {
     (a.wrapping_sub(b) as i32) > 0
@@ -167,6 +181,7 @@ pub struct Reassembler {
     lost: u64,
     last_lost: Option<u32>,
     restarts: u64,
+    grace: Option<Grace>,
 }
 
 impl Reassembler {
@@ -184,6 +199,7 @@ impl Reassembler {
             lost: 0,
             last_lost: None,
             restarts: 0,
+            grace: None,
         }
     }
 
@@ -257,13 +273,16 @@ impl Reassembler {
                 i
             }
             None => {
+                if self.is_old_numbering(now_us, header.frame_id) {
+                    return Ok(PushOutcome::Ignored);
+                }
                 if let Some(l) = self.last_finished
                     && !is_newer(header.frame_id, l)
                 {
                     if l.wrapping_sub(header.frame_id) <= RESTART_WINDOW {
                         return Ok(PushOutcome::Ignored);
                     }
-                    self.restart();
+                    self.restart(now_us, header.frame_id);
                 }
                 let count = usize::from(header.frag_count);
                 let data = usize::from(header.data_count());
@@ -389,17 +408,43 @@ impl Reassembler {
         }
     }
 
-    /// The host's numbering went backwards: forget everything in flight and start over.
-    fn restart(&mut self) {
+    /// The host's numbering went backwards to `base`: forget everything in flight and start over.
+    fn restart(&mut self, now_us: u64, base: u32) {
+        let mut old_head = self.last_finished.unwrap_or(base);
         for s in &mut self.slots {
             if s.active {
                 s.active = false;
                 self.lost += 1;
+                if is_newer(s.info.frame_id, old_head) {
+                    old_head = s.info.frame_id;
+                }
             }
         }
         self.last_finished = None;
         self.last_lost = None;
         self.restarts += 1;
+        self.grace = Some(Grace {
+            old_head,
+            base,
+            since_us: now_us,
+        });
+    }
+
+    /// `id` (no slot) is a late fragment of the numbering before the last restart (#80). Without
+    /// this, an old id looks newer than the new numbering, opens a slot and, when that slot
+    /// leaves, counts the ids in between as lost and the next new frame as a second restart.
+    fn is_old_numbering(&mut self, now_us: u64, id: u32) -> bool {
+        let Some(g) = self.grace else { return false };
+        let frames = now_us.saturating_sub(g.since_us) / self.cfg.frame_timeout_us.max(1);
+        if frames > u64::from(RESTART_WINDOW) {
+            self.grace = None;
+            return false;
+        }
+        // The host makes at most one frame per interval: further ahead is not the new numbering.
+        let reachable = u64::from(id.wrapping_sub(g.base)) <= u64::from(RESTART_WINDOW) + frames;
+        let near_old =
+            id.wrapping_sub(g.old_head).wrapping_add(RESTART_WINDOW) <= 2 * RESTART_WINDOW;
+        !reachable && (is_newer(id, g.base) || near_old)
     }
 }
 
@@ -554,11 +599,177 @@ mod tests {
         assert_eq!(feed(&mut r, 0, &fragments(0, &[7; 10], 1200, 0)).len(), 1);
         assert_eq!(r.stream_restarts(), 1);
         assert_eq!(r.lost_frames(), 1, "1001 was in flight");
-        // The rest of 1001 arrives late: it must not complete a frame of the old numbering.
-        // TODO(#80): each late fragment of 1001 must be PushOutcome::Ignored; today it opens a slot.
-        assert!(feed(&mut r, 0, &old[1..]).is_empty());
+        // The rest of 1001 arrives late: each fragment is ignored, no slot opens (#80).
+        for d in &old[1..] {
+            assert_eq!(push(&mut r, 0, d), Ok(PushOutcome::Ignored));
+        }
+        // Past the deadline the old slot would have had: no second restart, no ~1000 lost.
+        assert_eq!(r.expire(10 * 8_333), 0);
+        assert_eq!(
+            feed(&mut r, 10 * 8_333, &fragments(1, &[7; 10], 1200, 0)).len(),
+            1
+        );
         assert_eq!((r.stream_restarts(), r.lost_frames()), (1, 1));
+    }
+
+    /// Pushes one datagram.
+    fn push<'a>(
+        r: &'a mut Reassembler,
+        now: u64,
+        d: &[u8],
+    ) -> Result<PushOutcome<'a>, ReassemblyError> {
+        let Ok(Datagram::Video { header, payload }) = decode_datagram(d) else {
+            panic!("bad datagram");
+        };
+        r.push(now, &header, payload)
+    }
+
+    /// Completes 1000, then restarts the numbering at `base` (complete frame) at time 0.
+    fn restarted_at(base: u32) -> Reassembler {
+        let mut r = Reassembler::new(cfg());
+        assert_eq!(
+            feed(&mut r, 0, &fragments(1000, &[1; 10], 1200, 0)).len(),
+            1
+        );
+        assert_eq!(
+            feed(&mut r, 0, &fragments(base, &[7; 10], 1200, 0)).len(),
+            1
+        );
+        assert_eq!((r.stream_restarts(), r.lost_frames()), (1, 0));
+        r
+    }
+
+    /// First fragment of a 5-fragment frame `id`.
+    fn first_fragment(id: u32) -> Vec<u8> {
+        fragments(id, &[1; 5000], 1200, 0).swap_remove(0)
+    }
+
+    #[test]
+    fn old_numbering_fragments_around_its_head_are_ignored() {
+        let mut r = restarted_at(0);
+        for id in [
+            1000 - RESTART_WINDOW,
+            990,
+            1000,
+            1001,
+            1000 + RESTART_WINDOW,
+        ] {
+            assert_eq!(
+                push(&mut r, 0, &first_fragment(id)),
+                Ok(PushOutcome::Ignored)
+            );
+        }
         assert_eq!(feed(&mut r, 0, &fragments(1, &[7; 10], 1200, 0)).len(), 1);
+        assert_eq!(r.expire(1_000_000), 0);
+        assert_eq!((r.stream_restarts(), r.lost_frames()), (1, 0));
+    }
+
+    #[test]
+    fn a_real_forward_gap_after_a_restart_is_kept() {
+        let t = |frames: u64| frames * 8_333;
+        let mut r = restarted_at(0);
+        assert_eq!(feed(&mut r, 0, &fragments(10, &[7; 10], 1200, 0)).len(), 1);
+        assert_eq!(r.lost_frames(), 9);
+        // 500 frames ahead right after the restart: the new numbering cannot be there yet.
+        assert_eq!(
+            push(&mut r, 0, &first_fragment(500)),
+            Ok(PushOutcome::Ignored)
+        );
+        // 60 intervals later the new numbering can be up to 64 + 60 frames past its start.
+        let far = 2 * RESTART_WINDOW - 4;
+        assert_eq!(
+            feed(&mut r, t(60), &fragments(far, &[7; 10], 1200, 0)).len(),
+            1
+        );
+        assert_eq!(r.lost_frames(), 9 + u64::from(far - 11));
+        // After the grace period any forward gap is taken as before.
+        assert_eq!(
+            feed(&mut r, t(66), &fragments(500, &[7; 10], 1200, 0)).len(),
+            1
+        );
+        assert_eq!(
+            r.lost_frames(),
+            9 + u64::from(far - 11) + u64::from(500 - far - 1)
+        );
+        assert_eq!(r.stream_restarts(), 1);
+    }
+
+    #[test]
+    fn a_genuine_second_restart_during_the_grace_period_counts() {
+        let mut r = restarted_at(0);
+        for id in 1..=3 {
+            assert_eq!(feed(&mut r, 0, &fragments(id, &[7; 10], 1200, 0)).len(), 1);
+        }
+        let base = u32::MAX - 200;
+        assert_eq!(
+            feed(&mut r, 0, &fragments(base, &[8; 10], 1200, 0)).len(),
+            1
+        );
+        assert_eq!(r.stream_restarts(), 2);
+        // Late fragments of both earlier numberings.
+        for id in [1001, 4] {
+            assert_eq!(
+                push(&mut r, 0, &first_fragment(id)),
+                Ok(PushOutcome::Ignored)
+            );
+        }
+        assert_eq!(
+            feed(&mut r, 0, &fragments(base + 1, &[8; 10], 1200, 0)).len(),
+            1
+        );
+        assert_eq!(r.expire(1_000_000), 0);
+        assert_eq!((r.stream_restarts(), r.lost_frames()), (2, 0));
+    }
+
+    #[test]
+    fn a_host_that_restarts_twice_quickly_counts_once() {
+        let mut r = restarted_at(0);
+        for id in 1..=2 {
+            assert_eq!(feed(&mut r, 0, &fragments(id, &[7; 10], 1200, 0)).len(), 1);
+        }
+        // The host starts at 0 again: too small a step back to detect, so 0..=2 are late and
+        // ignored (no stream epoch on the wire), mixed with late fragments of 1001.
+        for id in 0..=2 {
+            assert_eq!(
+                push(&mut r, 0, &first_fragment(1001)),
+                Ok(PushOutcome::Ignored)
+            );
+            assert!(feed(&mut r, 0, &fragments(id, &[9; 10], 1200, 0)).is_empty());
+        }
+        assert_eq!(feed(&mut r, 0, &fragments(3, &[9; 10], 1200, 0)).len(), 1);
+        assert_eq!(r.expire(1_000_000), 0);
+        assert_eq!((r.stream_restarts(), r.lost_frames()), (1, 0));
+    }
+
+    #[test]
+    fn old_numbering_is_recognised_across_the_wrap() {
+        // The new numbering crosses the wrap during the grace period.
+        let mut r = restarted_at(u32::MAX - 1);
+        for id in [u32::MAX, 0, 1] {
+            assert_eq!(
+                push(&mut r, 0, &first_fragment(1001)),
+                Ok(PushOutcome::Ignored)
+            );
+            assert_eq!(feed(&mut r, 0, &fragments(id, &[7; 10], 1200, 0)).len(), 1);
+        }
+        assert_eq!((r.stream_restarts(), r.lost_frames()), (1, 0));
+
+        // A restart of half the id space: the old numbering's next id looks *older* than the new
+        // one, and without the old head it would read as another restart.
+        let head = 1 << 31;
+        let mut r = Reassembler::new(cfg());
+        assert_eq!(
+            feed(&mut r, 0, &fragments(head, &[1; 10], 1200, 0)).len(),
+            1
+        );
+        let late = fragments(head + 1, &[1; 5000], 1200, 0);
+        assert_eq!(push(&mut r, 0, &late[0]), Ok(PushOutcome::Pending));
+        assert_eq!(feed(&mut r, 0, &fragments(0, &[7; 10], 1200, 0)).len(), 1);
+        for d in &late[1..] {
+            assert_eq!(push(&mut r, 0, d), Ok(PushOutcome::Ignored));
+        }
+        assert_eq!(feed(&mut r, 0, &fragments(1, &[7; 10], 1200, 0)).len(), 1);
+        assert_eq!((r.stream_restarts(), r.lost_frames()), (1, 1));
     }
 
     #[test]
@@ -741,6 +952,53 @@ mod tests {
             prop_assert!(feed(&mut r, 0, &d).is_empty());
             prop_assert_eq!(r.expire(1_000_000), 1);
             prop_assert_eq!(r.lost_frames(), 1);
+        }
+
+        /// After a restart, late fragments of the old numbering, interleaved anywhere with the new
+        /// frames, are all ignored: no extra restart, no extra loss, every new frame completes.
+        #[test]
+        fn old_numbering_fragments_after_a_restart_change_nothing(
+            head: u32,
+            // Further back than 3 windows, so the old ids are out of the new numbering's reach.
+            jump in (3 * RESTART_WINDOW + 1)..=(1u32 << 31),
+            n in 1u32..RESTART_WINDOW,
+            old in proptest::collection::vec(
+                (-(RESTART_WINDOW as i32)..=RESTART_WINDOW as i32, 0u16..4, any::<proptest::sample::Index>()),
+                0..64,
+            ),
+        ) {
+            let mut r = Reassembler::new(cfg());
+            prop_assert_eq!(feed(&mut r, 0, &fragments(head, &[1; 10], 1200, 0)).len(), 1);
+            let in_flight = fragments(head.wrapping_add(1), &[1; 5000], 1200, 0);
+            prop_assert_eq!(push(&mut r, 0, &in_flight[0]), Ok(PushOutcome::Pending));
+            let base = head.wrapping_sub(jump);
+            prop_assert_eq!(feed(&mut r, 0, &fragments(base, &[7; 10], 1200, 0)).len(), 1);
+            prop_assert_eq!((r.stream_restarts(), r.lost_frames()), (1, 1));
+            let mut before: Vec<Vec<_>> = vec![Vec::new(); n as usize + 1];
+            for (off, idx, at) in old {
+                let i = at.index(before.len());
+                before[i].push((head.wrapping_add_signed(off), idx));
+            }
+            for (k, olds) in before.iter().enumerate() {
+                let now = k as u64 * 8_333;
+                for &(id, idx) in olds {
+                    let header = FragmentHeader {
+                        frame_id: id,
+                        frag_index: idx,
+                        frag_count: 4,
+                        fec_parity: 0,
+                        flags: FrameFlags::empty(),
+                        capture_ts_us: 0,
+                    };
+                    prop_assert_eq!(r.push(now, &header, &[1; 100]), Ok(PushOutcome::Ignored));
+                }
+                if k < n as usize {
+                    let id = base.wrapping_add(k as u32 + 1);
+                    prop_assert_eq!(feed(&mut r, now, &fragments(id, &[7; 10], 1200, 0)).len(), 1);
+                }
+            }
+            prop_assert_eq!(r.expire(u64::MAX), 0);
+            prop_assert_eq!((r.stream_restarts(), r.lost_frames()), (1, 1));
         }
 
         /// Hostile fragment streams: no panic, memory stays within the bound, frames within limits.

@@ -28,7 +28,7 @@ $ErrorActionPreference = 'Stop'
 # zip's SHA-256 from the "ffmpeg (build)" log (SHA256SUMS) into this block in the same PR; after merge the owner publishes the release.
 $Release  = 'ffmpeg-8.1.4-1'
 $Asset    = 'vetro-ffmpeg-8.1.4-1-win64.zip'
-$Sha256   = '0'
+$Sha256   = '5e08d9e5831df08cdce1a2c837bac76da9ddce93c4af6e4a331691358da0ca8c'
 $Url      = "https://github.com/FerdinandoConte/vetro/releases/download/$Release/$Asset"
 
 $RepoRoot   = Split-Path -Parent $PSScriptRoot

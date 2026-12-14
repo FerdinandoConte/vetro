@@ -543,6 +543,25 @@ mod tests {
     }
 
     #[test]
+    fn a_restart_drops_the_frames_in_flight() {
+        let mut r = Reassembler::new(cfg());
+        assert_eq!(
+            feed(&mut r, 0, &fragments(1000, &[1; 10], 1200, 0)).len(),
+            1
+        );
+        let old = fragments(1001, &[1; 5000], 1200, 0);
+        assert!(feed(&mut r, 0, &old[..1]).is_empty());
+        assert_eq!(feed(&mut r, 0, &fragments(0, &[7; 10], 1200, 0)).len(), 1);
+        assert_eq!(r.stream_restarts(), 1);
+        assert_eq!(r.lost_frames(), 1, "1001 was in flight");
+        // The rest of 1001 arrives late: it must not complete a frame of the old numbering.
+        // TODO(#80): each late fragment of 1001 must be PushOutcome::Ignored; today it opens a slot.
+        assert!(feed(&mut r, 0, &old[1..]).is_empty());
+        assert_eq!((r.stream_restarts(), r.lost_frames()), (1, 1));
+        assert_eq!(feed(&mut r, 0, &fragments(1, &[7; 10], 1200, 0)).len(), 1);
+    }
+
+    #[test]
     fn frame_ids_wrap() {
         let mut r = Reassembler::new(cfg());
         for id in [u32::MAX - 1, u32::MAX, 0, 1] {

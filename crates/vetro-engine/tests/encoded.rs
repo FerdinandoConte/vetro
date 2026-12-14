@@ -52,6 +52,8 @@ fn scratch(name: &str) -> PathBuf {
 struct Running {
     session: ClientSession,
     configure: vetro_protocol::messages::Configure,
+    /// One for the whole session, so a frame is never split across two `frames` calls.
+    reassembler: Reassembler,
     stop: tokio::sync::oneshot::Sender<()>,
     run: tokio::task::JoinHandle<Result<(), vetro_transport::Error>>,
     _client: Client,
@@ -119,9 +121,14 @@ async fn start(
     else {
         panic!("host must answer Capabilities with Configure");
     };
+    let reassembler = Reassembler::new(ReassemblerConfig {
+        frame_timeout_us: 10_000_000,
+        ..ReassemblerConfig::for_refresh(configure.refresh_mhz)
+    });
     Running {
         session,
         configure,
+        reassembler,
         stop,
         run,
         _client: client,
@@ -132,10 +139,6 @@ impl Running {
     /// Complete frames as `(frame_id, keyframe, bytes)`, until `n` arrived or `for_` passed.
     /// Without `keep` the bytes are dropped (long benchmark runs).
     async fn frames(&mut self, n: usize, for_: Duration, keep: bool) -> Vec<(u32, bool, Vec<u8>)> {
-        let mut r = Reassembler::new(ReassemblerConfig {
-            frame_timeout_us: 10_000_000,
-            ..ReassemblerConfig::for_refresh(self.configure.refresh_mhz)
-        });
         let mut got = Vec::new();
         let deadline = Instant::now() + for_;
         while got.len() < n {
@@ -148,7 +151,7 @@ impl Running {
             let Ok(Datagram::Video { header, payload }) = decode_datagram(&d) else {
                 continue;
             };
-            if let PushOutcome::Complete(f) = r.push(0, &header, payload).unwrap() {
+            if let PushOutcome::Complete(f) = self.reassembler.push(0, &header, payload).unwrap() {
                 let key = f.info.flags.contains(FrameFlags::KEYFRAME);
                 let data = if keep { f.data.to_vec() } else { Vec::new() };
                 got.push((f.info.frame_id, key, data));
@@ -309,6 +312,18 @@ async fn gpu_bars_stream_real_hevc_and_follow_rate_control() {
     let ids: Vec<(u32, bool)> = first.iter().map(|f| (f.0, f.1)).collect();
     let want: Vec<(u32, bool)> = (0..30).map(|i| (i, i == 0)).collect();
     assert_eq!(ids, want);
+    // The cut below needs P-frames over half the cap, or rate control reads the stream as
+    // app-limited and holds. CAP is tuned on an Iris Xe; another GPU may need another CAP.
+    let p_bytes: usize = first[1..].iter().map(|f| f.2.len()).sum();
+    let fps = u64::from(e.configure.refresh_mhz / 1000);
+    let p_bps = p_bytes as u64 * 8 * fps / (first.len() - 1) as u64;
+    assert!(
+        p_bps > u64::from(CAP) * 1000 / 2,
+        "the P-frames send {p_bps} bit/s, not over half of CAP ({CAP} kbit/s): rate control \
+         would hold. CAP is tuned for an Iris Xe; on this GPU pick a CAP under {} kbit/s, and \
+         scale the reports with it: delivered (1_500) under CAP, cut (1_275) = 0.85 × delivered",
+        p_bps * 2 / 1000
+    );
 
     // A calm report first, so the host's sent-rate window for the next one covers steady
     // frames (about 1.2 Mbit/s); the first window also spans the encoder's start-up and can
@@ -336,6 +351,16 @@ async fn gpu_bars_stream_real_hevc_and_follow_rate_control() {
         later.iter().any(|f| f.1),
         "the retargeted encoder starts with an IDR"
     );
+    // Then 3 s more of calm reports: the reports that came in while the cut went live must not
+    // compound it (the last frame's rate, below). A second cut shows only once its encoder
+    // opens, up to 2.2 s later in a debug build: 20 frames (0.33 s) would end before it.
+    let mut after = 0;
+    let until = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < until {
+        after += e.frames(10, Duration::from_millis(200), false).await.len();
+        e.feedback(0, 1_275).await;
+    }
+    assert!(after >= 20, "{after} frames after the IDR");
     e.stop().await;
 
     let text = std::fs::read_to_string(&tele).unwrap();

@@ -28,4 +28,6 @@ ndk-sys = { version = "0.6.0", features = ["media"] }
 proptest = { version = "1.11.0", default-features = false, features = ["std"] }
 # Only to read the close code the host saw (already in the tree through vetro-transport).
 quinn = { version = "0.11.12", default-features = false }
+# `HostSession::send_raw_datagram`: a host that sends part of a frame.
+vetro-transport = { path = "../vetro-transport", features = ["test-util"] }
 tokio = { version = "1.54.1", default-features = false, features = ["macros", "rt-multi-thread", "time"] }

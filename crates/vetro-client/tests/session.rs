@@ -555,6 +555,36 @@ async fn a_lost_frame_is_requested_as_a_keyframe_with_its_id() {
 }
 
 #[tokio::test]
+async fn a_frame_left_incomplete_by_a_stalled_stream_expires_and_is_requested() {
+    // Nothing arrives after the incomplete frame, so no push expires it: only the client's
+    // frame-interval timer (1 s at 1 Hz) can.
+    let rig = Rig::new(true);
+    let mut run = start(&rig, None, vec![]);
+    let mut h = configured(&rig, &run).await;
+    let mut frag = Fragmenter::new();
+    send(&h, &mut frag, 0, 0);
+    expect_frames(&mut run, [0]).await;
+    let info = FrameInfo {
+        frame_id: 1,
+        flags: FrameFlags::empty(),
+        capture_ts_us: 1,
+    };
+    let max = h.max_datagram_size().unwrap();
+    let datagrams: Vec<Vec<u8>> = frag
+        .fragment(info, &[1; 20_000], max, 0)
+        .unwrap()
+        .map(<[u8]>::to_vec)
+        .collect();
+    assert!(datagrams.len() > 1);
+    for d in &datagrams[1..] {
+        h.send_raw_datagram(d).unwrap();
+    }
+    assert_eq!(keyframe_request(&rig, &mut h).await, 1);
+    let s = run.stats.snapshot();
+    assert_eq!((s.frames_lost, s.keyframe_requests), (1, 1));
+}
+
+#[tokio::test]
 async fn a_frame_the_decoder_had_no_room_for_is_requested_as_a_keyframe() {
     let rig = Rig::new(true);
     let mut run = start(&rig, None, vec![3]);

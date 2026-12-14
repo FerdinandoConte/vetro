@@ -45,14 +45,14 @@ Questo file racconta in parole semplici cosa è stato fatto, cosa manca e cosa s
 | M1-15 | installer per il solo utente di Windows (non ancora firmato), avvio automatico; l'installer viene costruito su GitHub a ogni modifica (file scaricabile per 14 giorni, GUIDA 14 ter); la pubblicazione aspetta #67 e la firma | #66 |
 
 ## Cosa è successo dall'11 al 14 dicembre
-- **Unite in `main`:** #56 (strumento della CI) e #58 (libreria serde_json, corregge tre avvisi di sicurezza); #64 (controllo di sicurezza `cargo-audit` solo su Linux, perché sul server Windows della CI mancava a volte un programma per aprire gli archivi); #61 (la tray chiude la finestra di abbinamento quando si chiude la sua connessione); #62 (regolazione della qualità più robusta, chiude #52); #65 (prova automatica con immagine che si muove e poi si ferma); #66 (installer per il solo utente, non ancora firmato, con avvio automatico); #69 e #72 (pacchetto di revisione per ChatGPT); #73 e #74 (librerie "ritirate" sostituite; ora il controllo le segnala).
+- **Unite in `main`:** #56 (strumento della CI) e #58 (libreria serde_json, corregge tre avvisi di sicurezza); #64 (controllo di sicurezza `cargo-audit` solo su Linux, perché sul server Windows della CI mancava a volte un programma per aprire gli archivi); #61 (la tray chiude la finestra di abbinamento quando si chiude la sua connessione); #62 (regolazione della qualità più robusta, chiude #52); #65 (prova automatica con immagine che si muove e poi si ferma); #66 (installer per il solo utente, non ancora firmato, con avvio automatico); #69 e #72 (pacchetto di revisione per ChatGPT); #75 (test che fallivano a caso); #73 e #74 (librerie "ritirate" sostituite; ora il controllo le segnala).
 - **Revisioni avversarie:** un secondo revisore cerca apposta i difetti. Ha trovato e fatto correggere:
   - in #61 un codice QR che restava valido ma nascosto;
   - in #62 una riconnessione che si arrendeva al primo tentativo, tagli di qualità troppo frequenti e un tablet non più abbinato mostrato come "errore del PC";
   - in #65 un errore al confine tra fase in movimento e fase ferma;
   - in #66 un installer costruito con il compilatore GNU che non partiva, l'elenco delle licenze FFmpeg incompleto (ora segnato sulla issue #67) e i file del driver schermo non ricontrollati.
-- **Test che falliscono a caso:** il test sul keyframe su Windows e quello del codificatore sulla scheda grafica (#60). Correzione in revisione (#75).
-- **Aperte, non ancora unite:** #70 (bozza della regola ADR-0018 sui test di velocità, da decidere alla tua approvazione di M1) e #75 (test instabili).
+- **Test che fallivano a caso:** corretti (#75), anche quello del codificatore sulla scheda grafica.
+- **Aperta, non ancora unita:** #70 (bozza della regola ADR-0018 sui test di velocità, da decidere alla tua approvazione di M1).
 
 **Da fare, senza bisogno di te:** M1-9 (cattura dello schermo, aspetta M1-8), M1-16 (guida finale), #77 (fotogrammi scartati dopo un blocco del tablet: per misurarlo servono numeri della HIL, quindi poi anche una prova sul dispositivo) e #78 (test mancanti).
 

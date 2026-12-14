@@ -1,10 +1,10 @@
-# Riepilogo del progetto: a che punto siamo (14 dicembre 2026, mattina)
+# Riepilogo del progetto: a che punto siamo (15 dicembre 2026)
 
 Questo file racconta in parole semplici cosa è stato fatto, cosa manca e cosa serve da te. Lo stato ufficiale resta su GitHub (issue e PR) e in `docs/milestones/`. Le righe di M0-5 e M0-7 in `docs/milestones/M0.md` si aggiornano quando viene unita la PR #33.
 
 ## In breve
 - **M0 (misure di partenza):** quasi finita. Manca una prova valida del codificatore (soak di 30 minuti) e poi la decisione finale (M0-8), che devi approvare tu.
-- **M1 (prima versione dell'app):** 8 parti su 16 sono finite, più i pezzi aggiunti dall'11 al 14 dicembre. Il PC manda un'immagine di prova codificata davvero in HEVC e ora regola la qualità in base alla rete; il tablet trova il PC da solo sul Wi-Fi. La cattura dello schermo vero arriva con M1-9. L'app Android non è ancora stata provata sul tablet.
+- **M1 (prima versione dell'app):** 8 parti su 16 sono finite, più i pezzi aggiunti dall'11 al 15 dicembre. Il PC manda un'immagine di prova codificata davvero in HEVC e ora regola la qualità in base alla rete; il tablet trova il PC da solo sul Wi-Fi. La cattura dello schermo vero arriva con M1-9. L'app Android non è ancora stata provata sul tablet.
 
 ## M0: cosa sappiamo
 | Parte | Stato | Risultato |
@@ -42,7 +42,7 @@ Questo file racconta in parole semplici cosa è stato fatto, cosa manca e cosa s
 | M1-12 (seguito) | la tray chiude la finestra di abbinamento quando si chiude la sua connessione; tutti e 5 i controlli della tray passati il 13 dicembre | #61 |
 | M1-7 (seguito) | regolazione della qualità più robusta: se il PC ha un errore, il tablet si ricollega da solo con pause sempre più lunghe (da 0,5 a 8 secondi); meno cambi di qualità quando il tablet tace; se il tablet non è più abbinato smette subito di riprovare | #62 |
 | M1-11 | prova automatica con immagine che si muove e poi si ferma, per misurare i ritardi | #65 |
-| M1-15 | installer per il solo utente di Windows (non ancora firmato), avvio automatico; l'installer viene costruito su GitHub a ogni modifica (file scaricabile per 14 giorni, GUIDA 14 ter); la pubblicazione aspetta #67 e la firma | #66 |
+| M1-15 | installer per il solo utente di Windows (non ancora firmato), avvio automatico; l'installer viene costruito su GitHub a ogni modifica (file scaricabile per 14 giorni, GUIDA 14 ter); per pubblicare servono la release di FFmpeg (fatta da te, GUIDA §13) e la firma; FFmpeg ora è la nostra versione ridotta, solo LGPL, e l'installer passa da 31,8 a 4,5 MB | #66, #81 |
 
 ## Cosa è successo dall'11 al 14 dicembre
 - **Unite in `main`:** #56 (strumento della CI) e #58 (libreria serde_json, corregge tre avvisi di sicurezza); #64 (controllo di sicurezza `cargo-audit` solo su Linux, perché sul server Windows della CI mancava a volte un programma per aprire gli archivi); #61 (la tray chiude la finestra di abbinamento quando si chiude la sua connessione); #62 (regolazione della qualità più robusta, chiude #52); #65 (prova automatica con immagine che si muove e poi si ferma); #66 (installer per il solo utente, non ancora firmato, con avvio automatico); #69 e #72 (pacchetto di revisione per ChatGPT); #75 (test che fallivano a caso); #73 e #74 (librerie "ritirate" sostituite; ora il controllo le segnala).
@@ -54,24 +54,32 @@ Questo file racconta in parole semplici cosa è stato fatto, cosa manca e cosa s
 - **Test che fallivano a caso:** corretti (#75), anche quello del codificatore sulla scheda grafica.
 - **Aperta, non ancora unita:** #70 (bozza della regola ADR-0018 sui test di velocità, da decidere alla tua approvazione di M1).
 
-**Da fare, senza bisogno di te:** M1-9 (cattura dello schermo, aspetta M1-8), M1-16 (guida finale), #77 (fotogrammi scartati dopo un blocco del tablet: per misurarlo servono numeri della HIL, quindi poi anche una prova sul dispositivo) e #78 (test mancanti).
+## Cosa è successo il 14 e 15 dicembre
+- **#79 unita:** test che mancavano (il timer di scadenza, il riavvio con fotogrammi in viaggio, il controllo della qualità sulla scheda grafica). Chiude #78.
+- **#81 unita:** FFmpeg ora lo costruiamo noi, ridotto e solo LGPL. L'installer passa da 31,8 a 4,5 MB. Una revisione avversaria ha trovato un problema nei passi di pubblicazione e l'ha fatto correggere. Chiude #67. Per fare una release serve ancora la tua pubblicazione di FFmpeg (GUIDA §13) e la firma (#29).
+- **#82 in bozza:** il tablet non si blocca più per un numero di fotogramma sbagliato (#80). Sei giri di revisione; i due revisori hanno approvato. Serve la misura HIL prima e dopo, con te presente. La regola nuova (ADR-0019) la confermi all'approvazione di M1.
+- **#77 aperta:** il tablet scarta fotogrammi completi dopo un blocco, il tempo limite non guarda la dimensione del fotogramma e le tabelle del recupero pacchetti si costruiscono durante lo stream. Tocca la parte più delicata; serve la HIL con te presente, quindi non è iniziata.
+
+**Da fare, senza bisogno di te:** M1-9 (cattura dello schermo, aspetta M1-8) e M1-16 (guida finale).
 
 **Da fare, servi tu o il tablet:** M1-6 (tua prova sul tablet), M1-8 (schermo virtuale, sessione con te presente), M1-10 (tocco e penna sul tablet), M1-11 (prima prova sul dispositivo con te presente, GUIDA §9, dopo la regola ADR-0018), M1-14 (cavo USB, forse un passo una tantum sul profilo di rete), M1-15 (firma, issue #29).
 
 ## Cosa serve da te
 1. **Prova dell'app sul tablet** (M1-6): GUIDA, sezione 14 bis.
 2. **Sessione con te presente per lo schermo virtuale** (M1-8, issue #22): servono permessi da amministratore.
-   **Prima prova di M1-11 sul dispositivo** (GUIDA §9, con `-Pattern scripted`): tu presente, tablet collegato.
-3. **Incollare in ChatGPT** il file `docs/reviews/M1-chatgpt.md` (GUIDA §11).
-4. **Decisioni:**
+3. **Prima prova di M1-11 sul dispositivo** (GUIDA §9, con `-Pattern scripted`): tu presente, tablet collegato. Serve anche per misurare #82 (prima e dopo) e per #77.
+4. **Pubblicare la release `ffmpeg-8.1.4-1`** seguendo GUIDA §13, dopo aver aggiornato la cartella con `main`.
+5. **Incollare in ChatGPT** il file `docs/reviews/M1-chatgpt.md` (GUIDA §11).
+6. **Decisioni:**
    - porta 47800 per il motore;
    - obiettivo di M1: 2960×1848 a 60 Hz;
-   - regola dei test di velocità: ADR-0018 (PR #70, da decidere);
+   - regola dei test di velocità: ADR-0018 (PR #70, da decidere; consiglio: opzione 2);
+   - ADR-0019 (PR #82): il numero dei fotogrammi non riparte mai dentro uno stream — da confermare all'approvazione;
    - ADR-0017 (già scritta: il driver è nel pacchetto ma non installato) — da confermare all'approvazione;
    - chiudere #20 (M1-6) solo dopo la tua prova sul tablet, invece di aspettare altro lavoro (consiglio: sì).
-5. **Firma dell'installer** (issue #29).
-6. **M0-5:** terza prova e misura valida del codificatore.
-7. **Approvazione di M0.**
+7. **Firma dell'installer** (issue #29).
+8. **M0-5:** terza prova e misura valida del codificatore.
+9. **Approvazione di M0.**
 
 ## Cose imparate per lavorare bene
 - I comandi lanciati nel tuo terminale aspettano un tuo clic: vanno avviati prima che tu ti allontani.

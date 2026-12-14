@@ -14,7 +14,6 @@
       "../../target/release/vetro-engine.exe": "vetro-engine.exe",
       "../../third_party/ffmpeg/bin/avutil-60.dll": "avutil-60.dll",
       "../../third_party/ffmpeg/bin/avcodec-62.dll": "avcodec-62.dll",
-      "../../third_party/ffmpeg/bin/swresample-6.dll": "swresample-6.dll",
       "../../third_party/vdd/**/*": "vdd/",
       "../../target/installer/THIRD-PARTY-NOTICES.md": "THIRD-PARTY-NOTICES.md"
     },

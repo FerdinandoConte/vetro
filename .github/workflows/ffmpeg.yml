@@ -1,0 +1,100 @@
+name: FFmpeg
+
+# Builds Vetro's minimal LGPL FFmpeg (tools/ffmpeg/build.sh, issue #67, ADR-0020) and keeps it as the artifact "vetro-ffmpeg"
+# (the DLL zip, the source archives it was built from, SHA256SUMS). Called by ci.yml before the Windows jobs, which install it with
+# tools/fetch-ffmpeg.ps1 -From: that script checks the zip against its pinned SHA-256, so a rebuild that is not byte-identical
+# to the pin fails CI. The output is cached by the hash of the recipe: it compiles only when build.sh changes.
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ffmpeg (build)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: out
+          key: vetro-ffmpeg-${{ hashFiles('tools/ffmpeg/build.sh') }}
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: bash tools/ffmpeg/build.sh out
+      # The closure and GPL gate runs on every call (the table can change without a rebuild), then must reject a build with an
+      # uncovered library and one with Rust crate paths in a DLL: the check is tested on real output, not trusted.
+      - name: Closure and GPL gate
+        shell: pwsh
+        run: |
+          $zip = Get-ChildItem out/vetro-ffmpeg-*.zip
+          Expand-Archive $zip.FullName -DestinationPath unpacked
+          $dir = (Get-ChildItem unpacked -Directory)[0].FullName
+          ./tools/ffmpeg/check-closure.ps1 -Dir $dir
+          Get-Content (Join-Path $dir BUILDINFO.txt)
+          Get-ChildItem (Join-Path $dir bin) | ForEach-Object { "$($_.Name) $($_.Length) bytes" }
+
+          function Assert-Rejected([string]$What, [scriptblock]$Break, [string]$Expect) {
+            Remove-Item -Recurse -Force bad -ErrorAction SilentlyContinue
+            Copy-Item -Recurse $dir bad
+            & $Break
+            try { ./tools/ffmpeg/check-closure.ps1 -Dir bad | Out-Null } catch {
+              git checkout -- installer/ffmpeg-libs.json
+              if ("$_" -notmatch $Expect) { throw "$What failed for the wrong reason: $_" }
+              Write-Host "rejected as expected ($What): $_"; return
+            }
+            throw "the closure check accepted $What"
+          }
+          Assert-Rejected 'an uncovered static library' { Add-Content bad/closure.txt 'prefix/lib/libzvbi.a(packet-830.o)' } 'not covered'
+          Assert-Rejected 'a GPL library listed in the table' {
+            Add-Content bad/closure.txt 'prefix/lib/libzvbi.a(packet-830.o)'
+            $t = Get-Content -Raw installer/ffmpeg-libs.json | ConvertFrom-Json
+            $t | Add-Member libzvbi ([pscustomobject]@{ name = 'libzvbi'; license = 'LGPL-2.0-or-later AND GPL-2.0-only'; match = '^prefix/lib/libzvbi\.a\(' })
+            $t | ConvertTo-Json | Set-Content installer/ffmpeg-libs.json
+            Set-Content bad/licenses/libzvbi.txt 'test'
+          } 'GPL code'
+          Assert-Rejected 'Rust crate paths in a DLL' {
+            [IO.File]::WriteAllBytes('bad/bin/avcodec-62.dll', [IO.File]::ReadAllBytes('bad/bin/avcodec-62.dll') + [Text.Encoding]::ASCII.GetBytes('/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/cairo-rs-0.20.0/src/lib.rs'))
+          } 'registry/src/'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vetro-ffmpeg
+          path: out/
+          if-no-files-found: error
+          retention-days: 90
+      # What gets published must be what is pinned, also on a cache hit (tools/ffmpeg/verify-published.ps1, the same check the
+      # owner's tools/fetch-ffmpeg.ps1 -From runs before publishing). After the upload, so a recipe change still leaves its
+      # artifact and the new hash to pin. Then the check must reject a tampered source archive, a missing SHA256SUMS line, an extra file and a name that
+      # differs only in case.
+      - name: Published files match the pins
+        shell: pwsh
+        run: |
+          ./tools/ffmpeg/verify-published.ps1 -Dir out
+          Get-Content out/SHA256SUMS
+          function Assert-Rejected([string]$What, [scriptblock]$Break, [string]$Expect) {
+            Remove-Item -Recurse -Force bad-out -ErrorAction SilentlyContinue
+            Copy-Item -Recurse out bad-out
+            & $Break
+            try { ./tools/ffmpeg/verify-published.ps1 -Dir bad-out } catch {
+              if ("$_" -notmatch $Expect) { throw "$What failed for the wrong reason: $_" }
+              Write-Host "rejected as expected ($What): $_"; return
+            }
+            throw "verify-published accepted $What"
+          }
+          Assert-Rejected 'a tampered source archive' {
+            Add-Content bad-out/libvpl.tar.gz 'x'
+            (Get-Content bad-out/SHA256SUMS) -replace '^[0-9a-f]{64}(?=  libvpl)', (Get-FileHash bad-out/libvpl.tar.gz).Hash.ToLower() | Set-Content bad-out/SHA256SUMS
+          } 'libvpl.tar.gz is .*the pin is'
+          Assert-Rejected 'a missing SHA256SUMS line' {
+            (Get-Content bad-out/SHA256SUMS) | Where-Object { $_ -notmatch 'amf-headers' } | Set-Content bad-out/SHA256SUMS
+          } 'does not list amf-headers.tar.gz'
+          Assert-Rejected 'an extra file, even listed in SHA256SUMS' {
+            Set-Content bad-out/extra.dll 'x'
+            Add-Content bad-out/SHA256SUMS "$((Get-FileHash bad-out/extra.dll).Hash.ToLower())  extra.dll"
+          } 'not pinned: extra\.dll'
+          Assert-Rejected 'a SHA256SUMS name that differs only in case' {
+            (Get-Content bad-out/SHA256SUMS) -replace 'libvpl\.tar\.gz$', 'LIBVPL.TAR.GZ' | Set-Content bad-out/SHA256SUMS
+          } 'does not list libvpl.tar.gz'

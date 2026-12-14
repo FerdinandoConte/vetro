@@ -62,12 +62,12 @@ Questo file racconta in parole semplici cosa è stato fatto, cosa manca e cosa s
 
 **Da fare, senza bisogno di te:** M1-9 (cattura dello schermo, aspetta M1-8) e M1-16 (guida finale).
 
-**Da fare, servi tu o il tablet:** M1-6 (tua prova sul tablet), M1-8 (schermo virtuale, sessione con te presente), M1-10 (tocco e penna sul tablet), M1-11 (prima prova sul dispositivo con te presente, GUIDA §9, dopo la regola ADR-0018), M1-14 (cavo USB, forse un passo una tantum sul profilo di rete), M1-15 (firma, issue #29).
+**Da fare, servi tu o il tablet:** M1-6 (tua prova sul tablet), M1-8 (schermo virtuale, sessione con te presente), M1-10 (tocco e penna sul tablet), M1-11 (prima prova sul dispositivo con te presente, GUIDA §9, dopo la regola ADR-0018), M1-14 (cavo USB, forse un passo una tantum sul profilo di rete), M1-15 (pubblicare la release `ffmpeg-8.1.4-1`, GUIDA §13, e la firma, issue #29).
 
 ## Cosa serve da te
 1. **Prova dell'app sul tablet** (M1-6): GUIDA, sezione 14 bis.
 2. **Sessione con te presente per lo schermo virtuale** (M1-8, issue #22): servono permessi da amministratore.
-3. **Prima prova di M1-11 sul dispositivo** (GUIDA §9, con `-Pattern scripted`): tu presente, tablet collegato. Serve anche per misurare #82 (prima e dopo) e per #77.
+3. **Prima prova di M1-11 sul dispositivo** (GUIDA §9, con `-Pattern scripted`): tu presente, tablet collegato. Nella stessa sessione, Claude ti darà i comandi per due prove `gpu-bars` per #82 (una su `main`, una sulla PR). #77 si misura quando sarà pronta.
 4. **Pubblicare la release `ffmpeg-8.1.4-1`** seguendo GUIDA §13, dopo aver aggiornato la cartella con `main`.
 5. **Incollare in ChatGPT** il file `docs/reviews/M1-chatgpt.md` (GUIDA §11).
 6. **Decisioni:**

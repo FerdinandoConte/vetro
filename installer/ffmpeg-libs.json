@@ -3,7 +3,7 @@
   "name": "FFmpeg (libavutil, libavcodec)",
   "license": "LGPL-2.1-or-later",
   "url": "https://ffmpeg.org/",
-  "match": "^ffmpeg:"
+  "match": "^(ffmpeg:|libavutil\\.dll:avutil-60\\.dll$)"
  },
  "libvpl": {
   "name": "Intel VPL dispatcher (libvpl)",
@@ -15,13 +15,13 @@
   "name": "LLVM libc++ (with libc++abi), libunwind and compiler-rt builtins",
   "license": "Apache-2.0 WITH LLVM-exception",
   "url": "https://github.com/llvm/llvm-project",
-  "match": "^llvm-mingw/(x86_64-w64-mingw32/lib/lib(c\\+\\+|unwind)\\.a|lib/clang/[0-9]+/lib/windows/libclang_rt\\.builtins-x86_64\\.a)\\("
+  "match": "^(libc\\+\\+|libunwind|libclang_rt\\.builtins-x86_64):"
  },
  "mingw-w64": {
-  "name": "mingw-w64 runtime (CRT startup code, helper functions, import libraries)",
+  "name": "mingw-w64 runtime (DLL startup code, C helper functions, GUIDs, import stubs for Windows system DLLs)",
   "license": "mingw-w64 runtime licence (ZPL-2.1, public domain and permissive notices)",
   "url": "https://www.mingw-w64.org/",
-  "match": "^llvm-mingw/(x86_64-w64-mingw32/lib/[^/]+\\.(a\\(|o$))"
+  "match": "^(lib[a-z0-9_]+:lib64_lib[a-z0-9_]+_a-[A-Za-z0-9_.+-]+\\.o|lib[a-z0-9_]+:([A-Za-z0-9_]+|api-ms-win-[a-z0-9-]+)\\.(dll|DLL)|dllcrt2\\.o)$"
  },
  "ffnvcodec": {
   "name": "nv-codec-headers (NVENC API headers, header-only)",

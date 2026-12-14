@@ -17,7 +17,8 @@
 //! of the old numbering are ignored too (#80): an id within [`RESTART_WINDOW`] of the old
 //! numbering's newest one, or ahead of the new numbering's first id, is old unless the new
 //! numbering could have reached it (that first id + [`RESTART_WINDOW`] + one per frame timeout
-//! since the restart).
+//! since the restart, or within [`RESTART_WINDOW`] of the newest finished frame of the new
+//! numbering).
 //!
 //! Allocation: slot buffers and the Reed–Solomon work space grow to their high-water mark during
 //! the first frames and are reused afterwards, so steady-state reassembly allocates nothing.
@@ -164,6 +165,7 @@ struct Grace {
     old_head: u32,
     /// Id that started the new numbering.
     base: u32,
+    /// Client time the restart was processed.
     since_us: u64,
 }
 
@@ -282,7 +284,7 @@ impl Reassembler {
                     if l.wrapping_sub(header.frame_id) <= RESTART_WINDOW {
                         return Ok(PushOutcome::Ignored);
                     }
-                    self.restart(now_us, header.frame_id);
+                    self.restart(now_us, l, header.frame_id);
                 }
                 let count = usize::from(header.frag_count);
                 let data = usize::from(header.data_count());
@@ -408,9 +410,10 @@ impl Reassembler {
         }
     }
 
-    /// The host's numbering went backwards to `base`: forget everything in flight and start over.
-    fn restart(&mut self, now_us: u64, base: u32) {
-        let mut old_head = self.last_finished.unwrap_or(base);
+    /// The host's numbering went backwards from `last_finished` to `base`: forget everything in
+    /// flight and start over.
+    fn restart(&mut self, now_us: u64, last_finished: u32, base: u32) {
+        let mut old_head = last_finished;
         for s in &mut self.slots {
             if s.active {
                 s.active = false;
@@ -441,7 +444,12 @@ impl Reassembler {
             return false;
         }
         // The host makes at most one frame per interval: further ahead is not the new numbering.
-        let reachable = u64::from(id.wrapping_sub(g.base)) <= u64::from(RESTART_WINDOW) + frames;
+        // A client that drains a backlog runs ahead of that clock, so the newest finished frame
+        // of the new numbering vouches for the next ones too.
+        let reachable = u64::from(id.wrapping_sub(g.base)) <= u64::from(RESTART_WINDOW) + frames
+            || self
+                .last_finished
+                .is_some_and(|l| id.wrapping_sub(l) <= RESTART_WINDOW);
         let near_old =
             id.wrapping_sub(g.old_head).wrapping_add(RESTART_WINDOW) <= 2 * RESTART_WINDOW;
         !reachable && (is_newer(id, g.base) || near_old)
@@ -692,6 +700,24 @@ mod tests {
             9 + u64::from(far - 11) + u64::from(500 - far - 1)
         );
         assert_eq!(r.stream_restarts(), 1);
+    }
+
+    #[test]
+    fn a_client_backlog_after_a_restart_is_not_ignored() {
+        // A stalled client (#77) drains 100 queued frames at once, then gets one per interval.
+        let mut r = restarted_at(0);
+        for id in 1..=100 {
+            assert_eq!(feed(&mut r, 0, &fragments(id, &[7; 10], 1200, 0)).len(), 1);
+        }
+        for k in 1..=64u32 {
+            let id = 100 + k;
+            let now = u64::from(k) * 8_333;
+            assert_eq!(
+                feed(&mut r, now, &fragments(id, &[7; 10], 1200, 0)).len(),
+                1
+            );
+        }
+        assert_eq!((r.stream_restarts(), r.lost_frames()), (1, 0));
     }
 
     #[test]

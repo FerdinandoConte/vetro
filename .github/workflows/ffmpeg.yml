@@ -67,7 +67,8 @@ jobs:
           retention-days: 90
       # What gets published must be what is pinned, also on a cache hit (tools/ffmpeg/verify-published.ps1, the same check the
       # owner's tools/fetch-ffmpeg.ps1 -From runs before publishing). After the upload, so a recipe change still leaves its
-      # artifact and the new hash to pin. Then the check must reject a tampered source archive and a missing SHA256SUMS line.
+      # artifact and the new hash to pin. Then the check must reject a tampered source archive, a missing SHA256SUMS line, an extra file and a name that
+      # differs only in case.
       - name: Published files match the pins
         shell: pwsh
         run: |
@@ -90,3 +91,10 @@ jobs:
           Assert-Rejected 'a missing SHA256SUMS line' {
             (Get-Content bad-out/SHA256SUMS) | Where-Object { $_ -notmatch 'amf-headers' } | Set-Content bad-out/SHA256SUMS
           } 'does not list amf-headers.tar.gz'
+          Assert-Rejected 'an extra file, even listed in SHA256SUMS' {
+            Set-Content bad-out/extra.dll 'x'
+            Add-Content bad-out/SHA256SUMS "$((Get-FileHash bad-out/extra.dll).Hash.ToLower())  extra.dll"
+          } 'not pinned: extra\.dll'
+          Assert-Rejected 'a SHA256SUMS name that differs only in case' {
+            (Get-Content bad-out/SHA256SUMS) -replace 'libvpl\.tar\.gz$', 'LIBVPL.TAR.GZ' | Set-Content bad-out/SHA256SUMS
+          } 'does not list libvpl.tar.gz'

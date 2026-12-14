@@ -7,7 +7,8 @@
   - the zip $Asset is there and its SHA-256 is $Sha256, both pinned in tools/fetch-ffmpeg.ps1;
   - the four source archives (FFmpeg, the VPL dispatcher, nv-codec-headers, AMF headers) are there and each has the SHA-256
     pinned for it in tools/ffmpeg/build.sh;
-  - SHA256SUMS lists every other file of the folder exactly once, with its SHA-256.
+  - the folder holds exactly those five files and SHA256SUMS, nothing else;
+  - SHA256SUMS lists each of the five exactly once, with its SHA-256 (names and hashes compared case-sensitively).
   The pins are read from the checked-out repository, never from the folder. Used by .github/workflows/ffmpeg.yml (also on a
   cache hit) and by tools/fetch-ffmpeg.ps1 -From. Works in Windows PowerShell 5.1 and pwsh.
 
@@ -37,6 +38,11 @@ foreach ($name in 'ffmpeg-$FFMPEG_VERSION.tar.xz', 'libvpl.tar.gz', 'nv-codec-he
         Get-Match $recipe ('(?m)^' + [regex]::Escape($name) + '\|\S+\|([0-9a-f]{64})\r?$') "$name in tools/ffmpeg/build.sh"
 }
 
+# Exactly the pinned files and SHA256SUMS: anything else would be published or trusted without a pin.
+$expected = @($pins.Keys) + 'SHA256SUMS'
+$extra = @(Get-ChildItem -LiteralPath $Dir -Force | Where-Object { $expected -cnotcontains $_.Name } | ForEach-Object Name)
+if ($extra.Count) { throw "$Dir holds files that are not pinned: $($extra -join ', '). Use a folder with only the published files." }
+
 foreach ($name in $pins.Keys) {
     $path = Join-Path $Dir $name
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "$name is missing from $Dir." }
@@ -49,8 +55,8 @@ if (-not (Test-Path -LiteralPath $sumsPath -PathType Leaf)) { throw "SHA256SUMS 
 $sums = @(Get-Content -LiteralPath $sumsPath | Where-Object { $_.Trim() })
 $files = @(Get-ChildItem -LiteralPath $Dir -File | Where-Object Name -ne 'SHA256SUMS')
 foreach ($file in $files) {
-    $line = @($sums | Where-Object { $_ -match ('^[0-9a-f]{64} [ *]' + [regex]::Escape($file.Name) + '$') })
-    if ($line.Count -ne 1 -or $line[0].Substring(0, 64) -ne (Get-Sha $file.FullName)) {
+    $line = @($sums | Where-Object { $_ -cmatch ('^[0-9a-f]{64} [ *]' + [regex]::Escape($file.Name) + '$') })
+    if ($line.Count -ne 1 -or $line[0].Substring(0, 64) -cne (Get-Sha $file.FullName)) {
         throw "SHA256SUMS does not list $($file.Name) once with its SHA-256."
     }
 }

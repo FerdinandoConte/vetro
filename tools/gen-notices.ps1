@@ -148,6 +148,7 @@ the full text, with the project's copyright lines, is in "Licence texts of the F
 
 | Component | Licence | Source |
 |---|---|---|
+
 "@)
 foreach ($k in $components) {
     $l = $libs.$k

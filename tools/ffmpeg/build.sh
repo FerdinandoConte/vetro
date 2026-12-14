@@ -7,8 +7,8 @@
 #
 # Cross-compiled on Linux x86_64 with the pinned llvm-mingw toolchain. Every input below is pinned
 # by version and SHA-256; a mismatch stops the build before anything is compiled. The work folder
-# is fixed (it ends up in FFmpeg's configuration string and the linker maps), timestamps are
-# fixed, the zip is stored without compression: the same recipe gives the same bytes.
+# is fixed (it ends up in FFmpeg's configuration string), the DLLs carry no PE timestamp (the first
+# rebuild check caught one), the zip is stored without compression: the same recipe gives the same bytes.
 #
 # Writes to <out-dir>:
 #   vetro-ffmpeg-<version>-<rev>-win64.zip  bin/ (the two DLLs), licenses/<component>.txt,
@@ -98,7 +98,7 @@ PKG_CONFIG_LIBDIR="$W/prefix/lib/pkgconfig:$W/prefix/share/pkgconfig" ./configur
 	--target-os=mingw32 --arch=x86_64 --enable-cross-compile --cross-prefix=x86_64-w64-mingw32- \
 	--cc=x86_64-w64-mingw32-clang --cxx=x86_64-w64-mingw32-clang++ \
 	--pkg-config=pkg-config --pkg-config-flags=--static \
-	--extra-cflags="-I$W/prefix/include $MAP" \
+	--extra-cflags="-I$W/prefix/include $MAP" --extra-ldflags=-Wl,--no-insert-timestamp \
 	--disable-gpl --disable-nonfree --enable-shared --disable-static \
 	--disable-everything --disable-autodetect --disable-programs --disable-doc --disable-debug \
 	--disable-avformat --disable-avfilter --disable-avdevice --disable-swscale --disable-swresample \
@@ -129,14 +129,14 @@ cat COPYING.LGPLv2.1 <(printf '\n\n--- LICENSE.md ---\n\n') LICENSE.md >"$W/stag
 cp "$W/src/libvpl/LICENSE" "$W/stage/licenses/libvpl.txt"
 cp "$W/dl/llvm-LICENSE.TXT" "$W/stage/licenses/llvm-runtimes.txt"
 cp "$W/dl/mingw-w64-COPYING.txt" "$W/stage/licenses/mingw-w64.txt"
-# The two header SDKs carry their MIT licence in a comment at the top of each header.
+# The two header SDKs carry their MIT licence in a comment at the top of each header; nv-codec-headers' is a /* */ block.
 for h in "$W/src/nv-codec-headers/include/ffnvcodec/nvEncodeAPI.h" "$W/src/nv-codec-headers/include/ffnvcodec/dynlink_loader.h"; do
 	printf -- '--- %s ---\n\n' "${h#"$W/src/"}"
 	sed -n '1,/\*\//p' "$h"
 	printf '\n'
 done >"$W/stage/licenses/ffnvcodec.txt"
-amf_lic=$(find "$W/src/amf" -maxdepth 3 -iname 'LICENSE*' | head -n1)
-if [ -n "$amf_lic" ]; then cp "$amf_lic" "$W/stage/licenses/amf.txt"; else sed -n '1,/\*\//p' "$amf_inc/core/Factory.h" >"$W/stage/licenses/amf.txt"; fi
+# AMF's is the leading // comment block.
+awk '!/^\/\//{exit} {print}' "$amf_inc/core/Factory.h" >"$W/stage/licenses/amf.txt"
 
 {
 	echo "Vetro FFmpeg build $NAME (tools/ffmpeg/build.sh)"

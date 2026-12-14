@@ -21,7 +21,7 @@
   "name": "mingw-w64 runtime (DLL startup code, C helper functions, GUIDs, import stubs for Windows system DLLs)",
   "license": "mingw-w64 runtime licence (ZPL-2.1, public domain and permissive notices)",
   "url": "https://www.mingw-w64.org/",
-  "match": "^(lib[a-z0-9_]+:lib64_lib[a-z0-9_]+_a-[A-Za-z0-9_.+-]+\\.o|lib[a-z0-9_]+:([A-Za-z0-9_]+|api-ms-win-[a-z0-9-]+)\\.(dll|DLL)|dllcrt2\\.o)$"
+  "match": "^(dllcrt2\\.o|(libmingw32|libmingwex|libmsvcrt|libuuid|libstrmiids):lib64_lib[a-z0-9_]+_a-[A-Za-z0-9_.+-]+\\.o|libmsvcrt:api-ms-win-crt-[a-z]+-l1-1-0\\.dll|libadvapi32:ADVAPI32\\.dll|libbcrypt:bcrypt\\.dll|libkernel32:KERNEL32\\.dll|libole32:ole32\\.dll)$"
  },
  "ffnvcodec": {
   "name": "nv-codec-headers (NVENC API headers, header-only)",

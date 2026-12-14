@@ -69,6 +69,7 @@ jobs:
           powershell -NoProfile -ExecutionPolicy Bypass -File tools/fetch-ffmpeg.ps1 -From $env:RUNNER_TEMP/bad-dist
           if ($LASTEXITCODE -eq 0) { throw 'fetch-ffmpeg.ps1 -From accepted a zip that is not the pinned one' }
           "rejected as expected (a garbage zip with -From, pinned build installed)"
+          $global:LASTEXITCODE = 0 # the runner's pwsh wrapper exits with the last native exit code
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace

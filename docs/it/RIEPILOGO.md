@@ -1,10 +1,10 @@
-# Riepilogo del progetto: a che punto siamo (1 dicembre 2026, mattina)
+# Riepilogo del progetto: a che punto siamo (14 dicembre 2026, mattina)
 
 Questo file racconta in parole semplici cosa è stato fatto, cosa manca e cosa serve da te. Lo stato ufficiale resta su GitHub (issue e PR) e in `docs/milestones/`. Le righe di M0-5 e M0-7 in `docs/milestones/M0.md` si aggiornano quando viene unita la PR #33.
 
 ## In breve
 - **M0 (misure di partenza):** quasi finita. Manca una prova valida del codificatore (soak di 30 minuti) e poi la decisione finale (M0-8), che devi approvare tu.
-- **M1 (prima versione dell'app):** 7 parti su 16 sono finite, più i pezzi aggiunti stanotte (vedi sotto). Il PC manda un'immagine di prova codificata davvero in HEVC e ora regola la qualità in base alla rete; il tablet trova il PC da solo sul Wi-Fi. La cattura dello schermo vero arriva con M1-9. L'app Android non è ancora stata provata sul tablet.
+- **M1 (prima versione dell'app):** 8 parti su 16 sono finite, più i pezzi aggiunti dall'11 al 14 dicembre. Il PC manda un'immagine di prova codificata davvero in HEVC e ora regola la qualità in base alla rete; il tablet trova il PC da solo sul Wi-Fi. La cattura dello schermo vero arriva con M1-9. L'app Android non è ancora stata provata sul tablet.
 
 ## M0: cosa sappiamo
 | Parte | Stato | Risultato |
@@ -39,31 +39,42 @@ Questo file racconta in parole semplici cosa è stato fatto, cosa manca e cosa s
 | M1-12 parte A | collegamento sicuro tra la tray (l'icona vicino all'orologio) e il motore, tablet abbinati salvati, "scollega" chiude subito lo stream | #45 |
 | M1-6 (seguito) | lista dei PC trovati nell'app; l'indirizzo nuovo si salva solo dopo una connessione verificata | #48, #51 |
 | M1-13 | PC e tablet si trovano da soli sul Wi-Fi (mDNS) | #38 |
+| M1-12 (seguito) | la tray chiude la finestra di abbinamento quando si chiude la sua connessione; tutti e 5 i controlli della tray passati il 13 dicembre | #61 |
+| M1-7 (seguito) | regolazione della qualità più robusta: se il PC ha un errore, il tablet si ricollega da solo con pause sempre più lunghe (da 0,5 a 8 secondi); meno cambi di qualità quando il tablet tace; se il tablet non è più abbinato smette subito di riprovare | #62 |
+| M1-11 | prova automatica con immagine che si muove e poi si ferma, per misurare i ritardi | #65 |
+| M1-15 | installer per il solo utente di Windows (non ancora firmato), avvio automatico; l'installer viene costruito su GitHub a ogni modifica (file scaricabile per 14 giorni, GUIDA 14 ter); la pubblicazione aspetta #67 e la firma | #66 |
 
-## Cosa è successo stanotte (1 dicembre)
-- **Unite in `main`:** #45 (tray ↔ motore, al terzo giro di revisione: i primi due erano falliti), #47 (informazioni sulla rete dal tablet), #48 e #51 (lista dei PC nell'app), #49 (la tray, l'icona vicino all'orologio) e #50 (il programma che misura i ritardi in automatico, M1-11), entrambe al secondo giro.
-- **Bloccata, serve te:** M1-8 (schermo virtuale). Creare e togliere lo schermo virtuale cambia la configurazione degli schermi, e la cartella `C:\VirtualDisplayDriver` oggi può essere modificata da qualsiasi programma: va protetta con un comando da amministratore. I passi sono nella issue #22.
-- **Nuova issue #52:** piccoli miglioramenti alla regolazione della qualità trovati in revisione (non urgenti).
-- Ogni revisione ha trovato qualcosa di vero (sicurezza dell'abbinamento, test instabili, misure falsate): per questo quasi tutte le PR hanno avuto bisogno di almeno un secondo giro.
+## Cosa è successo dall'11 al 14 dicembre
+- **Unite in `main`:** #56 (strumento della CI) e #58 (libreria serde_json, corregge tre avvisi di sicurezza); #64 (controllo di sicurezza `cargo-audit` solo su Linux, perché sul server Windows della CI mancava a volte un programma per aprire gli archivi); #61 (la tray chiude la finestra di abbinamento quando si chiude la sua connessione); #62 (regolazione della qualità più robusta, chiude #52); #65 (prova automatica con immagine che si muove e poi si ferma); #66 (installer per il solo utente, non ancora firmato, con avvio automatico); #69 e #72 (pacchetto di revisione per ChatGPT); #75 (test che fallivano a caso); #73 e #74 (librerie "ritirate" sostituite; ora il controllo le segnala).
+- **Revisioni avversarie:** un secondo revisore cerca apposta i difetti. Ha trovato e fatto correggere:
+  - in #61 un codice QR che restava valido ma nascosto;
+  - in #62 una riconnessione che si arrendeva al primo tentativo, tagli di qualità troppo frequenti e un tablet non più abbinato mostrato come "errore del PC";
+  - in #65 un errore al confine tra fase in movimento e fase ferma;
+  - in #66 un installer costruito con il compilatore GNU che non partiva, l'elenco delle licenze FFmpeg incompleto (ora segnato sulla issue #67) e i file del driver schermo non ricontrollati.
+- **Test che fallivano a caso:** corretti (#75), anche quello del codificatore sulla scheda grafica.
+- **Aperta, non ancora unita:** #70 (bozza della regola ADR-0018 sui test di velocità, da decidere alla tua approvazione di M1).
 
-**Da fare, senza bisogno di te:** i seguiti scritti nelle issue #26, #52 e #25.
+**Da fare, senza bisogno di te:** M1-9 (cattura dello schermo, aspetta M1-8), M1-16 (guida finale), #77 (fotogrammi scartati dopo un blocco del tablet: per misurarlo servono numeri della HIL, quindi poi anche una prova sul dispositivo) e #78 (test mancanti).
 
-**Da fare, servi tu o il tablet:** M1-8 (schermo virtuale), poi M1-9 (cattura dello schermo vero), M1-10 (tocco e penna), M1-14 (USB), M1-15 (installer e firma), M1-16 (guida finale).
+**Da fare, servi tu o il tablet:** M1-6 (tua prova sul tablet), M1-8 (schermo virtuale, sessione con te presente), M1-10 (tocco e penna sul tablet), M1-11 (prima prova sul dispositivo con te presente, GUIDA §9, dopo la regola ADR-0018), M1-14 (cavo USB, forse un passo una tantum sul profilo di rete), M1-15 (firma, issue #29).
 
-## Cosa serve da te (quando hai tempo)
-1. **Terzo giro di prove M0-5 e misure "pulite" del codificatore** (circa 80 minuti a PC fermo, con caricatore e screensaver spento). Lo script è nella issue #6: Claude te lo lancia nel terminale mentre sei presente, poi tu lasci il PC.
-2. **Prova dell'app sul tablet** (M1-6): GUIDA, sezione 14 bis, passi 1–8 (il passo 8 è nuovo: la lista dei PC). Prima imposta il Wi-Fi di casa come rete **Privata**: ora è Pubblica e il tablet non troverebbe il PC.
-3. **Schermo virtuale** (M1-8): una sessione con te presente, circa 30 minuti: un comando da amministratore per proteggere la cartella e qualche cambio di schermo da guardare. Passi nella issue #22.
-4. **Decisioni brevi:**
-   - porta fissa 47800 per il motore (consiglio: sì);
-   - chiudere #20 (M1-6) solo dopo la tua prova sul tablet, invece di aspettare altro lavoro (consiglio: sì);
-   - M0-8: puntare a 2960×1848 a 60 Hz (consiglio: sì);
-   - più avanti, prima delle prime misure di riferimento: una regola nuova per decidere quando un peggioramento è "troppo" (una nuova decisione scritta, cioè un ADR; issue #25).
-5. **Approvazione finale di M0**, dopo M0-8.
-6. **Prova della tray:** `powershell -NoProfile -ExecutionPolicy Bypass -File tools\run-tray.ps1`, da una finestra PowerShell aperta nella cartella del progetto (la prima volta compila per qualche minuto); controlla l'icona, il QR e "Confirm unpair".
-7. Facoltativo: `cargo install cargo-deny --locked` per avere anche sul portatile il controllo delle licenze e delle librerie con problemi noti, che oggi gira solo su GitHub.
+## Cosa serve da te
+1. **Prova dell'app sul tablet** (M1-6): GUIDA, sezione 14 bis.
+2. **Sessione con te presente per lo schermo virtuale** (M1-8, issue #22): servono permessi da amministratore.
+   **Prima prova di M1-11 sul dispositivo** (GUIDA §9, con `-Pattern scripted`): tu presente, tablet collegato.
+3. **Incollare in ChatGPT** il file `docs/reviews/M1-chatgpt.md` (GUIDA §11).
+4. **Decisioni:**
+   - porta 47800 per il motore;
+   - obiettivo di M1: 2960×1848 a 60 Hz;
+   - regola dei test di velocità: ADR-0018 (PR #70, da decidere);
+   - ADR-0017 (già scritta: il driver è nel pacchetto ma non installato) — da confermare all'approvazione;
+   - chiudere #20 (M1-6) solo dopo la tua prova sul tablet, invece di aspettare altro lavoro (consiglio: sì).
+5. **Firma dell'installer** (issue #29).
+6. **M0-5:** terza prova e misura valida del codificatore.
+7. **Approvazione di M0.**
 
 ## Cose imparate per lavorare bene
 - I comandi lanciati nel tuo terminale aspettano un tuo clic: vanno avviati prima che tu ti allontani.
 - Lo screensaver blocca le prove sullo schermo: va tenuto spento durante le prove.
 - Le revisioni hanno trovato problemi veri in quasi ogni parte, soprattutto su sicurezza e ritardi: per questo ogni parte passa da 2 a 4 giri di revisione prima di entrare in `main`.
+- Le revisioni avversarie (un secondo revisore che cerca apposta i difetti) hanno trovato almeno un problema in ogni PR delicata.

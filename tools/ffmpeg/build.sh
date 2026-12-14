@@ -7,8 +7,8 @@
 #
 # Cross-compiled on Linux x86_64 with the pinned llvm-mingw toolchain. Every input below is pinned
 # by version and SHA-256; a mismatch stops the build before anything is compiled. The work folder
-# is fixed (it ends up in FFmpeg's configuration string), the DLLs carry no PE timestamp (the first
-# rebuild check caught one), the zip is stored without compression: the same recipe gives the same bytes.
+# is fixed (it ends up in FFmpeg's configuration string), the DLLs carry no PE timestamp, the zip is
+# stored without compression and with fixed times: the same recipe gives the same bytes.
 #
 # Writes to <out-dir>:
 #   vetro-ffmpeg-<version>-<rev>-win64.zip  bin/ (the two DLLs), licenses/<component>.txt,

@@ -30,12 +30,12 @@ LLVM_MINGW=llvm-mingw-20261202-ucrt-ubuntu-22.04-x86_64
 # scripts at that tag): the two licence files come from exactly those sources.
 PINS="
 llvm-mingw.tar.xz|https://github.com/mstorsjo/llvm-mingw/releases/download/20261202/$LLVM_MINGW.tar.xz|a6e2251b0e80035795726afe6b8f5be7c095826ff28434188ce18c4b82f0802b
-ffmpeg-$FFMPEG_VERSION.tar.xz|https://ffmpeg.org/releases/ffmpeg-$FFMPEG_VERSION.tar.xz|0
-nv-codec-headers.tar.gz|https://github.com/FFmpeg/nv-codec-headers/archive/refs/tags/n12.1.14.0.tar.gz|0
-libvpl.tar.gz|https://github.com/intel/libvpl/archive/refs/tags/v2.17.0.tar.gz|0
-amf-headers.tar.gz|https://github.com/GPUOpen-LibrariesAndSDKs/AMF/releases/download/v1.4.36/AMF-headers-v1.4.36.tar.gz|0
-llvm-LICENSE.TXT|https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-23.1.7/libcxx/LICENSE.TXT|0
-mingw-w64-COPYING.txt|https://raw.githubusercontent.com/mingw-w64/mingw-w64/44440eafbd82db5accf0d0adb7ae07caf405a816/COPYING.MinGW-w64-runtime/COPYING.MinGW-w64-runtime.txt|0
+ffmpeg-$FFMPEG_VERSION.tar.xz|https://ffmpeg.org/releases/ffmpeg-$FFMPEG_VERSION.tar.xz|8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac
+nv-codec-headers.tar.gz|https://github.com/FFmpeg/nv-codec-headers/archive/refs/tags/n12.1.14.0.tar.gz|2fefaa227d2a3b4170797796425a59d1dd2ed5fd231db9b4244468ba327acd0b
+libvpl.tar.gz|https://github.com/intel/libvpl/archive/refs/tags/v2.17.0.tar.gz|4de3e2faf1e8307fb282e4a43f443191810f6a6b0a484fffa7995ba1c814c6ec
+amf-headers.tar.gz|https://github.com/GPUOpen-LibrariesAndSDKs/AMF/releases/download/v1.4.36/AMF-headers-v1.4.36.tar.gz|ec07ee21b820a73f5bae224e92fd3c492f52732d4885f0637f48189afdd87564
+llvm-LICENSE.TXT|https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-23.1.7/libcxx/LICENSE.TXT|539dd7aed86e8a4f12cbdd0e6c50c189c7d74847e4fecc64ce2c6ee3a01da38b
+mingw-w64-COPYING.txt|https://raw.githubusercontent.com/mingw-w64/mingw-w64/44440eafbd82db5accf0d0adb7ae07caf405a816/COPYING.MinGW-w64-runtime/COPYING.MinGW-w64-runtime.txt|1db8da07b436c68833c0673ffee3d9fcb2526047f3820b81661865dfedc79a1f
 "
 
 ENCODERS=h264_qsv,hevc_qsv,av1_qsv,h264_nvenc,hevc_nvenc,av1_nvenc,h264_amf,hevc_amf,av1_amf,h264_mf,hevc_mf,av1_mf

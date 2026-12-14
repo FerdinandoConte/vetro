@@ -23,6 +23,13 @@ jobs:
         with:
           path: out
           key: vetro-ffmpeg-${{ hashFiles('tools/ffmpeg/build.sh') }}
+      # TEMPORARY (bootstrap of the pin): FFmpeg's release signature, key fingerprint checked.
+      - run: |
+          curl -fsSLO https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz -fsSLO https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz.asc -fsSLO https://ffmpeg.org/ffmpeg-devel.asc
+          gpg --batch --import ffmpeg-devel.asc
+          gpg --batch --with-colons --fingerprint | grep '^fpr' 
+          gpg --batch --status-fd 1 --verify ffmpeg-8.1.4.tar.xz.asc ffmpeg-8.1.4.tar.xz
+          sha256sum ffmpeg-8.1.4.tar.xz
       - if: steps.cache.outputs.cache-hit != 'true'
         run: bash tools/ffmpeg/build.sh out
       # The closure and GPL gate runs on every call (the table can change without a rebuild), then must reject a build with an

@@ -26,21 +26,22 @@ $RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $table = Get-Content -Raw (Join-Path $RepoRoot 'installer/ffmpeg-libs.json') | ConvertFrom-Json
 $entries = @($table.PSObject.Properties)
 
-$used = [ordered]@{}
-foreach ($e in $entries) { if (-not $e.Value.match) { $used[$e.Name] = 0 } }
+$count = @{}
 $uncovered = @()
 $lines = @(Get-Content (Join-Path $Dir 'closure.txt') | Where-Object { $_ })
 if ($lines.Count -eq 0) { throw "$Dir\closure.txt is empty" }
 foreach ($line in $lines) {
     $hit = $entries | Where-Object { $_.Value.match -and $line -match $_.Value.match } | Select-Object -First 1
-    if ($hit) { $used[$hit.Name] = 1 + $used[$hit.Name] } else { $uncovered += $line }
+    if ($hit) { $count[$hit.Name] = 1 + $count[$hit.Name] } else { $uncovered += $line }
 }
+# In table order: header-only entries and those that matched something.
+$used = @($entries | Where-Object { -not $_.Value.match -or $count[$_.Name] } | ForEach-Object { $_.Name })
 if ($uncovered) {
     throw ("Linked into the FFmpeg DLLs but not covered by installer/ffmpeg-libs.json (add it with its licence, or remove it from the build):`n  " + ($uncovered -join "`n  "))
 }
-$gpl = @($used.Keys | Where-Object { $table.$_.gpl -or $table.$_.license -cmatch '(?<!L)GPL' })
+$gpl = @($used | Where-Object { $table.$_.gpl -or $table.$_.license -cmatch '(?<!L)GPL' })
 if ($gpl) { throw "GPL code in the FFmpeg DLLs ($($gpl -join ', ')): not shippable with the LGPL FFmpeg (ADR-0014, ADR-0018)." }
-foreach ($k in $used.Keys) {
+foreach ($k in $used) {
     if (-not (Test-Path (Join-Path $Dir "licenses/$k.txt"))) { throw "No licence text licenses/$k.txt in $Dir for $($table.$k.name)." }
 }
 
@@ -62,5 +63,5 @@ foreach ($dll in $bins) {
     if ($found) { throw "$($dll.Name) contains code the closure table does not cover: $($found -join ', ')" }
 }
 
-Write-Host "FFmpeg closure OK: $($lines.Count) linked inputs, components $((@($used.Keys) | ForEach-Object { "$_ ($($used[$_]))" }) -join ', ')."
-$used.Keys
+Write-Host "FFmpeg closure OK: $($lines.Count) linked inputs; components: $(($used | ForEach-Object { if ($count[$_]) { "$_ ($($count[$_]))" } else { "$_ (headers)" } }) -join ', ')."
+$used

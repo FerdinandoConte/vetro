@@ -580,6 +580,12 @@ impl HostSession {
         Ok(self.conn.send_datagram(dgram)?)
     }
 
+    /// Queues one datagram as given. Tests only: a client test sends part of a frame with it.
+    #[cfg(feature = "test-util")]
+    pub fn send_raw_datagram(&self, dgram: &[u8]) -> Result<(), Error> {
+        Ok(self.conn.send_datagram(Bytes::copy_from_slice(dgram))?)
+    }
+
     pub fn rtt(&self) -> Duration {
         self.conn.rtt()
     }

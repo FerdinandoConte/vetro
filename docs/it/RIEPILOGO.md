@@ -44,15 +44,19 @@ Questo file racconta in parole semplici cosa è stato fatto, cosa manca e cosa s
 | M1-11 | prova automatica con immagine che si muove e poi si ferma, per misurare i ritardi | #65 |
 | M1-15 | installer per il solo utente di Windows (non ancora firmato), avvio automatico e versione di prova su GitHub | #66 |
 
-## Cosa è successo stanotte (1 dicembre)
-- **Unite in `main`:** #45 (tray ↔ motore, al terzo giro di revisione: i primi due erano falliti), #47 (informazioni sulla rete dal tablet), #48 e #51 (lista dei PC nell'app), #49 (la tray, l'icona vicino all'orologio) e #50 (il programma che misura i ritardi in automatico, M1-11), entrambe al secondo giro.
-- **Bloccata, serve te:** M1-8 (schermo virtuale). Creare e togliere lo schermo virtuale cambia la configurazione degli schermi, e la cartella `C:\VirtualDisplayDriver` oggi può essere modificata da qualsiasi programma: va protetta con un comando da amministratore. I passi sono nella issue #22.
-- **Nuova issue #52:** piccoli miglioramenti alla regolazione della qualità trovati in revisione (non urgenti).
-- Ogni revisione ha trovato qualcosa di vero (sicurezza dell'abbinamento, test instabili, misure falsate): per questo quasi tutte le PR hanno avuto bisogno di almeno un secondo giro.
+## Cosa è successo dall'11 al 14 dicembre
+- **Unite in `main`:** #56 e #58 (aggiornamenti di librerie, con correzione di tre avvisi di sicurezza); #64 (controllo di sicurezza `cargo-audit` solo su Linux, perché il runner Windows non ha `unzip`); #61 (la tray chiude la finestra di abbinamento quando si chiude la sua connessione); #62 (regolazione della qualità più robusta, chiude #52); #65 (prova automatica con immagine che si muove e poi si ferma); #66 (installer per il solo utente, non ancora firmato, con avvio automatico); #69 e #72 (pacchetto di revisione per ChatGPT); #73 e #74 (librerie "ritirate" sostituite; ora il controllo le segnala).
+- **Revisioni avversarie:** un secondo revisore cerca apposta i difetti. Ha trovato e fatto correggere:
+  - in #61 un codice QR che restava valido ma nascosto;
+  - in #62 una riconnessione che si arrendeva al primo tentativo, tagli di qualità troppo frequenti e un tablet non più abbinato mostrato come "errore del PC";
+  - in #65 un errore al confine tra fase in movimento e fase ferma;
+  - in #66 un installer costruito con il compilatore GNU che non partiva, l'elenco delle licenze FFmpeg incompleto (ora segnato sulla issue #67) e i file del driver schermo non ricontrollati.
+- **Test che fallivano a caso:** il test sul keyframe su Windows (#60) è instabile. La correzione è in revisione in #75.
+- **Aperte, non ancora unite:** #70 (bozza della regola ADR-0018 sui test di velocità, da decidere alla tua approvazione di M1) e #75 (test instabili).
 
-**Da fare, senza bisogno di te:** i seguiti scritti nelle issue #26, #52 e #25.
+**Da fare, senza bisogno di te:** M1-11 (misure ufficiali dopo la regola ADR-0018), M1-9 (cattura dello schermo, aspetta M1-8), M1-10 (tocco e penna), M1-14 (USB), M1-16 (guida finale).
 
-**Da fare, servi tu o il tablet:** M1-8 (schermo virtuale), poi M1-9 (cattura dello schermo vero), M1-10 (tocco e penna), M1-14 (USB), M1-15 (installer e firma), M1-16 (guida finale).
+**Da fare, servi tu o il tablet:** M1-6 (tua prova sul tablet), M1-8 (schermo virtuale, sessione con te presente), M1-15 (firma, issue #29).
 
 ## Cosa serve da te
 1. **Prova dell'app sul tablet** (M1-6): GUIDA, sezione 14 bis.
@@ -71,3 +75,4 @@ Questo file racconta in parole semplici cosa è stato fatto, cosa manca e cosa s
 - I comandi lanciati nel tuo terminale aspettano un tuo clic: vanno avviati prima che tu ti allontani.
 - Lo screensaver blocca le prove sullo schermo: va tenuto spento durante le prove.
 - Le revisioni hanno trovato problemi veri in quasi ogni parte, soprattutto su sicurezza e ritardi: per questo ogni parte passa da 2 a 4 giri di revisione prima di entrare in `main`.
+- Le revisioni avversarie (un secondo revisore che cerca apposta i difetti) hanno trovato un problema serio in ogni PR delicata.

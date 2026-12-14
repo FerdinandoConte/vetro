@@ -1,10 +1,10 @@
-# Riepilogo del progetto: a che punto siamo (15 dicembre 2026)
+# Riepilogo del progetto: a che punto siamo (14 dicembre 2026)
 
 Questo file racconta in parole semplici cosa è stato fatto, cosa manca e cosa serve da te. Lo stato ufficiale resta su GitHub (issue e PR) e in `docs/milestones/`. Le righe di M0-5 e M0-7 in `docs/milestones/M0.md` si aggiornano quando viene unita la PR #33.
 
 ## In breve
 - **M0 (misure di partenza):** quasi finita. Manca una prova valida del codificatore (soak di 30 minuti) e poi la decisione finale (M0-8), che devi approvare tu.
-- **M1 (prima versione dell'app):** 8 parti su 16 sono finite, più i pezzi aggiunti dall'11 al 15 dicembre. Il PC manda un'immagine di prova codificata davvero in HEVC e ora regola la qualità in base alla rete; il tablet trova il PC da solo sul Wi-Fi. La cattura dello schermo vero arriva con M1-9. L'app Android non è ancora stata provata sul tablet.
+- **M1 (prima versione dell'app):** 8 parti su 16 sono finite, più i pezzi aggiunti dall'11 al 14 dicembre. Il PC manda un'immagine di prova codificata davvero in HEVC e ora regola la qualità in base alla rete; il tablet trova il PC da solo sul Wi-Fi. La cattura dello schermo vero arriva con M1-9. L'app Android non è ancora stata provata sul tablet.
 
 ## M0: cosa sappiamo
 | Parte | Stato | Risultato |
@@ -54,10 +54,10 @@ Questo file racconta in parole semplici cosa è stato fatto, cosa manca e cosa s
 - **Test che fallivano a caso:** corretti (#75), anche quello del codificatore sulla scheda grafica.
 - **Aperta, non ancora unita:** #70 (bozza della regola ADR-0018 sui test di velocità, da decidere alla tua approvazione di M1).
 
-## Cosa è successo il 14 e 15 dicembre
+## Cosa è successo il 14 dicembre
 - **#79 unita:** test che mancavano (il timer di scadenza, il riavvio con fotogrammi in viaggio, il controllo della qualità sulla scheda grafica). Chiude #78.
 - **#81 unita:** FFmpeg ora lo costruiamo noi, ridotto e solo LGPL. L'installer passa da 31,8 a 4,5 MB. Una revisione avversaria ha trovato un problema nei passi di pubblicazione e l'ha fatto correggere. Chiude #67. Per fare una release serve ancora la tua pubblicazione di FFmpeg (GUIDA §13) e la firma (#29).
-- **#82 in bozza:** il tablet non si blocca più per un numero di fotogramma sbagliato (#80). Sei giri di revisione; i due revisori hanno approvato. Serve la misura HIL prima e dopo, con te presente. La regola nuova (ADR-0019) la confermi all'approvazione di M1.
+- **#82 in bozza:** il tablet non si blocca più per un numero di fotogramma sbagliato (#80). Diversi giri di revisione; i due revisori hanno approvato. Serve la misura HIL prima e dopo, con te presente. La regola nuova (ADR-0019) la confermi all'approvazione di M1.
 - **#77 aperta:** il tablet scarta fotogrammi completi dopo un blocco, il tempo limite non guarda la dimensione del fotogramma e le tabelle del recupero pacchetti si costruiscono durante lo stream. Tocca la parte più delicata; serve la HIL con te presente, quindi non è iniziata.
 
 **Da fare, senza bisogno di te:** M1-9 (cattura dello schermo, aspetta M1-8) e M1-16 (guida finale).

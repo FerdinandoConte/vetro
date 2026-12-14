@@ -1,7 +1,7 @@
 name: FFmpeg
 
 # Builds Vetro's minimal LGPL FFmpeg (tools/ffmpeg/build.sh, issue #67, ADR-0020) and keeps it as the artifact "vetro-ffmpeg"
-# (the DLL zip, the FFmpeg source it was built from, SHA256SUMS). Called by ci.yml before the Windows jobs, which install it with
+# (the DLL zip, the source archives it was built from, SHA256SUMS). Called by ci.yml before the Windows jobs, which install it with
 # tools/fetch-ffmpeg.ps1 -From: that script checks the zip against its pinned SHA-256, so a rebuild that is not byte-identical
 # to the pin fails CI. The output is cached by the hash of the recipe: it compiles only when build.sh changes.
 on:
@@ -65,26 +65,28 @@ jobs:
           path: out/
           if-no-files-found: error
           retention-days: 90
-      # What gets published must be what is pinned, also on a cache hit: the zip against tools/fetch-ffmpeg.ps1, every other
-      # file against SHA256SUMS, and each source archive against its pin in tools/ffmpeg/build.sh (as checked out, not as
-      # recorded in the build). After the upload, so a recipe change still leaves its artifact and the new hash to pin.
+      # What gets published must be what is pinned, also on a cache hit (tools/ffmpeg/verify-published.ps1, the same check the
+      # owner's tools/fetch-ffmpeg.ps1 -From runs before publishing). After the upload, so a recipe change still leaves its
+      # artifact and the new hash to pin. Then the check must reject a tampered source archive and a missing SHA256SUMS line.
       - name: Published files match the pins
         shell: pwsh
         run: |
-          $hash = { param($f) (Get-FileHash $f -Algorithm SHA256).Hash.ToLowerInvariant() }
-          $pin = [regex]::Match((Get-Content -Raw tools/fetch-ffmpeg.ps1), '(?m)^\$Sha256\s*=\s*.([0-9a-f]{64})').Groups[1].Value
-          $zip = Get-Item out/vetro-ffmpeg-*.zip
-          if ((& $hash $zip.FullName) -ne $pin) { throw "$($zip.Name) is $(& $hash $zip.FullName); tools/fetch-ffmpeg.ps1 pins $pin (a recipe change needs the new hash pinned)" }
-          $sh = Get-Content -Raw tools/ffmpeg/build.sh
-          $ver = [regex]::Match($sh, '(?m)^FFMPEG_VERSION=(\S+)$').Groups[1].Value
-          foreach ($f in "ffmpeg-$ver.tar.xz", 'libvpl.tar.gz', 'nv-codec-headers.tar.gz', 'amf-headers.tar.gz') {
-            $m = [regex]::Match($sh, '(?m)^' + [regex]::Escape($f).Replace([regex]::Escape($ver), '\$FFMPEG_VERSION') + '\|\S+\|([0-9a-f]{64})$')
-            if (-not $m.Success) { throw "tools/ffmpeg/build.sh has no pin for $f" }
-            if ((& $hash "out/$f") -ne $m.Groups[1].Value) { throw "out/$f is $(& $hash "out/$f"); build.sh pins $($m.Groups[1].Value)" }
-          }
-          $sums = Get-Content out/SHA256SUMS
-          foreach ($file in Get-ChildItem out -File | Where-Object Name -ne 'SHA256SUMS') {
-            $line = $sums | Where-Object { $_ -match ('\s\*?' + [regex]::Escape($file.Name) + '$') }
-            if (@($line).Count -ne 1 -or ($line -split '\s+')[0] -ne (& $hash $file.FullName)) { throw "SHA256SUMS does not list $($file.Name) with its hash" }
-          }
+          ./tools/ffmpeg/verify-published.ps1 -Dir out
           Get-Content out/SHA256SUMS
+          function Assert-Rejected([string]$What, [scriptblock]$Break, [string]$Expect) {
+            Remove-Item -Recurse -Force bad-out -ErrorAction SilentlyContinue
+            Copy-Item -Recurse out bad-out
+            & $Break
+            try { ./tools/ffmpeg/verify-published.ps1 -Dir bad-out } catch {
+              if ("$_" -notmatch $Expect) { throw "$What failed for the wrong reason: $_" }
+              Write-Host "rejected as expected ($What): $_"; return
+            }
+            throw "verify-published accepted $What"
+          }
+          Assert-Rejected 'a tampered source archive' {
+            Add-Content bad-out/libvpl.tar.gz 'x'
+            (Get-Content bad-out/SHA256SUMS) -replace '^[0-9a-f]{64}(?=  libvpl)', (Get-FileHash bad-out/libvpl.tar.gz).Hash.ToLower() | Set-Content bad-out/SHA256SUMS
+          } 'libvpl.tar.gz is .*the pin is'
+          Assert-Rejected 'a missing SHA256SUMS line' {
+            (Get-Content bad-out/SHA256SUMS) | Where-Object { $_ -notmatch 'amf-headers' } | Set-Content bad-out/SHA256SUMS
+          } 'does not list amf-headers.tar.gz'

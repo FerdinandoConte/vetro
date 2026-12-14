@@ -6,8 +6,10 @@
   - The build is pinned: exact file name and SHA-256 below. It is the zip tools/ffmpeg/build.sh writes; the build is reproducible,
     so CI rebuilding the recipe must give these exact bytes (CI installs its own build through -From and fails on any difference).
   - Where the zip comes from:
-      -From <folder>  a folder that holds the zip, e.g. the "vetro-ffmpeg" artifact of a CI run
-                      (gh run download <run-id> --repo FerdinandoConte/vetro --name vetro-ffmpeg --dir <folder>);
+      -From <folder>  a folder with the published files, e.g. the "vetro-ffmpeg" artifact of a CI run
+                      (gh run download <run-id> --repo FerdinandoConte/vetro --name vetro-ffmpeg --dir <folder>). The whole
+                      folder is checked first, every time (tools/ffmpeg/verify-published.ps1): the zip and the source
+                      archives against their pins, every file against SHA256SUMS;
       otherwise       the asset of the GitHub release $Release of this repository (published by the owner, see docs/adr/0020).
     Either way the SHA-256 must match, otherwise the file is deleted and nothing is installed (fail closed).
   - Nothing from the archive is executed. No administrator rights needed. It does not change environment variables: it prints the command to run.
@@ -39,6 +41,10 @@ $Dlls       = 'avutil-60.dll', 'avcodec-62.dll'
 
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $ProgressPreference = 'SilentlyContinue'
+
+# A folder is checked in full before anything else, also when the pinned build is already installed: this is how the owner
+# checks the files before publishing them as the release (docs/it/GUIDA.md, section 13).
+if ($From) { & (Join-Path $PSScriptRoot 'ffmpeg\verify-published.ps1') -Dir $From }
 
 $installed = if (Test-Path $Pin) { (Get-Content -Path $Pin -Raw).Trim() } else { '' }
 

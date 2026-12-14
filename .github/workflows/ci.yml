@@ -63,6 +63,12 @@ jobs:
         run: |
           powershell -NoProfile -ExecutionPolicy Bypass -File tools/fetch-ffmpeg.ps1 -From third_party/ffmpeg-dist
           "FFMPEG_DIR=$((Get-Location).Path)\third_party\ffmpeg" >> $env:GITHUB_ENV
+          # With the pinned build now installed, -From must still refuse a folder whose zip is not the pinned one.
+          Copy-Item -Recurse third_party/ffmpeg-dist $env:RUNNER_TEMP/bad-dist
+          Set-Content (Get-ChildItem $env:RUNNER_TEMP/bad-dist/*.zip).FullName 'not the pinned zip'
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools/fetch-ffmpeg.ps1 -From $env:RUNNER_TEMP/bad-dist
+          if ($LASTEXITCODE -eq 0) { throw 'fetch-ffmpeg.ps1 -From accepted a zip that is not the pinned one' }
+          "rejected as expected (a garbage zip with -From, pinned build installed)"
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace

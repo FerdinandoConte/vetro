@@ -143,8 +143,8 @@ The complete corresponding source of these libraries is offered from the same pl
 (SHA-256 ``$($ffSource.Groups[3].Value)``, also at <$($ffSource.Groups[2].Value)>) next to the binary build, together with the source
 archives of the other code compiled into the DLLs: the Intel VPL dispatcher $($others[0]), to which the build applies a one-line
 change written in ``tools/ffmpeg/build.sh``; nv-codec-headers $($others[1]); and the AMF headers $($others[2]). The scripts that control
-its compilation are ``tools/ffmpeg/build.sh`` in the Vetro repository at the commit of this installer, <$repo>; every other
-input of the build is listed there with its version and SHA-256. Questions or a copy on request: open an issue at <$repo/issues>.
+its compilation are ``tools/ffmpeg/build.sh`` at the commit the release ``$ffRelease`` was made from,
+<$repo/blob/$ffRelease/tools/ffmpeg/build.sh>; every other input of the build is listed there with its version and SHA-256. Questions or a copy on request: open an issue at <$repo/issues>.
 
 ### What the FFmpeg DLLs contain
 

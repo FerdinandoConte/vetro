@@ -127,7 +127,7 @@ impl Core {
         self.link = Link::Down(reason);
         self.status = None;
         self.settings = None;
-        // The engine's window dies with its connection's last word or its own 5 minutes.
+        // The engine closes the window when the connection that opened it ends.
         self.qr = QrState::Hidden;
     }
 

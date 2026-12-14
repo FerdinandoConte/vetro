@@ -17,7 +17,7 @@ Answer in this order:
 - **Transport.** QUIC with `quinn` 0.11 and `rustls` (ring provider), TLS 1.3 only, ALPN `vetro/1`, mutual TLS with self-signed certificates pinned by SHA-256 fingerprint (no WebPKI). Video goes in unreliable datagrams (host to client only); control, input and telemetry go in streams.
 - **Pairing.** The tray shows `vetro://pair?fp=<host cert SHA-256>&t=<128-bit token>&a=<IPv4>&p=<port>`. The tablet pins `fp`, connects with its own certificate and sends `t` in its first message (`Hello`); the host checks the token and pins the tablet's fingerprint in `paired.json`.
 - **Trust boundaries.** (a) LAN attacker: reaches the QUIC handshake and the mDNS responder, reads mDNS adverts, does not see the QR. (b) Local unprivileged process on the PC: other accounts, other logon sessions and Low-integrity processes of the same user must not reach the pipe; same-user Medium-integrity processes are trusted by design (they can already read the key file and control the desktop). (c) Malicious or stolen tablet: a paired tablet is trusted until unpaired in the tray; everything it sends is parsed by the host. Conversely, a malicious host (only if the tablet scanned its QR) feeds datagrams to the tablet's reassembler.
-- **Input injection is not on `main`** (work item M1-10, issue #24). The host reads the input stream, validates each message and discards it (`crates/vetro-engine/src/lib.rs:392-396`).
+- **Input injection is not on `main`** (work item M1-10, issue #24). The host reads the input stream, validates each message and discards it (`crates/vetro-engine/src/lib.rs:400-404`).
 
 ## 3. Key decisions (security and robustness only)
 
@@ -30,7 +30,7 @@ Answer in this order:
 - Resumption and 0-RTT are off on both sides, so every connection runs the verifiers (a resumed handshake would skip an unpair).
 - Wire limits: control message ≤ 512 KiB, input ≤ 16 KiB, telemetry ≤ 1 KiB, IPC line ≤ 64 KiB, frame ≤ 8 MiB, ≤ 8192 fragments, ≤ 255 parity fragments.
 
-## 4. Security-critical excerpts (`main`, commit c4569ca)
+## 4. Security-critical excerpts (`main`, commit 60f53f1)
 
 Excerpts are trimmed and some lines re-wrapped; `// …` and `/* … */` mark cuts. Short trailing comments may be ours, added for this packet; the code itself is verbatim.
 
@@ -94,7 +94,7 @@ impl PartialEq for PairToken {
 
 ### 4.2 Session setup: how a device becomes paired
 
-`crates/vetro-transport/src/endpoint.rs:409-453`. Look for: any path where an unpaired peer gets past `Hello`; the check-then-redeem gap; the host sending anything before the token check.
+`crates/vetro-transport/src/endpoint.rs:414-458`. Look for: any path where an unpaired peer gets past `Hello`; the check-then-redeem gap; the host sending anything before the token check.
 
 ```rust
     async fn run(incoming: quinn::Incoming, trust: Arc<Trust>) -> Result<HostSession, Error> {
@@ -129,7 +129,7 @@ impl PartialEq for PairToken {
     }
 ```
 
-The whole setup runs under a 5 s timeout. Admission before it, `endpoint.rs:56-57, 278-296`:
+The whole setup runs under a 5 s timeout. Admission before it, `endpoint.rs:56-57, 283-301`:
 
 ```rust
 const MAX_SETUPS: usize = 64;
@@ -149,14 +149,14 @@ const MAX_SETUPS_PER_IP: usize = 2;
             // when 64 are in progress, take() evicts the oldest setup
 ```
 
-The engine side, `crates/vetro-engine/src/lib.rs:248-261` (setup task), `351-355` and `371-373` (session loop), `600-620`:
+The engine side, `crates/vetro-engine/src/lib.rs:257-269` (setup task), `359-363` and `379-381` (session loop), `609-653` (one pairing window at a time; `pairing_lock` serialises opening, closing and the expiry check). Look for: a window that stays open with no owner or UI, and a status that says closed while a token is live.
 
 ```rust
                     match connecting.establish().await {
                         Ok(s) => {
                             if s.newly_paired {
                                 if let Err(e) = shared.persist().await { /* log only */ }
-                                shared.close_pairing();
+                                shared.token_used();
                             }
                             let _ = tx.send(s).await;   // a newer session replaces the running one
 // …
@@ -169,28 +169,73 @@ The engine side, `crates/vetro-engine/src/lib.rs:248-261` (setup task), `351-355
                     break (End::Closed, close_code::NOT_PAIRED, "unpaired".into());
                 },
 // …
-    fn start_pairing(self: &Arc<Self>) -> Result<PairToken, Error> {
+    fn start_pairing(self: &Arc<Self>) -> Result<(PairToken, u64), Error> {
+        let _one_change = self.pairing_lock.lock().unwrap_or_else(PoisonError::into_inner);
         let token = self.host.start_pairing()?;
         let generation = self.pairing_gen.fetch_add(1, Ordering::Relaxed) + 1;
         self.publish(|st| st.pairing = true);
         let weak: Weak<Self> = Arc::downgrade(self);
         tokio::spawn(async move {
             tokio::time::sleep(PAIR_TOKEN_TTL).await;
-            if let Some(s) = weak.upgrade()
-                && s.pairing_gen.load(Ordering::Relaxed) == generation
-            {
-                s.publish(|st| st.pairing = false);    // status only; Trust expires the token itself
+            if let Some(s) = weak.upgrade() {
+                let _one_change = s.pairing_lock.lock().unwrap_or_else(PoisonError::into_inner);
+                if s.pairing_gen.load(Ordering::Relaxed) == generation {
+                    s.publish(|st| st.pairing = false);   // status only; Trust expires the token itself
+                }
             }
         });
-        Ok(token)
+        Ok((token, generation))
     }
+    fn token_used(&self) {
+        let _one_change = self.pairing_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if !self.host.pairing_open() {      // a window opened during the save stays open
+            self.close_pairing();
+        }
+    }
+    /// Call with `pairing_lock` held.
     fn close_pairing(&self) {
         self.pairing_gen.fetch_add(1, Ordering::Relaxed);
         self.publish(|st| st.pairing = false);
     }
 ```
 
-`PairingLease` and `token_used` are **not on `main`**; they are in open PR #61 (section 6).
+Window ownership. `Control::start_pairing` hands the tray connection a `PairingLease(generation)`; `crates/vetro-engine/src/lib.rs:748-758` closes a window only if it is still the leased one. Each IPC connection holds its last lease in `OwnedWindow`, released on `pairing.stop` and on drop, `crates/vetro-engine/src/ipc.rs:96-116, 139-152`. Look for: one tray closing another tray's (or `--pair`'s) window; a window that survives its tray's crash; a lease that could match a later window.
+
+```rust
+    pub(crate) fn release_pairing(&self, lease: PairingLease) {
+        let _one_change = self.0.pairing_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.0.pairing_gen.load(Ordering::Relaxed) == lease.0 {
+            self.0.host.stop_pairing();
+            self.0.close_pairing();
+        }
+    }
+// ipc.rs:
+struct OwnedWindow {
+    control: Control,
+    lease: Option<PairingLease>,
+}
+impl Drop for OwnedWindow {
+    fn drop(&mut self) {
+        if let Some(lease) = self.lease.take() {
+            self.control.release_pairing(lease);
+        }
+    }
+}
+// … in handle():
+        Request::PairingStart => match control.start_pairing() {
+            Ok((p, lease)) => {
+                window.lease = Some(lease);
+                result_line(id, &p)
+            }
+            Err(e) => failed(e),
+        },
+        Request::PairingStop => {
+            if let Some(lease) = window.lease.take() {
+                control.release_pairing(lease);
+            }
+            result_line(id, &Empty {})
+        }
+```
 
 `paired.json`, `crates/vetro-engine/src/paired.rs:46-83`. Look for: strictness of the load, atomicity of the save.
 
@@ -333,7 +378,7 @@ pub fn label_at_least_medium(sddl: &str) -> bool {
     }
 ```
 
-`crates/vetro-ipc/src/lib.rs:146-170` and the engine's line reader `crates/vetro-engine/src/ipc.rs:47-62, 81-82`. At most 4 pipe clients; a non-subscribed client idle 30 s is closed. Look for: the size limit on every path, strictness.
+`crates/vetro-ipc/src/lib.rs:146-170` and the engine's line reader `crates/vetro-engine/src/ipc.rs:48-63, 82-83`. At most 4 pipe clients; a non-subscribed client idle 30 s is closed. Look for: the size limit on every path, strictness.
 
 ```rust
 pub fn parse_request(line: &[u8]) -> Result<(u64, Request), (Option<u64>, RpcError)> {
@@ -355,7 +400,7 @@ pub fn parse_request(line: &[u8]) -> Result<(u64, Request), (Option<u64>, RpcErr
                 }
                 if n == 0 { return Ok(()); }
                 if line.ends_with(b"\n") {
-                    let reply = handle(&control, &line, &mut events).await;
+                    let reply = handle(&control, &line, &mut events, &mut window).await;
                     line.clear();
                     // …
 // read_more:
@@ -511,7 +556,7 @@ fn parse_fingerprint(v: Option<&[u8]>) -> Option<[u8; 32]> {
 
 ## 5. Questions
 
-- **Q1. Pairing window.** During the 5-minute window any LAN peer passes the TLS handshake provisionally and only the 128-bit token in `Hello` decides (4.1, 4.2). Are token entropy, lifetime, constant-time compare and the check-then-redeem split enough against a LAN attacker? Is there any path where an unpaired peer receives frames or control, or keeps a session after an unpair (setup in flight during the unpair, the `sessions` queue, the "newer session replaces the running one" rule)?
+- **Q1. Pairing window.** During the 5-minute window any LAN peer passes the TLS handshake provisionally and only the 128-bit token in `Hello` decides (4.1, 4.2). Are token entropy, lifetime, constant-time compare and the check-then-redeem split enough against a LAN attacker? Is there any path where an unpaired peer receives frames or control, or keeps a session after an unpair (setup in flight during the unpair, the `sessions` queue, the "newer session replaces the running one" rule)? Is a window closed when its tray connection ends, and can one tray close another's window?
 - **Q2. Pinning.** Is "no intermediates + SHA-256 of the end-entity DER equals the pin + rustls' own `verify_tls13_signature`" a sound pin on both sides? With resumption, tickets and 0-RTT off, is there any rustls or quinn path where `verify_client_cert` does not run, or where `peer_identity()` (first certificate) differs from the certificate that was verified?
 - **Q3. Reassembler bounds.** With adversarial fragments from a malicious host, is memory bounded by about `max_in_flight × (max_frame_bytes + MAX_FRAGMENTS)` plus the Reed–Solomon work space? Can any input panic (`slot.buf` slicing, `region - LEN_PREFIX`, `data - data_received`), or force a CPU-heavy FEC decode per datagram?
 - **Q4. Pipe ACL.** Is `O:<sid>D:P(A;;GA;;;<sid>)S:(ML;;NWNR;;;ME)` with remote clients rejected, the first-instance flag and the session-id check enough against another local account, an AppContainer or Low-integrity process of the same user, and a name-squatting process? Is the tray's string-based label check (`label_at_least_medium`) robust against SDDL it does not expect?
@@ -519,7 +564,7 @@ fn parse_fingerprint(v: Option<&[u8]>) -> Option<[u8; 32]> {
 
 ## 6. Known limits (already tracked: do not report)
 
-- **Pairing-window ownership (#26, open PR #61).** On `main` the window is not closed when the tray connection that opened it ends (it lives up to 5 minutes); `pairing.stop` from one tray closes any window; the setup task's unconditional `close_pairing()` (and the expiry timer) can publish `pairing: false` over a window opened at the same moment (the tray then sends `pairing.stop`). PR #61 adds `PairingLease`, `token_used` and a lock.
+- **Tray IPC (#26).** The tray cannot stop the engine yet (no `engine.stop` method; it ends the process) and the QR lists one address. By design a `vetro-engine --pair` window has no lease: no tray's `pairing.stop` closes it (a new `pairing.start` replaces it); otherwise it ends when used or after 5 minutes.
 - **Setup-slot eviction (ARCHITECTURE R11).** A LAN host with many addresses and enough CPU can keep evicting the tablet's setup; accepted for M1.
 - **Input injection** not implemented yet (#24, M1-10).
 - **Same-user Medium-integrity processes are trusted**; the key in `identity.bin` is not encrypted (profile ACL only). By design (ADR-0008, ARCHITECTURE §8).

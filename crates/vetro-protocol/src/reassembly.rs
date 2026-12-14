@@ -555,7 +555,9 @@ mod tests {
         assert_eq!(r.stream_restarts(), 1);
         assert_eq!(r.lost_frames(), 1, "1001 was in flight");
         // The rest of 1001 arrives late: it must not complete a frame of the old numbering.
+        // TODO(#80): each late fragment of 1001 must be PushOutcome::Ignored; today it opens a slot.
         assert!(feed(&mut r, 0, &old[1..]).is_empty());
+        assert_eq!((r.stream_restarts(), r.lost_frames()), (1, 1));
         assert_eq!(feed(&mut r, 0, &fragments(1, &[7; 10], 1200, 0)).len(), 1);
     }
 

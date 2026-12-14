@@ -320,7 +320,8 @@ async fn gpu_bars_stream_real_hevc_and_follow_rate_control() {
     assert!(
         p_bps > u64::from(CAP) * 1000 / 2,
         "the P-frames send {p_bps} bit/s, not over half of CAP ({CAP} kbit/s): rate control \
-         would hold. CAP is tuned for an Iris Xe; on this GPU pick a CAP under {} kbit/s",
+         would hold. CAP is tuned for an Iris Xe; on this GPU pick a CAP under {} kbit/s, and \
+         scale the reports with it: delivered (1_500) under CAP, cut (1_275) = 0.85 × delivered",
         p_bps * 2 / 1000
     );
 

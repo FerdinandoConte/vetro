@@ -115,10 +115,10 @@ make -j "$JOBS" "LDSOFLAGS=$ldso -Wl,-Xlink=-map:\$\$@.map" >/dev/null
 for d in libavutil/avutil-60.dll libavcodec/avcodec-62.dll; do
 	x86_64-w64-mingw32-strip -s -o "$W/stage/bin/${d#*/}" "$d"
 done
-# The closure: the last column ("Lib:Object") of the map's symbol lines. A bare object name is FFmpeg's own when FFmpeg's
+# The closure: the last column ("Lib:Object") of the map's symbol lines (third column: the 16-digit address). A bare object name is FFmpeg's own when FFmpeg's
 # build tree has an object of that name (then "ffmpeg:<name>"); anything else stays as the map has it. <absolute>,
 # <common> and <linker-defined> are symbols the linker makes itself (section bounds, guard tables), not code.
-awk 'NF >= 4 && $1 ~ /^[0-9a-f]+:[0-9a-f]+$/ && $NF !~ /^</ { print $NF }' libavutil/avutil-60.dll.map libavcodec/avcodec-62.dll.map |
+awk 'NF >= 4 && $1 ~ /^[0-9a-f]+:[0-9a-f]+$/ && length($3) == 16 && $3 ~ /^[0-9a-f]+$/ && $NF !~ /^</ { print $NF }' libavutil/avutil-60.dll.map libavcodec/avcodec-62.dll.map |
 	LC_ALL=C sort -u | while read -r f; do
 		if [[ $f != *:* ]] && [ -n "$(find libavutil libavcodec compat -name "$f" -print -quit)" ]; then echo "ffmpeg:$f"; else echo "$f"; fi
 	done | LC_ALL=C sort -u >"$W/stage/closure.txt"

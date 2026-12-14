@@ -13,10 +13,11 @@
 //! new stream gets a new reassembler (ADR-0019). So a fragment of a frame older than the newest
 //! finished one, however much older, is late and ignored: the numbering never restarts. If the
 //! host breaks that anyway (a new numbering below the newest finished id, or a bogus far-ahead
-//! id that became the newest finished one), a watchdog starts over: a late fragment that arrives
-//! after [`WATCHDOG_INTERVALS`] frame timeouts in which no frame left a slot counts one lost
-//! frame (so a keyframe is requested) and opens a slot. Limit: after a stall or still screen
-//! that long, a genuinely late fragment costs that extra keyframe request too.
+//! id that became the newest finished one), a watchdog starts over: a fragment more than
+//! [`WATCHDOG_INTERVALS`] frames older than the newest finished one, arriving after that many
+//! frame timeouts in which no frame left a slot, is still ignored, but its frame counts as lost
+//! (so a keyframe is requested) and becomes the newest finished one, so the next frame goes
+//! through. It never opens a slot, so nothing is delivered twice or out of order.
 //!
 //! Allocation: slot buffers and the Reed–Solomon work space grow to their high-water mark during
 //! the first frames and are reused afterwards, so steady-state reassembly allocates nothing.
@@ -156,8 +157,8 @@ fn is_newer(a: u32, b: u32) -> bool {
     (a.wrapping_sub(b) as i32) > 0
 }
 
-/// Late fragments while no frame has left a slot for this many frame intervals: the newest
-/// finished id was bogus (a far-ahead id, against ADR-0019), so the reassembler starts over.
+/// A late fragment more than this many frames back, while no frame has left a slot for this many
+/// frame intervals, means the numbering broke (ADR-0019): the reassembler starts over after it.
 const WATCHDOG_INTERVALS: u64 = 64;
 
 pub struct Reassembler {
@@ -266,19 +267,22 @@ impl Reassembler {
                     return Err(ReassemblyError::TooLarge);
                 }
                 // Late (ADR-0019): the frame already left, or was skipped.
-                if self
-                    .last_finished
-                    .is_some_and(|l| !is_newer(header.frame_id, l))
+                if let Some(l) = self.last_finished
+                    && !is_newer(header.frame_id, l)
                 {
                     let stuck = WATCHDOG_INTERVALS.saturating_mul(self.cfg.frame_timeout_us);
-                    if now_us.saturating_sub(self.finished_us) <= stuck {
-                        return Ok(PushOutcome::Ignored);
+                    if u64::from(l.wrapping_sub(header.frame_id)) > WATCHDOG_INTERVALS
+                        && now_us.saturating_sub(self.finished_us) > stuck
+                    {
+                        // Far back while nothing finished for that long: the numbering broke.
+                        // Take this frame as lost (a keyframe request names it) and the newest
+                        // finished one, so the next frame goes through; never decode this one.
+                        self.last_finished = Some(header.frame_id);
+                        self.finished_us = now_us;
+                        self.lost += 1;
+                        self.last_lost = Some(header.frame_id);
                     }
-                    // Fragments keep coming but nothing has finished for that long: start over
-                    // from this frame, and ask for a keyframe before it.
-                    self.last_finished = None;
-                    self.lost += 1;
-                    self.last_lost = Some(header.frame_id.wrapping_sub(1));
+                    return Ok(PushOutcome::Ignored);
                 }
                 let Some(i) = self.free_slot(header.frame_id) else {
                     return Ok(PushOutcome::Ignored);
@@ -859,12 +863,10 @@ mod tests {
         for k in 1..=600u32 {
             let (id, now) = (1000 + k, u64::from(k) * T);
             r.expire(now);
-            let lost = r.lost_frames();
             if ids(&mut r, now, &fragments(id, &[1; 10], 1200, 0)) == [id] {
                 if !missing.is_empty() && recovered.is_none() {
                     recovered = Some(id);
-                    // The watchdog asks for a keyframe before the first frame it lets through.
-                    assert_eq!(r.lost_frames(), lost + 1);
+                    // The watchdog took the frame before as lost: a keyframe request names it.
                     assert_eq!(r.last_lost_frame(), Some(id - 1));
                 }
             } else {
@@ -928,7 +930,7 @@ mod tests {
 
     /// One fragment (1 of 5) with a bogus far-ahead id (against ADR-0019). When its slot expires
     /// it becomes the newest finished frame and live frames look late; the watchdog starts over
-    /// within 65 intervals and asks for a keyframe (PR #82 re-check).
+    /// within 66 intervals and asks for a keyframe (PR #82 re-check).
     fn recovers_from_a_bogus_id(jump: u32) {
         let (missing, recovered, _) = live_after(|r| {
             let bogus = 1000u32.wrapping_add(jump);
@@ -938,23 +940,24 @@ mod tests {
             );
         });
         assert!(recovered.is_some());
-        assert!(missing.len() <= 65, "{} frames frozen", missing.len());
+        assert!(missing.len() <= 66, "{} frames frozen", missing.len());
     }
 
     #[test]
-    fn a_bogus_far_future_id_recovers_within_65_intervals() {
+    fn a_bogus_far_future_id_recovers_within_66_intervals() {
         recovers_from_a_bogus_id((1 << 31) - 1);
     }
 
     #[test]
-    fn a_bogus_id_100k_ahead_recovers_within_65_intervals() {
+    fn a_bogus_id_100k_ahead_recovers_within_66_intervals() {
         recovers_from_a_bogus_id(100_000);
     }
 
     /// The host restarts its numbering (against ADR-0019): 0, 1, 2... look late, so they are
-    /// ignored until the watchdog starts over 64 intervals after the last frame finished.
+    /// ignored. More than 64 intervals after the last frame finished, the watchdog takes the next
+    /// one as lost and newest finished, and the one after goes through.
     #[test]
-    fn a_numbering_restart_recovers_within_65_intervals() {
+    fn a_numbering_restart_recovers_within_66_intervals() {
         let mut r = Reassembler::new(cfg());
         assert_eq!(ids(&mut r, 0, &fragments(1000, &[1; 10], 1200, 0)), [1000]);
         let mut first = None;
@@ -970,8 +973,54 @@ mod tests {
                 assert_eq!(got, [id], "frame {id} after recovery at interval {f}");
             }
         }
-        assert_eq!(first, Some(65));
+        assert_eq!(first, Some(66));
         assert_eq!(r.lost_frames(), 1);
+    }
+
+    /// Frame 1001 = 1 data + 1 parity fragment. Its data fragment completes it, then the client
+    /// stalls (#77) for 70 intervals before it reads the parity queued right behind it: the
+    /// watchdog must not rebuild and deliver 1001 again (PR #82 review).
+    #[test]
+    fn a_stalled_parity_tail_is_not_delivered_twice() {
+        let mut r = Reassembler::new(cfg());
+        assert_eq!(ids(&mut r, 0, &fragments(1000, &[3; 10], 1200, 0)), [1000]);
+        let f = fragments(1001, &[3; 10], 1200, 50);
+        assert_eq!(f.len(), 2);
+        assert_eq!(ids(&mut r, T, &f[..1]), [1001]);
+        assert_eq!(push(&mut r, 71 * T, &f[1]), Ok(PushOutcome::Ignored));
+        assert_eq!(r.lost_frames(), 0);
+    }
+
+    /// A still screen (no frames) for 70 intervals, then a stray single-fragment frame from
+    /// before it: never delivered after newer frames (PR #82 review).
+    #[test]
+    fn a_stray_old_frame_after_a_still_screen_is_not_delivered() {
+        let mut r = Reassembler::new(cfg());
+        for id in 990..=1000 {
+            ids(&mut r, 0, &fragments(id, &[3; 10], 1200, 0));
+        }
+        for k in 1..=70u64 {
+            r.expire(k * T);
+        }
+        assert!(ids(&mut r, 70 * T, &fragments(995, &[3; 10], 1200, 0)).is_empty());
+        assert_eq!(r.lost_frames(), 0);
+    }
+
+    /// Control: a long still screen, then motion, costs nothing.
+    #[test]
+    fn a_still_screen_alone_costs_nothing() {
+        let mut r = Reassembler::new(cfg());
+        assert_eq!(ids(&mut r, 0, &fragments(1000, &[3; 10], 1200, 0)), [1000]);
+        for k in 1..=500u64 {
+            r.expire(k * T);
+        }
+        for k in 1..=100u32 {
+            let now = (500 + u64::from(k)) * T;
+            r.expire(now);
+            let id = 1000 + k;
+            assert_eq!(ids(&mut r, now, &fragments(id, &[3; 3000], 1200, 20)), [id]);
+        }
+        assert_eq!(r.lost_frames(), 0);
     }
 
     fn shuffle<T>(v: &mut [T], mut seed: u64) {

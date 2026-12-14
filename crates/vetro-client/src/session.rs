@@ -436,7 +436,7 @@ impl Video {
         Self {
             keys: Keys::new(cfg.frame_timeout_us.max(1)),
             reassembler: Reassembler::new(cfg),
-            meter: LinkMeter::new(now_us),
+            meter: LinkMeter::new(now_us, cfg.frame_timeout_us),
         }
     }
 }

@@ -1,6 +1,6 @@
 # ADR-0005: FFmpeg encoding behind an Encoder trait, codec negotiation, 4:2:0 first
 
-Status: Accepted · 2026-11-20 · FFmpeg build refined by [ADR-0018](0018-own-minimal-ffmpeg-build.md)
+Status: Accepted · 2026-11-20 · FFmpeg build refined by [ADR-0020](0020-own-minimal-ffmpeg-build.md)
 
 ## Context
 The project targets many PCs (Intel, NVIDIA, AMD; desktops and laptops) and many tablets. Writing against each vendor SDK triples the code. Mobile hardware decoders do not decode HEVC 4:4:4, so colour is subsampled (4:2:0), which slightly blurs small coloured text. Alder Lake cannot encode AV1 and Snapdragon 8 Gen 1 cannot decode it.
@@ -13,7 +13,7 @@ The project targets many PCs (Intel, NVIDIA, AMD; desktops and laptops) and many
 
 ## Consequences
 - One code path covers almost every GPU; vendor quirks become per-backend presets.
-- LGPL compliance: dynamic linking, shipped DLLs replaceable, licence notice included, no GPL-only encoders (x264/x265) ever linked. The DLLs come from our own minimal build with only these encoders ([ADR-0018](0018-own-minimal-ffmpeg-build.md)).
+- LGPL compliance: dynamic linking, shipped DLLs replaceable, licence notice included, no GPL-only encoders (x264/x265) ever linked. The DLLs come from our own minimal build with only these encoders ([ADR-0020](0020-own-minimal-ffmpeg-build.md)).
 - Text sharpness on mobile is bounded by the decoder until the refinement pass exists.
 
 ## Alternatives

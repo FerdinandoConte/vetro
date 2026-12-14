@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Installs Vetro's own minimal LGPL FFmpeg build (tools/ffmpeg/build.sh, ADR-0018) into third_party/ffmpeg/, after checking its SHA-256.
+  Installs Vetro's own minimal LGPL FFmpeg build (tools/ffmpeg/build.sh, ADR-0020) into third_party/ffmpeg/, after checking its SHA-256.
 
 .DESCRIPTION
   - The build is pinned: exact file name and SHA-256 below. It is the zip tools/ffmpeg/build.sh writes; the build is reproducible,
@@ -8,7 +8,7 @@
   - Where the zip comes from:
       -From <folder>  a folder that holds the zip, e.g. the "vetro-ffmpeg" artifact of a CI run
                       (gh run download <run-id> --repo FerdinandoConte/vetro --name vetro-ffmpeg --dir <folder>);
-      otherwise       the asset of the GitHub release $Release of this repository (published by the owner, see docs/adr/0018).
+      otherwise       the asset of the GitHub release $Release of this repository (published by the owner, see docs/adr/0020).
     Either way the SHA-256 must match, otherwise the file is deleted and nothing is installed (fail closed).
   - Nothing from the archive is executed. No administrator rights needed. It does not change environment variables: it prints the command to run.
   - third_party/ffmpeg/.pin holds the SHA-256 of the installed zip. If it matches the pin, nothing is installed again; if it differs

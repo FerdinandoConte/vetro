@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds Vetro's minimal LGPL FFmpeg for Windows x64 (issue #67, ADR-0018, ARCHITECTURE section 14):
+# Builds Vetro's minimal LGPL FFmpeg for Windows x64 (issue #67, ADR-0020, ARCHITECTURE section 14):
 # avutil-60.dll and avcodec-62.dll with only the hardware encoders Vetro opens (QSV, NVENC, AMF,
 # Media Foundation for H.264, HEVC and AV1), the D3D11 and QSV hardware contexts, and the
 # software HEVC decoder the encoder tests use to check the output. Nothing GPL, nothing nonfree,

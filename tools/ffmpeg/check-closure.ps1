@@ -40,7 +40,7 @@ if ($uncovered) {
     throw ("Linked into the FFmpeg DLLs but not covered by installer/ffmpeg-libs.json (add it with its licence, or remove it from the build):`n  " + ($uncovered -join "`n  "))
 }
 $gpl = @($used | Where-Object { $table.$_.gpl -or $table.$_.license -cmatch '(?<!L)GPL' })
-if ($gpl) { throw "GPL code in the FFmpeg DLLs ($($gpl -join ', ')): not shippable with the LGPL FFmpeg (ADR-0014, ADR-0018)." }
+if ($gpl) { throw "GPL code in the FFmpeg DLLs ($($gpl -join ', ')): not shippable with the LGPL FFmpeg (ADR-0014, ADR-0020)." }
 foreach ($k in $used) {
     if (-not (Test-Path (Join-Path $Dir "licenses/$k.txt"))) { throw "No licence text licenses/$k.txt in $Dir for $($table.$k.name)." }
 }

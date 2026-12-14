@@ -1,4 +1,4 @@
-# ADR-0018: Vetro builds its own minimal, reproducible LGPL FFmpeg
+# ADR-0020: Vetro builds its own minimal, reproducible LGPL FFmpeg
 
 Status: Accepted · 2026-12-14 · refines [ADR-0005](0005-encoding.md) and [ADR-0014](0014-licensing-distribution.md)
 

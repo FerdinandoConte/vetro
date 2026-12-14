@@ -207,7 +207,7 @@ Per sicurezza, gli agenti non possono installare programmi da soli. Ti mostrano 
 1. `$run = gh run list --repo FerdinandoConte/vetro --workflow ci.yml --branch main --status success --limit 1 --json databaseId --jq '.[0].databaseId'` (trova l'ultimo controllo riuscito su `main`).
 2. `gh run download $run --repo FerdinandoConte/vetro --name vetro-ffmpeg --dir $env:TEMP\vetro-ffmpeg` (scarica i tre file costruiti da GitHub).
 3. `Get-Content $env:TEMP\vetro-ffmpeg\SHA256SUMS` e confronta il numero lungo accanto a `vetro-ffmpeg-...zip` con la riga `$Sha256` di `tools\fetch-ffmpeg.ps1`: devono essere uguali. Se non lo sono, fermati e scrivilo a Claude.
-4. `gh release create ffmpeg-8.1.4-1 --repo FerdinandoConte/vetro --prerelease --title "FFmpeg 8.1.4 per Vetro (build 1)" --notes "FFmpeg LGPL costruito da tools/ffmpeg/build.sh (ADR-0018), con il suo codice sorgente." $env:TEMP\vetro-ffmpeg\vetro-ffmpeg-8.1.4-1-win64.zip $env:TEMP\vetro-ffmpeg\ffmpeg-8.1.4.tar.xz $env:TEMP\vetro-ffmpeg\SHA256SUMS`
+4. `gh release create ffmpeg-8.1.4-1 --repo FerdinandoConte/vetro --prerelease --title "FFmpeg 8.1.4 per Vetro (build 1)" --notes "FFmpeg LGPL costruito da tools/ffmpeg/build.sh (ADR-0020), con il suo codice sorgente." $env:TEMP\vetro-ffmpeg\vetro-ffmpeg-8.1.4-1-win64.zip $env:TEMP\vetro-ffmpeg\ffmpeg-8.1.4.tar.xz $env:TEMP\vetro-ffmpeg\SHA256SUMS`
 Il codice sorgente va nella stessa release del file: lo chiede la licenza di FFmpeg. Prima di questo passo non si può fare nessuna release di Vetro. Quando hai finito, scrivi `fatto`.
 
 ---

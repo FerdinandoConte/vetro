@@ -608,7 +608,7 @@ async fn frames_older_than_the_newest_are_ignored() {
     let mut frag = Fragmenter::new();
     send(&h, &mut frag, 100, 0);
     expect_frames(&mut run, [100]).await;
-    // 90 frames older than the newest: late, however far back (ADR-0018), never a restart.
+    // 90 frames older than the newest: late, however far back (ADR-0019), never a restart.
     send(&h, &mut frag, 10, 0);
     send(&h, &mut frag, 11, 0);
     send(&h, &mut frag, 101, 0);

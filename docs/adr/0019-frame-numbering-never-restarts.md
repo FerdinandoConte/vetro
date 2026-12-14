@@ -1,4 +1,4 @@
-# ADR-0018: Frame numbering never restarts within a stream; the client does not detect restarts
+# ADR-0019: Frame numbering never restarts within a stream; the client does not detect restarts
 
 Status: Accepted · 2026-12-14 · Replaces the M1-2 "numbering restart" safety net (PR #32, design note 6a; not an ADR)
 

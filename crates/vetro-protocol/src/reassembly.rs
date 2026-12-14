@@ -10,7 +10,7 @@
 //! `KeyframeRequest`.
 //!
 //! The host numbers frames +1 per frame for the whole stream, also across encoder resets, and a
-//! new stream gets a new reassembler (ADR-0018). So a fragment of a frame older than the newest
+//! new stream gets a new reassembler (ADR-0019). So a fragment of a frame older than the newest
 //! finished one, however much older, is late and ignored: the numbering never restarts.
 //!
 //! Allocation: slot buffers and the Reed–Solomon work space grow to their high-water mark during
@@ -249,7 +249,7 @@ impl Reassembler {
                 {
                     return Err(ReassemblyError::TooLarge);
                 }
-                // Late (ADR-0018): the frame already left, or was skipped.
+                // Late (ADR-0019): the frame already left, or was skipped.
                 if self
                     .last_finished
                     .is_some_and(|l| !is_newer(header.frame_id, l))
@@ -526,7 +526,7 @@ mod tests {
         assert_eq!(r.lost_frames(), 0);
     }
 
-    /// #80: 1000 done, 1001 in flight, then a whole frame 0 (a numbering restart, which ADR-0018
+    /// #80: 1000 done, 1001 in flight, then a whole frame 0 (a numbering restart, which ADR-0019
     /// rules out). Before, 0 counted as a restart and a late fragment of 1001 later as a second
     /// one, with ~1000 frames lost. Now 0 is late and 1001 completes.
     #[test]
@@ -918,7 +918,7 @@ mod adversarial {
 
     /// The client stalls (#77) across a Wi-Fi outage: its backlog holds 1001..=1010, then
     /// 1111..=1200 (100 frames lost on the air). Drained at once, then live. (The reviewer's
-    /// version had a numbering restart before the backlog, which ADR-0018 rules out.)
+    /// version had a numbering restart before the backlog, which ADR-0019 rules out.)
     #[test]
     fn a_backlog_with_a_gap_is_delivered() {
         let mut r = Reassembler::new(cfg());

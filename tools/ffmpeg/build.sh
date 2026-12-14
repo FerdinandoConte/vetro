@@ -77,6 +77,9 @@ cp -r "$amf_inc" "$W/prefix/include/AMF"
 
 # oneVPL dispatcher (MIT), static: finds the Intel runtime at run time. It is C++, so libc++ and
 # libunwind (LLVM, static) come with it; the closure check below lists them.
+# The only source change: its pre-2005 MSVC shim (`_MSC_VER < 1400`) is also true on MinGW, where _MSC_VER is undefined, and
+# breaks <windows.h>.
+sed -i 's/^#if _MSC_VER < 1400$/#if defined(_MSC_VER) \&\& _MSC_VER < 1400/' "$W/src/libvpl/libvpl/src/windows/mfx_dispatcher_defs.h"
 cmake -S "$W/src/libvpl" -B "$W/build-vpl" -G "Unix Makefiles" \
 	-DCMAKE_SYSTEM_NAME=Windows -DCMAKE_SYSTEM_PROCESSOR=x86_64 \
 	-DCMAKE_C_COMPILER=x86_64-w64-mingw32-clang -DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-clang++ \

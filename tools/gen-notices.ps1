@@ -109,6 +109,12 @@ $ffVersion = [regex]::Match($info, '(?m)^version:\s*(\S+)').Groups[1].Value
 $ffConf = [regex]::Match($info, '(?m)^configuration:\s*(.*)$').Groups[1].Value.Trim()
 $ffSource = [regex]::Match($info, '(?m)^\s*(ffmpeg-[0-9.]+\.tar\.xz)\|(\S+)\|([0-9a-f]{64})$')
 if (-not $ffVersion -or -not $ffConf -or -not $ffSource.Success) { throw "BUILDINFO.txt lacks the version, configure line or FFmpeg source pin." }
+# The other source archives published next to the zip (tools/ffmpeg/build.sh), with their pins.
+$others = foreach ($n in 'libvpl.tar.gz', 'nv-codec-headers.tar.gz', 'amf-headers.tar.gz') {
+    $m = [regex]::Match($info, '(?m)^\s*' + [regex]::Escape($n) + '\|(\S+)\|([0-9a-f]{64})$')
+    if (-not $m.Success) { throw "BUILDINFO.txt lacks the pin of $n." }
+    "``$n`` (SHA-256 ``$($m.Groups[2].Value)``, also at <$($m.Groups[1].Value)>)"
+}
 if ($ffConf -match '--enable-(gpl|nonfree)\b') { throw 'This FFmpeg build is GPL or nonfree: not shippable under ADR-0014.' }
 
 # Fails on anything linked that the table does not cover, on GPL code, and on stray library strings in the DLLs.
@@ -134,7 +140,9 @@ avutil 60, avcodec 62) by putting your DLLs in the same folder.
 
 The complete corresponding source of these libraries is offered from the same place as the libraries: the GitHub release
 ``$ffRelease`` of the Vetro repository, <$repo/releases/tag/$ffRelease>, holds the FFmpeg source archive ``$($ffSource.Groups[1].Value)``
-(SHA-256 ``$($ffSource.Groups[3].Value)``, also at <$($ffSource.Groups[2].Value)>) next to the binary build. The scripts that control
+(SHA-256 ``$($ffSource.Groups[3].Value)``, also at <$($ffSource.Groups[2].Value)>) next to the binary build, together with the source
+archives of the other code compiled into the DLLs: the Intel VPL dispatcher $($others[0]), to which the build applies a one-line
+change written in ``tools/ffmpeg/build.sh``; nv-codec-headers $($others[1]); and the AMF headers $($others[2]). The scripts that control
 its compilation are ``tools/ffmpeg/build.sh`` in the Vetro repository at the commit of this installer, <$repo>; every other
 input of the build is listed there with its version and SHA-256. Questions or a copy on request: open an issue at <$repo/issues>.
 

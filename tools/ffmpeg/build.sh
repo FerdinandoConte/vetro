@@ -14,7 +14,10 @@
 #   vetro-ffmpeg-<version>-<rev>-win64.zip  bin/ (the two DLLs), licenses/<component>.txt,
 #                                           BUILDINFO.txt (sources, configure line, imports),
 #                                           closure.txt (every object and archive member linked)
-#   ffmpeg-<version>.tar.xz                 the FFmpeg source it was built from (LGPL-2.1 section 4)
+#   ffmpeg-<version>.tar.xz, libvpl.tar.gz, nv-codec-headers.tar.gz, amf-headers.tar.gz
+#                                           the source archives, exactly as pinned, of FFmpeg, the oneVPL
+#                                           dispatcher (patched by one line below) and the two header SDKs
+#   SHA256SUMS                              of all of the above (LGPL-2.1 section 4: source next to the binary)
 # Needs: bash, curl, make, cmake, pkg-config, python3. Nothing is installed; runs as any user.
 # Usage: tools/ffmpeg/build.sh <out-dir>
 set -euo pipefail
@@ -165,6 +168,8 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_STORED) as z:
         with open(os.path.join(root, rel), "rb") as fh:
             z.writestr(info, fh.read())
 PY
-cp "$W/dl/ffmpeg-$FFMPEG_VERSION.tar.xz" "$OUT/"
-(cd "$OUT" && sha256sum "$NAME.zip" "ffmpeg-$FFMPEG_VERSION.tar.xz" | tee SHA256SUMS)
+# The source of everything compiled into the DLLs that is not the toolchain's, published next to the zip.
+SOURCES="ffmpeg-$FFMPEG_VERSION.tar.xz libvpl.tar.gz nv-codec-headers.tar.gz amf-headers.tar.gz"
+for f in $SOURCES; do cp "$W/dl/$f" "$OUT/"; done
+(cd "$OUT" && sha256sum "$NAME.zip" $SOURCES | tee SHA256SUMS)
 ls -l "$W/stage/bin"

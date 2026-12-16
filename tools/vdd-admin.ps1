@@ -295,7 +295,7 @@ function Invoke-SelfTest {
     function Throws($What, [scriptblock]$Do, $Like) {
         $msg = ''
         try { & $Do | Out-Null } catch { $msg = "$_" }
-        Ok $What ($msg -like $Like)
+        Ok $What ($msg -and $msg -like $Like)
     }
     $dir = Join-Path ([IO.Path]::GetTempPath()) ('vdd-admin-' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $dir | Out-Null

@@ -23,7 +23,7 @@ The engine must run unprivileged (ARCHITECTURE §5.5).
 - A tablet with another resolution needs one administrator step before its first session.
 - Any local program can still crash the driver host through the driver's own pipe. We cannot fix that from outside; it can end a session, not raise privileges as far as the source shows.
 - Upstream PR 533 (zero monitors, attach and detach commands; open) would allow a real unplug. It would fit behind the `VirtualDisplay` trait.
-- **Limit:** a missing driver or a mode that is not offered closes the session with code 4 (host error), the same as an encoder that failed. The tablet therefore retries 5 times (about 15 s) although it cannot succeed, and can only say "PC error". The reason is in the engine's log and, through the IPC `Status.problem`, in the tray window. Telling the tablet needs a new close code, a protocol change left to its own issue.
+- **Limit:** a missing driver or a mode that is not offered closes the session with code 4 (host error), the same as an encoder that failed. The tablet therefore retries 5 times (about 15 s) although it cannot succeed, and can only say "PC error". The reason is in the engine's log and, through the IPC `Status.problem`, in the tray window. Telling the tablet needs a new close code, a protocol change: [issue 88](https://github.com/FerdinandoConte/vetro/issues/88).
 - To be confirmed by the live run of M1-8 before this is accepted: that Windows takes the exact mode, the times, and that the starting layout comes back.
 
 ## Alternatives

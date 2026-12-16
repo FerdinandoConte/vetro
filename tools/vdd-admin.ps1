@@ -397,12 +397,17 @@ function Invoke-SelfTest {
         $write = [Security.AccessControl.FileSystemRights]'Write, Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership'
         $writers = @($rules | Where-Object { $_.FileSystemRights -band $write } | ForEach-Object { $_.IdentityReference.Value } | Sort-Object)
         Ok 'only SYSTEM and Administrators can change the folder' (($writers -join ' ') -eq 'S-1-5-18 S-1-5-32-544')
-        $script:LockedDacl = "$LockedDacl(A;OICI;FA;;;$me)"
         $conf = Join-Path $dir 'conf'; $inner = Join-Path $conf $Settings
+        if ($admin) {
+            # CI runs as administrator: the real owner and ACL, still in the temporary folder.
+            Ok 'as administrator: the folder is made with the real ACL' ((Protect-Folder $conf @('2960x1848@60')) -and (Test-Locked $conf))
+            Ok 'as administrator: and undone' ((Restore-Folder $conf) -and -not (Test-Path -LiteralPath $conf))
+        }
+        $script:LockedDacl = "$LockedDacl(A;OICI;FA;;;$me)"
         New-Item -ItemType Directory -Path $conf | Out-Null
         [IO.File]::WriteAllText($inner, $m0)
         Ok 'a normal folder is not locked' (-not (Test-Locked $conf))
-        [IO.Directory]::SetAccessControl($conf, (& { $a = New-Object Security.AccessControl.DirectorySecurity; $a.SetSecurityDescriptorSddlForm($LockedDacl, 'Access'); $a }))
+        [IO.Directory]::SetAccessControl($conf, (& { $a = New-Object Security.AccessControl.DirectorySecurity; $a.SetSecurityDescriptorSddlForm("O:$me$LockedDacl", 'Access, Owner'); $a }))
         Ok 'nor is one with the right ACL and another owner' (-not (Test-Locked $conf))
         $script:AdminOwner = $me
         Ok 'the owner was the only difference' (Test-Locked $conf)
@@ -470,6 +475,7 @@ function Invoke-SelfTest {
 
 # ---- main ----
 
+$admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if ($SelfTest) { Invoke-SelfTest; exit 0 }
 if ($VerifyBundle) {
     Test-Bundle $VerifyBundle
@@ -478,7 +484,6 @@ if ($VerifyBundle) {
 }
 
 $plan = $PSCmdlet.ParameterSetName -eq 'Plan'
-$admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $plan -and -not $admin) { throw 'Run this from an administrator PowerShell. Nothing changed.' }
 $file = Join-Path $ConfDir $Settings
 

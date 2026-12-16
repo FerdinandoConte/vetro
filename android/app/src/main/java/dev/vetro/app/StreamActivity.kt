@@ -138,7 +138,6 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun hideSystemBars() {
-        if (window.peekDecorView() == null) return // no content view yet (e.g. focus event after bad extras)
         window.insetsController?.let {
             it.hide(WindowInsets.Type.systemBars())
             it.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE

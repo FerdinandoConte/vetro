@@ -228,7 +228,7 @@ Servono solo sul **tuo** tablet, per lo sviluppo. Chi userà Vetro non dovrà fa
 
 ## 14 bis. Provare l'app sul tablet (tappa M1-6)
 
-Questo è il controllo fisico della tappa M1-6: collegare il tablet al motore. Serve il tablet con il debug USB attivo (sezione 14), il cavo USB per installare l'app e il Wi-Fi di casa, **lo stesso** per PC e tablet. Il PC deve avere il Wi-Fi impostato come **Privata** (sezione 13).
+Questo è il controllo fisico della tappa M1-6: collegare il tablet al motore. Serve il tablet con il debug USB attivo (sezione 14), il cavo USB per installare l'app e il Wi-Fi di casa, **lo stesso** per PC e tablet. Il PC deve avere il Wi-Fi impostato come **Privata** (sezione 13). Per `gpu-bars` serve anche FFmpeg, già scaricato (sezione 13, "Scaricare FFmpeg").
 
 **Cosa aspettarti:** il motore manda un disegno di prova, non il desktop (il desktop arriva con la M1-9). Con `--test-pattern gpu-bars` vedi **barre colorate che si muovono**. In alto a sinistra compare **Streaming** e il tablet resta a **120 Hz**. Se compare "Connection failed", scrivi a Claude cosa hai visto.
 
@@ -249,6 +249,7 @@ Questo è il controllo fisico della tappa M1-6: collegare il tablet al motore. S
      Sul tablet si apre Vetro con il codice già nel campo.
    - **A mano:** apri Vetro sul tablet, premi **Pair a new PC** e scrivi la riga nel campo.
    Se hai un QR di quella riga (anche non fatto dalla finestra Vetro), basta inquadrarlo con la camera (la prima volta Android chiede il permesso **Fotocamera**). Il QR va fatto solo con un programma che funziona senza internet, **mai** con un sito: il codice è un segreto.
+   Prima di premere Pair tieni il tablet in orizzontale; se Vetro si apre in una finestra (modalità desktop di Samsung), ingrandiscila a schermo intero.
 6. **Sul tablet premi Pair.** Sullo schermo intero compare "Connecting...", poi **Streaming**, e sotto `panel 120 Hz, vsync 120/s`. Nel terminale del motore compare `session with ... (newly paired)`.
 7. **Scrivi a Claude cosa hai visto**: le due righe del tablet (testo e Hz) e se il PC ha scritto `newly paired`. Se compare **Not paired**, il codice era scaduto o già usato: riavvia il motore (punto 3) e riprova dal punto 4. Se compare **PC error: reconnecting...**, il PC ha avuto un problema con il video e il tablet si sta ricollegando da solo: aspetta qualche secondo. Se compare **PC error** senza "reconnecting", il PC non riesce più a codificare il video nemmeno dopo vari tentativi: torna indietro e riconnetti; se succede di nuovo, dillo a Claude. Per uscire dallo schermo intero usa il gesto "indietro". Tre dita insieme sullo schermo mostrano o nascondono la scritta.
 8. **Controlla l'elenco dei PC (ricerca automatica):** apri la schermata iniziale di Vetro con il motore acceso. Entro 8 secondi sotto **PCs on this Wi-Fi** deve comparire il tuo PC e, se è già abbinato, **Connect** deve avviare lo stream. Poi imposta la rete del PC su **Pubblica** (sezione 13) e riapri l'app: non deve trovare nulla e compare l'avviso **No PC found**. Rimetti la rete su **Privata** quando hai finito. Scrivi a Claude cosa hai visto.

@@ -48,7 +48,14 @@ async fn run(mut cfg: config::Config) -> Result<(), String> {
         .map_err(|e| format!("{}: {e} (is another vetro-engine running?)", cfg.pipe))?;
     let engine = Engine::bind(&cfg, &identity).map_err(|e| e.to_string())?;
     #[cfg(windows)]
+    let mut _display_lock = None; // held until the engine has stopped
+    #[cfg(windows)]
     let engine = if cfg.vdd {
+        _display_lock = Some(
+            vetro_display::vdd::DisplayLock::take()
+                .map_err(|e| e.to_string())?
+                .ok_or("another program is using the virtual monitor (vdd_spike?)")?,
+        );
         let vdd = vetro_display::vdd::Vdd::detect().map_err(|e| e.to_string())?;
         engine.with_display(Box::new(vdd))
     } else {
@@ -70,14 +77,30 @@ async fn run(mut cfg: config::Config) -> Result<(), String> {
             .and_then(|()| out.flush())
             .map_err(|e| e.to_string())?;
     }
-    engine
-        .run(async {
-            // Without a console there is no Ctrl-C: run until killed.
-            // shortcut: the tray has no stop method yet; it ends the process (tray half of M1-12).
-            if tokio::signal::ctrl_c().await.is_err() {
-                std::future::pending::<()>().await;
+    engine.run(stop_signal()).await.map_err(|e| e.to_string())
+}
+
+/// Ctrl+C, or the console window closed. Without a console: run until killed.
+/// shortcut: the tray has no stop method yet; it ends the process (tray half of M1-12). Windows
+/// ends a process that uses windows or displays at logoff without telling it here, so the logoff
+/// and shutdown events are only a chance; the marker file covers every other end.
+async fn stop_signal() {
+    #[cfg(windows)]
+    {
+        use tokio::signal::windows::{ctrl_close, ctrl_logoff, ctrl_shutdown};
+        if let (Ok(mut close), Ok(mut logoff), Ok(mut shutdown)) =
+            (ctrl_close(), ctrl_logoff(), ctrl_shutdown())
+        {
+            tokio::select! {
+                Ok(()) = tokio::signal::ctrl_c() => {}
+                _ = close.recv() => {}
+                _ = logoff.recv() => {}
+                _ = shutdown.recv() => {}
             }
-        })
-        .await
-        .map_err(|e| e.to_string())
+            return;
+        }
+    }
+    if tokio::signal::ctrl_c().await.is_err() {
+        std::future::pending::<()>().await;
+    }
 }

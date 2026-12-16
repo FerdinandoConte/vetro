@@ -20,6 +20,8 @@ struct State {
     /// Bumped by every session that takes the monitor and by [`Display::remove_now`], so the
     /// removal timer of an earlier session does nothing.
     holder: u64,
+    /// The last failed removal, so that each retry does not log the same line.
+    failure: Option<Error>,
     /// A `create` worked and is not undone yet. Without it the monitor is not ours to touch.
     held: bool,
     /// This file exists while the engine has turned on a monitor that was off, so that after a
@@ -38,6 +40,7 @@ impl Display {
         let state = Arc::new(Mutex::new(State {
             vdd,
             holder: 0,
+            failure: None,
             held: false,
             marker,
         }));
@@ -82,7 +85,16 @@ impl Display {
                     "the last engine did not stop cleanly: removing its virtual monitor"
                 ));
                 state.held = true;
-                state.remove();
+                if !state.remove() {
+                    // As after a session: a lease that ends now keeps trying.
+                    state.holder += 1;
+                    let lease = Lease {
+                        display: self.clone(),
+                        holder: state.holder,
+                    };
+                    drop(state);
+                    drop(lease);
+                }
             }
             (Ok(true), false) => log(format_args!(
                 "the virtual monitor is already on, not by Vetro: left as it is"
@@ -99,12 +111,12 @@ impl Display {
         state.remove();
     }
 
-    /// Removes the monitor unless another session took it since.
-    fn expire(&self, holder: u64) {
+    /// Removes the monitor unless another session took it since. `false`: it is still there and
+    /// nobody else will remove it, so try again later (with the lid closed it can be the only
+    /// screen, and then it has to stay).
+    fn expire(&self, holder: u64) -> bool {
         let mut state = self.lock();
-        if state.holder == holder {
-            state.remove();
-        }
+        state.holder != holder || state.remove()
     }
 }
 
@@ -123,17 +135,25 @@ impl State {
         created
     }
 
-    fn remove(&mut self) {
+    /// `false`: the monitor is still there.
+    fn remove(&mut self) -> bool {
         if !self.held {
-            return;
+            return true;
         }
         match self.vdd.remove() {
             Ok(()) => {
                 self.held = false;
+                self.failure = None;
                 self.unmark();
             }
-            Err(e) => log(format_args!("virtual monitor not removed: {e}")),
+            Err(e) => {
+                if self.failure.as_ref() != Some(&e) {
+                    log(format_args!("virtual monitor not removed yet: {e}"));
+                }
+                self.failure = Some(e);
+            }
         }
+        !self.held
     }
 
     fn mark(&self) -> Result<(), Error> {
@@ -161,8 +181,12 @@ impl Drop for Lease {
         let timer = std::thread::Builder::new()
             .name("vdd-grace".into())
             .spawn(move || {
-                std::thread::sleep(display.grace);
-                display.expire(holder);
+                loop {
+                    std::thread::sleep(display.grace);
+                    if display.expire(holder) {
+                        break;
+                    }
+                }
             });
         if timer.is_err() {
             self.display.expire(holder);
@@ -189,6 +213,8 @@ mod tests {
         calls: Arc<Mutex<Vec<String>>>,
         fail: Arc<Mutex<bool>>,
         on: Arc<Mutex<bool>>,
+        /// How many removals fail, as with the lid closed.
+        stuck: Arc<Mutex<u32>>,
     }
 
     impl VirtualDisplay for Fake {
@@ -209,6 +235,11 @@ mod tests {
         }
 
         fn remove(&mut self) -> Result<(), Error> {
+            let mut stuck = self.stuck.lock().unwrap();
+            if *stuck > 0 {
+                *stuck -= 1;
+                return Err(Error::OnlyDisplay);
+            }
             self.calls.lock().unwrap().push("remove".into());
             *self.on.lock().unwrap() = false;
             Ok(())
@@ -310,6 +341,38 @@ mod tests {
         File::create(&marker).unwrap();
         d.recover();
         assert_eq!(fake.calls().len(), 1);
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn a_removal_that_fails_is_tried_again_until_it_works_or_a_session_comes() {
+        let (fake, d, marker) = marked("retry");
+        drop(d.acquire(mode(120)).unwrap());
+        *fake.stuck.lock().unwrap() = 2;
+        std::thread::sleep(GRACE * 5);
+        assert_eq!(fake.calls(), ["2960x1848@120", "remove"]);
+        assert!(!marker.exists());
+
+        // The lid is still closed when the tablet comes back: the timer lets go.
+        drop(d.acquire(mode(120)).unwrap());
+        *fake.stuck.lock().unwrap() = 1;
+        std::thread::sleep(GRACE * 3 / 2);
+        assert!(marker.exists(), "still on, still ours");
+        let _held = d.acquire(mode(120)).unwrap();
+        std::thread::sleep(GRACE * 2);
+        assert_eq!(fake.calls().last().unwrap(), "2960x1848@120");
+    }
+
+    #[test]
+    fn a_failed_recovery_is_tried_again() {
+        let (fake, d, marker) = marked("recover-retry");
+        *fake.on.lock().unwrap() = true;
+        *fake.stuck.lock().unwrap() = 1;
+        File::create(&marker).unwrap();
+        d.recover();
+        assert!(fake.calls().is_empty());
+        std::thread::sleep(GRACE * 2);
+        assert_eq!(fake.calls(), ["remove"]);
         assert!(!marker.exists());
     }
 

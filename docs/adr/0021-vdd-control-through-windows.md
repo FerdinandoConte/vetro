@@ -15,8 +15,10 @@ The engine must run unprivileged (ARCHITECTURE §5.5).
 - The engine never uses the driver's pipe and never writes its settings file.
 - **Nothing is saved in Windows' display database** (`SDC_SAVE_TO_DATABASE` is not used). Windows remembers a mode per monitor for each combination of screens, and those are the owner's. Taking the monitor off lets Windows use the remembered modes of the other monitors (`SDC_TOPOLOGY_SUPPLIED`). Copying the active modes would be wrong: while the virtual monitor duplicates the panel, the panel runs in a mode both can show.
 - **The engine only removes what it turned on.** It writes a marker file (`%LOCALAPPDATA%\Vetro\virtual-monitor-on`) before it turns on a monitor that was off, and deletes it after the removal. At start it removes the monitor only if the marker is there. A monitor that was already on (extended, or a duplicate) when a session starts is used for the session and put back as it was after it; it gets no marker, so after a crash it stays on.
+- **One program at a time changes the displays** (a named object per logon session, `DisplayLock`): the engine holds it while it runs with the virtual monitor, the spike tool for each run.
+- A removal that fails is tried again every 10 s until it works or a session takes the monitor. With the laptop's lid closed the virtual monitor can be the only screen, and then it has to stay.
 - The modes the driver offers are set by the owner-run `tools/vdd-admin.ps1`. A client mode that is not among them is refused with a message that names the command to run.
-- The same script restricts `C:\VirtualDisplayDriver`: full access for Administrators and SYSTEM, read for Users and LOCAL SERVICE. The engine's user gets no write access, because the engine does not need it.
+- The same script replaces `C:\VirtualDisplayDriver` with a new folder owned by Administrators: full access for Administrators and SYSTEM, read for Users and LOCAL SERVICE. The earlier folder moves inside it unchanged, and `-Undo` moves it back. The script never changes the ACL or owner of something that already exists, because any program could have planted a link there. The engine's user gets no write access, because the engine does not need it.
 
 ## Consequences
 - Between sessions Windows still lists a disconnected display. Win+P or Display settings can turn it on by hand, and the engine leaves it on then.
@@ -24,6 +26,8 @@ The engine must run unprivileged (ARCHITECTURE §5.5).
 - Any local program can still crash the driver host through the driver's own pipe. We cannot fix that from outside; it can end a session, not raise privileges as far as the source shows.
 - Upstream PR 533 (zero monitors, attach and detach commands; open) would allow a real unplug. It would fit behind the `VirtualDisplay` trait.
 - **Limit:** a missing driver or a mode that is not offered closes the session with code 4 (host error), the same as an encoder that failed. The tablet therefore retries 5 times (about 15 s) although it cannot succeed, and can only say "PC error". The reason is in the engine's log and, through the IPC `Status.problem`, in the tray window. Telling the tablet needs a new close code, a protocol change: [issue 88](https://github.com/FerdinandoConte/vetro/issues/88).
+- **Limit:** a paired tablet that keeps reconnecting with alternating modes makes the screens flicker. Not bounded: changes never overlap, there is one session at a time, and unpairing the tablet stops it.
+- **Limit:** a killed engine (Task Manager, logoff, the tray ending it, an uninstall) cannot remove the monitor. The next engine start does. After an uninstall there is none: Win+P, "PC screen only" does it by hand.
 - To be confirmed by the live run of M1-8 before this is accepted: that Windows takes the exact mode, the times, and that the starting layout comes back.
 
 ## Alternatives

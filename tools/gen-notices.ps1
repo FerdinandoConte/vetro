@@ -1,6 +1,7 @@
 <#
 .SYNOPSIS
-  Writes the installer's THIRD-PARTY-NOTICES.md: the VDD notice, the licence text of every Rust crate that ships in Vetro.exe or vetro-engine.exe, and the FFmpeg notices (exact build, source directions, external libraries and their licences).
+  Writes the installer's THIRD-PARTY-NOTICES.md: the VDD notice, the licence text of every Rust crate that ships in Vetro.exe or
+  vetro-engine.exe, and the FFmpeg notices (exact build, source directions, every component linked into the FFmpeg DLLs with its licence).
 
 .DESCRIPTION
   - Crates: `cargo metadata --locked` for the Windows target, walked from vetro-engine and vetro-tray over normal
@@ -8,13 +9,11 @@
     source (LICENSE*, COPYING*, UNLICENSE*, NOTICE*) are embedded; crates with identical texts share one copy.
     A crate with no licence file is listed with its SPDX expression and repository (a warning is printed).
   - The VDD section comes from installer/notices-header.md.
-  - The FFmpeg sections are built from the pinned build (tag and file name read from tools/fetch-ffmpeg.ps1, the configure line from
-    `ffmpeg.exe -version`, the same executable fetch-ffmpeg.ps1 already runs): where to get the exact source (written offer, LGPLv3
-    through GPLv3 section 6(d)), every external library enabled in that configure line with its licence (table
-    installer/ffmpeg-libs.json, texts in installer/licenses/ from tools/fetch-dep-licenses.ps1), the GPLv3 text and FFmpeg's own LGPLv3 text.
-    The script stops if the configure line has --enable-gpl or --enable-nonfree, or enables a library the table does not know
-    (a pin bump then forces a review of the table), or enables a library flagged "gpl": true in the table (GPL-only code cannot
-    be combined with the LGPLv3 FFmpeg in something we distribute) unless -AllowGplDeps is given.
+  - The FFmpeg sections come from the installed pinned build (third_party/ffmpeg, tools/fetch-ffmpeg.ps1): its BUILDINFO.txt
+    (version, configure line, pinned sources), the closure and GPL gate tools/ffmpeg/check-closure.ps1 (every object and
+    archive member linked into the DLLs must be covered by installer/ffmpeg-libs.json, nothing GPL, no stray library strings in
+    the DLLs), and the licence texts the build copied from its own pinned sources (licenses/<component>.txt).
+    The script stops if the configure line has --enable-gpl or --enable-nonfree, or if the gate fails.
   - A missing file stops the script (tools/fetch-ffmpeg.ps1 must have run).
   - Needs the crate sources in the cargo registry (cargo downloads them if absent). No administrator rights, nothing installed.
 
@@ -22,26 +21,18 @@
   powershell -NoProfile -ExecutionPolicy Bypass -File tools\gen-notices.ps1
 #>
 [CmdletBinding()]
-param(
-    [string]$Out = '',
-    # Lets the build go on although a library flagged "gpl" in installer/ffmpeg-libs.json is in the FFmpeg build.
-    # For CI/PR builds only; a release must not pass it (tools/build-installer.ps1 passes it when there is no -Version).
-    [switch]$AllowGplDeps
-)
+param([string]$Out = '')
 
 $ErrorActionPreference = 'Stop'
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 if (-not $Out) { $Out = Join-Path $RepoRoot 'target\installer\THIRD-PARTY-NOTICES.md' }
 $Header   = Join-Path $RepoRoot 'installer\notices-header.md'
 $FfmpegDir = Join-Path $RepoRoot 'third_party\ffmpeg'
-$FfmpegLicense = Join-Path $FfmpegDir 'LICENSE.txt'
-$FfmpegExe = Join-Path $FfmpegDir 'bin\ffmpeg.exe'
+$BuildInfo = Join-Path $FfmpegDir 'BUILDINFO.txt'
 $LibsJson = Join-Path $RepoRoot 'installer\ffmpeg-libs.json'
-$LicDir = Join-Path $RepoRoot 'installer\licenses'
-foreach ($f in $Header, $FfmpegLicense, $FfmpegExe, $LibsJson, (Join-Path $LicDir 'GPL-3.0.txt')) {
-    if (-not (Test-Path $f)) { throw "Missing $f (run tools\fetch-ffmpeg.ps1 first for FFmpeg's licence)." }
+foreach ($f in $Header, $BuildInfo, $LibsJson) {
+    if (-not (Test-Path $f)) { throw "Missing $f (run tools\fetch-ffmpeg.ps1 first for the FFmpeg build)." }
 }
-
 Push-Location $RepoRoot
 try {
     $json = (& cargo metadata --format-version 1 --locked --filter-platform x86_64-pc-windows-msvc | Out-String)
@@ -103,7 +94,7 @@ if ($noFile.Count -gt 0) {
     [void]$sb.Append("`n### Crates without a packaged licence file`n`nLicence as declared in the crate's manifest; the text is in its repository.`n`n" + ($noFile -join "`n") + "`n")
 }
 
-# ---- FFmpeg: exact build, source directions, external libraries ----
+# ---- FFmpeg: exact build, source directions, every linked component ----
 function Get-Pin([string]$Name) {
     $m = [regex]::Match([IO.File]::ReadAllText((Join-Path $RepoRoot 'tools\fetch-ffmpeg.ps1')), ('(?m)^\$' + $Name + "\s*=\s*'([^']+)'"))
     if (-not $m.Success) { throw "Pin `$$Name not found in tools\fetch-ffmpeg.ps1" }
@@ -111,94 +102,73 @@ function Get-Pin([string]$Name) {
 }
 function Read-Text([string]$Path) { ([IO.File]::ReadAllText($Path) -replace "`r`n", "`n").Trim() }
 
-$ffTag = Get-Pin 'Tag'
+$ffRelease = Get-Pin 'Release'
 $ffAsset = Get-Pin 'Asset'
-$ffCommit = [regex]::Match($ffAsset, '-g([0-9a-f]{7,})-').Groups[1].Value
-if (-not $ffCommit) { throw "No FFmpeg commit in the asset name $ffAsset" }
-$verOut = (& $FfmpegExe -hide_banner -version | Out-String)
-if ($LASTEXITCODE -ne 0) { throw 'ffmpeg -version failed' }
-$ffVersion = ($verOut -split "`n")[0].Trim()
-$ffConf = [regex]::Match($verOut, '(?m)^configuration:\s*(.*)$').Groups[1].Value.Trim()
-if (-not $ffConf) { throw 'No configuration line in ffmpeg -version' }
+$info = Read-Text $BuildInfo
+$ffVersion = [regex]::Match($info, '(?m)^version:\s*(\S+)').Groups[1].Value
+$ffConf = [regex]::Match($info, '(?m)^configuration:\s*(.*)$').Groups[1].Value.Trim()
+$ffSource = [regex]::Match($info, '(?m)^\s*(ffmpeg-[0-9.]+\.tar\.xz)\|(\S+)\|([0-9a-f]{64})$')
+if (-not $ffVersion -or -not $ffConf -or -not $ffSource.Success) { throw "BUILDINFO.txt lacks the version, configure line or FFmpeg source pin." }
+# The other source archives published next to the zip (tools/ffmpeg/build.sh), with their pins.
+$others = foreach ($n in 'libvpl.tar.gz', 'nv-codec-headers.tar.gz', 'amf-headers.tar.gz') {
+    $m = [regex]::Match($info, '(?m)^\s*' + [regex]::Escape($n) + '\|(\S+)\|([0-9a-f]{64})$')
+    if (-not $m.Success) { throw "BUILDINFO.txt lacks the pin of $n." }
+    "``$n`` (SHA-256 ``$($m.Groups[2].Value)``, also at <$($m.Groups[1].Value)>)"
+}
 if ($ffConf -match '--enable-(gpl|nonfree)\b') { throw 'This FFmpeg build is GPL or nonfree: not shippable under ADR-0014.' }
 
+# Fails on anything linked that the table does not cover, on GPL code, and on stray library strings in the DLLs.
+$components = @(& (Join-Path $RepoRoot 'tools\ffmpeg\check-closure.ps1') -Dir $FfmpegDir)
 $libs = Get-Content -Raw $LibsJson | ConvertFrom-Json
-$notLibs = 'version3', 'shared', 'pthreads', 'cuda-llvm', 'schannel'   # build options, Windows' own TLS
-$enabled = @([regex]::Matches($ffConf, '--enable-([A-Za-z0-9_-]+)') | ForEach-Object { $_.Groups[1].Value } | Where-Object { $_ -notin $notLibs } | Sort-Object -Unique)
-$unknown = @($enabled | Where-Object { -not $libs.PSObject.Properties[$_] })
-if ($unknown) { throw "Libraries enabled in the FFmpeg build but missing from installer/ffmpeg-libs.json: $($unknown -join ', ')" }
-$gplLibs = @($enabled | Where-Object { $libs.$_.gpl })
-if ($gplLibs) {
-    $msg = "GPL-only code in the FFmpeg build ($($gplLibs -join ', ')): not shippable under ADR-0014 (see issue #67, minimal LGPL FFmpeg build)."
-    if ($AllowGplDeps) { Write-Warning "$msg Allowed for this non-release build (-AllowGplDeps)." } else { throw "$msg A release build must not contain it." }
-}
+$repo = 'https://github.com/FerdinandoConte/vetro'
 
 $ff = New-Object System.Text.StringBuilder
 [void]$ff.Append(@"
 
-## FFmpeg (LGPL-3.0-or-later build)
+## FFmpeg (LGPL-2.1-or-later)
 
-``avutil-60.dll``, ``avcodec-62.dll`` and ``swresample-6.dll`` in the install folder are unmodified FFmpeg libraries, taken from this
-build (pinned, with its SHA-256, in ``tools/fetch-ffmpeg.ps1``):
-
-- **$ffVersion**
-- file: ``$ffAsset`` from the FFmpeg-Builds release ``$ffTag``
-- configured with ``--enable-version3`` and without ``--enable-gpl`` or ``--enable-nonfree`` (so FFmpeg itself is LGPL-3.0-or-later)
+``avutil-60.dll`` and ``avcodec-62.dll`` in the install folder are FFmpeg $ffVersion, built by the Vetro project from the unmodified
+FFmpeg source with the recipe ``tools/ffmpeg/build.sh`` (file ``$ffAsset``, pinned with its SHA-256 in ``tools/fetch-ffmpeg.ps1``).
+FFmpeg is configured without ``--enable-gpl``, ``--enable-nonfree`` and ``--enable-version3``, so these libraries are under the
+GNU Lesser General Public License, version 2.1 or later. They contain only the hardware video encoders Vetro uses and FFmpeg's
+own HEVC decoder.
 
 Vetro loads these DLLs at run time as separate files; you can replace them with another compatible FFmpeg build (same major versions:
-avutil 60, avcodec 62, swresample 6) by putting your DLLs in the same folder.
+avutil 60, avcodec 62) by putting your DLLs in the same folder.
 
-### Source code (written offer)
+### Source code
 
-As required by the LGPL-3.0 (through GPL-3.0 section 6(d)), the Corresponding Source of these libraries is available from the places
-below, for as long as this version of Vetro is distributed and at least three years after. These are the directions; nothing has to be requested:
+The complete corresponding source of these libraries is offered from the same place as the libraries: the GitHub release
+``$ffRelease`` of the Vetro repository, <$repo/releases/tag/$ffRelease>, holds the FFmpeg source archive ``$($ffSource.Groups[1].Value)``
+(SHA-256 ``$($ffSource.Groups[3].Value)``, also at <$($ffSource.Groups[2].Value)>) next to the binary build, together with the source
+archives of the other code compiled into the DLLs: the Intel VPL dispatcher $($others[0]), to which the build applies a one-line
+change written in ``tools/ffmpeg/build.sh``; nv-codec-headers $($others[1]); and the AMF headers $($others[2]). The scripts that control
+its compilation are ``tools/ffmpeg/build.sh`` at the commit the release ``$ffRelease`` was made from,
+<$repo/blob/$ffRelease/tools/ffmpeg/build.sh>; every other input of the build is listed there with its version and SHA-256. Questions or a copy on request: open an issue at <$repo/issues>.
 
-- FFmpeg source at the exact commit ``$ffCommit``: <https://github.com/FFmpeg/FFmpeg/commit/$ffCommit> (archive: <https://github.com/FFmpeg/FFmpeg/archive/$ffCommit.tar.gz>)
-- The scripts that built the binary, including the pinned source and version of every external library below, at the release tag:
-  <https://github.com/FFmpeg-Builds/FFmpeg-Builds/tree/$ffTag> (build scripts and patches), release page <https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/$ffTag>
-- The source of each external library is at the URL given for it below.
-- Questions or a copy on request: open an issue at <https://github.com/FerdinandoConte/vetro/issues>.
+### What the FFmpeg DLLs contain
 
-### External libraries enabled in this build
+The table is complete: the build records every object file and library member the linker put into the two DLLs, and the installer
+build fails if any of them is not covered by this table, if any of them is GPL, or if a DLL carries a string of a library outside it
+(``tools/ffmpeg/check-closure.ps1``). The two hardware SDKs marked header-only are not linked as libraries; their headers are compiled
+into FFmpeg's code and they load the GPU driver's own runtime at run time. The licence is our reading of each project's licence file;
+the full text, with the project's copyright lines, is in "Licence texts of the FFmpeg DLLs" below.
 
-**Not the full closure:** the table is the libraries named in the build's configure line (``ffmpeg -version``) only. What they pull in statically
-(librsvg with cairo, pango, glib, pixman, libpng and vendored Rust crates; rav1e's crates; the Rust standard library) is not listed yet. That is tracked on
-issue #67 and blocks any release. FFmpeg's shared build links the libraries below statically into its
-DLLs; the three DLLs we ship contain the codec, resampling and hardware-API ones (avformat, avfilter and avdevice, which hold the others,
-are not shipped), but the full list is given because the DLLs come from this one build. The licence is our reading of each project's own licence
-file; the full text, with the project's copyright lines, is in the section "Licence texts of the FFmpeg libraries".
-
-| Library | Licence | Source |
+| Component | Licence | Source |
 |---|---|---|
+
 "@)
-foreach ($k in $enabled) {
+foreach ($k in $components) {
     $l = $libs.$k
     [void]$ff.Append("| $($l.name) (``$k``) | $($l.license) | <$($l.url)> |`n")
 }
 [void]$ff.Append("`nConfigure line:`n`n~~~~text`n$ffConf`n~~~~`n")
-
-# Licence texts: per library (identical texts shared), plus the patent grants that go with the AOMedia codecs.
-$ffGroups = @{}
-foreach ($k in $enabled) {
-    $l = $libs.$k
-    $f = Join-Path $LicDir "ffmpeg-deps\$k.txt"
-    $text = if (Test-Path $f) { Read-Text $f }
-    elseif ($l.see -eq 'LGPL-3.0') { "Licence: $($l.license).`nThe full text of the GNU Lesser General Public License, version 3 is the section `"GNU Lesser General Public License, version 3`" below; the GNU General Public License, version 2 alternative is at https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt. Copyright: the Free Software Foundation (see $($l.url))." }
-    elseif ($l.see) { "Licence: $($l.license).`nThe full text of this licence is reproduced above/below under $($libs.($l.see).name) (same licence). Copyright: see $($l.url)." }
-    else { "(Licence text not bundled: see $($l.url). Licence: $($l.license).)" }
-    $pf = Join-Path $LicDir "ffmpeg-deps\$k-patents.txt"
-    if (Test-Path $pf) { $text += "`n`n--- Patent grant ---`n`n" + (Read-Text $pf) }
-    if (-not $ffGroups.ContainsKey($text)) { $ffGroups[$text] = New-Object 'System.Collections.Generic.List[string]' }
-    $ffGroups[$text].Add("$($l.name) ($($l.license))")
+[void]$ff.Append("`n### Licence texts of the FFmpeg DLLs`n")
+foreach ($k in $components) {
+    [void]$ff.Append("`n#### $($libs.$k.name) ($($libs.$k.license))`n`n~~~~text`n" + (Read-Text (Join-Path $FfmpegDir "licenses\$k.txt")) + "`n~~~~`n")
 }
-[void]$ff.Append("`n### Licence texts of the FFmpeg libraries`n")
-foreach ($g in ($ffGroups.GetEnumerator() | Sort-Object { $_.Value[0] })) {
-    [void]$ff.Append("`n#### " + (($g.Value | Sort-Object -Unique) -join '; ') + "`n`n~~~~text`n" + $g.Key + "`n~~~~`n")
-}
-[void]$ff.Append("`n### GNU General Public License, version 3`n`nThe LGPL-3.0 below is supplemented by this licence (its section 6(d) is the basis of the source directions above).`n`n~~~~text`n" + (Read-Text (Join-Path $LicDir 'GPL-3.0.txt')) + "`n~~~~`n")
-[void]$ff.Append("`n### GNU Lesser General Public License, version 3 (FFmpeg's licence file)`n`n~~~~text`n" + (Read-Text $FfmpegLicense) + "`n~~~~`n")
 
 [void]$sb.Append($ff.ToString())
 New-Item -ItemType Directory -Path (Split-Path -Parent $Out) -Force | Out-Null
 [IO.File]::WriteAllText($Out, $sb.ToString(), (New-Object System.Text.UTF8Encoding($false)))
-Write-Host "Wrote $Out ($count crates, $($groups.Count) distinct licence texts, $($noFile.Count) without a file)."
+Write-Host "Wrote $Out ($count crates, $($groups.Count) distinct licence texts, $($noFile.Count) without a file; FFmpeg components: $($components -join ', '))."

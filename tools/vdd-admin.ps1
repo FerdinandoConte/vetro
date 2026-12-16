@@ -13,14 +13,15 @@
        this script, and the signature and signer of MttVDD.cat. Then creates the device and installs the driver on it.
        An installed driver of another version is reported and left as it is. A device without a driver (an install that
        failed half way) is removed first and counts as missing.
-    2. Folder: C:\VirtualDisplayDriver gets an ACL with full access for Administrators and SYSTEM and read access for
-       Users and LOCAL SERVICE (the account the driver runs as). Today any program of any user can rewrite the settings.
-       The Vetro engine never writes there, so it needs no entry of its own.
+    2. Folder: C:\VirtualDisplayDriver becomes a new folder that belongs to Administrators, with full access for
+       Administrators and SYSTEM and read access for Users and LOCAL SERVICE (the account the driver runs as). Today any
+       program of any user can rewrite the settings. The earlier folder is moved inside it, untouched, as "before-vetro";
+       only its settings are copied. No owner or ACL of an existing file is ever changed, so a link that another program
+       plants there leads nowhere. The Vetro engine never writes here, so it needs no entry of its own.
     3. Modes: adds each -Mode missing from vdd_settings.xml (written atomically) and restarts the virtual display device,
        because the driver reads the file only when its device starts.
-  The folder's earlier ACL, owners and settings are kept in C:\VirtualDisplayDriver\vetro-backup.json.
 
-  -Undo puts the ACL, the owners and those settings back (and restarts the device if the settings changed).
+  -Undo puts the earlier folder back as it was (and restarts the device if the settings changed).
   -RemoveDriver removes the virtual display device and its driver package.
 
 .EXAMPLE
@@ -54,7 +55,7 @@ if (-not $Source) { $Source = Join-Path (Split-Path -Parent $PSScriptRoot) 'thir
 
 $ConfDir  = 'C:\VirtualDisplayDriver'
 $Settings = 'vdd_settings.xml'
-$Backup   = 'vetro-backup.json'
+$Earlier  = 'before-vetro'
 $HwId     = 'Root\MttVDD'
 # ADR-0017 (a): the list comes from this script, never from the bundle. Same content as tools/vdd-files.sha256 (-SelfTest checks).
 $PinnedFiles = @'
@@ -64,6 +65,8 @@ b0e39e6ea01171f1dca7b047d09100400f40883ce6a4fe1b37eb80ac095d7828  MttVDD.dll
 f2d9d56cb62ab7f406b47b0c351aebe8b22486e7567953d591f69d439e03a535  vdd_settings.xml
 '@
 $Signer = '^CN=(SignPath Foundation|Microsoft Windows Hardware Compatibility Publisher),'
+# The owner can always change the ACL, so it counts too.
+$AdminOwner = 'S-1-5-32-544'
 # Administrators and SYSTEM full; Users and LOCAL SERVICE read and execute; nothing inherited from C:\.
 $LockedDacl = 'D:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)(A;OICI;0x1200a9;;;LS)'
 # The driver shows no monitor at all somewhere above 96 modes (upstream issue 254).
@@ -158,16 +161,91 @@ function Get-Rules($Acl) {
     ((@($rules) | Sort-Object) -join "`n") + "`nprotected=" + $Acl.AreAccessRulesProtected
 }
 
-function Test-Locked([string]$Dir) {
-    $want = New-Object Security.AccessControl.DirectorySecurity
-    $want.SetSecurityDescriptorSddlForm($LockedDacl, 'Access')
-    (Get-Rules ([IO.Directory]::GetAccessControl($Dir))) -eq (Get-Rules $want)
+function Test-Link([string]$Path) { [bool]((Get-Item -LiteralPath $Path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) }
+
+function Get-LockedAcl {
+    $acl = New-Object Security.AccessControl.DirectorySecurity
+    $acl.SetSecurityDescriptorSddlForm("O:$AdminOwner$LockedDacl", 'Access, Owner')
+    $acl
 }
 
-function Set-Dacl([string]$Dir, [string]$Sddl) {
-    $acl = New-Object Security.AccessControl.DirectorySecurity
-    $acl.SetSecurityDescriptorSddlForm($Sddl, 'Access')
-    [IO.Directory]::SetAccessControl($Dir, $acl)
+# Made by this script: not a link, the exact ACL, and owned by Administrators (an owner can change the ACL back).
+function Test-Locked([string]$Dir) {
+    if (Test-Link $Dir) { return $false }
+    $acl = [IO.Directory]::GetAccessControl($Dir)
+    $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -eq $AdminOwner -and (Get-Rules $acl) -eq (Get-Rules (Get-LockedAcl))
+}
+
+# A new folder next to $Dir that is locked from its first moment; nobody can guess its name beforehand.
+function New-LockedFolder([string]$Dir) {
+    $new = "$Dir-vetro-$([guid]::NewGuid().ToString('N'))"
+    [IO.Directory]::CreateDirectory($new, (Get-LockedAcl)) | Out-Null
+    if (-not (Test-Locked $new)) { throw "the ACL of $new is not the expected one" }
+    $new
+}
+
+# Deletes our own folder by the names this script writes, never recursively: it may hold somebody's earlier folder.
+function Remove-LockedFolder([string]$Dir) {
+    $f = Join-Path $Dir $Settings
+    if (Test-Path -LiteralPath $f) { [IO.File]::Delete($f) }
+    [IO.Directory]::Delete($Dir)
+}
+
+# Swaps $Dir for a locked folder that holds the settings plus $Wanted, and the earlier folder as it was. Every change is a
+# rename of a whole folder, which acts on a link itself and never behind it. On any error the earlier folder is put back.
+# Returns whether the settings the driver will read differ from before.
+function Protect-Folder([string]$Dir, [string[]]$Wanted) {
+    $had = Test-Path -LiteralPath $Dir
+    if ($had -and (Test-Link $Dir)) { throw "refusing: $Dir is a link. Nothing changed." }
+    $new = New-LockedFolder $Dir
+    $old = Join-Path $new $Earlier
+    $moved = $false
+    try {
+        $text = $null
+        if ($had) {
+            try { [IO.Directory]::Move($Dir, $old) } catch { throw "cannot move $Dir (a program is using it?): $($_.Exception.InnerException.Message)" }
+            $moved = $true
+            if (Test-Link $old) { throw "refusing: $Dir is a link" }
+            $f = Join-Path $old $Settings
+            if (Test-Path -LiteralPath $f) {
+                if (Test-Link $f) { throw "refusing: $Settings is a link" }
+                $text = [IO.File]::ReadAllText($f)
+            }
+        }
+        $result = Add-SettingsModes $(if ($text) { $text } else { $BaseSettings }) $Wanted
+        Write-Atomic (Join-Path $new $Settings) $result
+        [IO.Directory]::Move($new, $Dir)
+    } catch {
+        $why = "$($_.Exception.Message)"
+        if ($moved) {
+            try { [IO.Directory]::Move($old, $Dir) } catch { throw "$why. The earlier folder could not be put back: it is in $old" }
+        }
+        Remove-LockedFolder $new
+        throw "$why. The earlier folder is as it was."
+    }
+    if (-not (Test-Locked $Dir)) { throw "the ACL of $Dir is not the expected one" }
+    $result -cne $text
+}
+
+# The opposite. Returns whether the settings the driver will read differ from before.
+function Restore-Folder([string]$Dir) {
+    if (-not (Test-Path -LiteralPath $Dir) -or -not (Test-Locked $Dir)) { throw "$Dir was not made by this script. Nothing changed." }
+    $read = { param($d) $f = Join-Path $d $Settings; if ((Test-Path -LiteralPath $f) -and -not (Test-Link $f)) { [IO.File]::ReadAllText($f) } }
+    $now = & $read $Dir
+    $away = "$Dir-vetro-$([guid]::NewGuid().ToString('N'))"
+    [IO.Directory]::Move($Dir, $away)
+    $old = Join-Path $away $Earlier
+    $before = $null
+    if (Test-Path -LiteralPath $old) {
+        $before = & $read $old
+        try { [IO.Directory]::Move($old, $Dir) } catch {
+            $why = "$($_.Exception.Message)"
+            [IO.Directory]::Move($away, $Dir)
+            throw "cannot put the earlier folder back: $why. Nothing changed."
+        }
+    }
+    Remove-LockedFolder $away
+    $before -cne $now
 }
 
 function Invoke-Checked([string]$Exe, [string[]]$Arguments) {
@@ -177,25 +255,7 @@ function Invoke-Checked([string]$Exe, [string[]]$Arguments) {
     if ($LASTEXITCODE -ne 0) { throw "$Exe failed with exit code $LASTEXITCODE" }
 }
 
-function Get-Owners([string]$Dir) {
-    foreach ($i in @(Get-Item -LiteralPath $Dir -Force) + @(Get-ChildItem -LiteralPath $Dir -Recurse -Force)) {
-        @{ path = $i.FullName; owner = (Get-Acl -LiteralPath $i.FullName).GetOwner([Security.Principal.SecurityIdentifier]).Value }
-    }
-}
-
-# Owners and ACL from the backup file. The ACL comes last but one and the backup goes last: until the ACL is back the folder
-# is still locked, so after a failure -Undo can run again.
-function Restore-Folder([string]$Dir, [string]$BackupFile) {
-    $b = [IO.File]::ReadAllText($BackupFile) | ConvertFrom-Json
-    foreach ($o in $b.owners) {
-        if (Test-Path -LiteralPath $o.path) { Invoke-Checked 'icacls.exe' @($o.path, '/setowner', "*$($o.owner)", '/L', '/Q') }
-    }
-    Write-Host "ACL: putting the earlier one back on ${Dir}: $($b.dacl)"
-    Set-Dacl $Dir $b.dacl
-    Remove-Item -LiteralPath $BackupFile -Force
-}
-
-# A link planted in the folder would redirect what an administrator writes.
+# A link in the bundle would let its target change after the check.
 function Assert-NoLinks([string]$Dir) {
     $items = @(Get-Item -LiteralPath $Dir -Force) + @(Get-ChildItem -LiteralPath $Dir -Recurse -Force)
     $links = @($items | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint })
@@ -331,30 +391,68 @@ function Invoke-SelfTest {
         try { Throws 'a write that cannot finish fails' { Write-Atomic $file 'three' } '*' } finally { $held.Dispose() }
         Ok 'and leaves the old file whole' ([IO.File]::ReadAllText($file) -ceq $two -and @(Get-ChildItem $dir).Count -eq 1)
 
-        # ACL: lock and undo, on this folder.
-        $before = [IO.Directory]::GetAccessControl($dir)
-        Ok 'a normal folder is not locked' (-not (Test-Locked $dir))
-        Set-Dacl $dir $LockedDacl
-        try {
-            Ok 'the locked ACL is recognised' (Test-Locked $dir)
-            $rules = [IO.Directory]::GetAccessControl($dir).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
-            $write = [Security.AccessControl.FileSystemRights]'Write, Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership'
-            $writers = @($rules | Where-Object { $_.FileSystemRights -band $write } | ForEach-Object { $_.IdentityReference.Value } | Sort-Object)
-            Ok 'only SYSTEM and Administrators can change it' (($writers -join ' ') -eq 'S-1-5-18 S-1-5-32-544')
-        } finally { Set-Dacl $dir $before.GetSecurityDescriptorSddlForm('Access') }
-        Ok 'undo gives the same ACL back' ((Get-Rules ([IO.Directory]::GetAccessControl($dir))) -eq (Get-Rules $before))
+        # Folder: lock and undo, with this account in the place of Administrators, so that no rights are needed.
+        $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $rules = (Get-LockedAcl).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+        $write = [Security.AccessControl.FileSystemRights]'Write, Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership'
+        $writers = @($rules | Where-Object { $_.FileSystemRights -band $write } | ForEach-Object { $_.IdentityReference.Value } | Sort-Object)
+        Ok 'only SYSTEM and Administrators can change the folder' (($writers -join ' ') -eq 'S-1-5-18 S-1-5-32-544')
+        $script:LockedDacl = "$LockedDacl(A;OICI;FA;;;$me)"
+        $conf = Join-Path $dir 'conf'; $inner = Join-Path $conf $Settings
+        New-Item -ItemType Directory -Path $conf | Out-Null
+        [IO.File]::WriteAllText($inner, $m0)
+        Ok 'a normal folder is not locked' (-not (Test-Locked $conf))
+        [IO.Directory]::SetAccessControl($conf, (& { $a = New-Object Security.AccessControl.DirectorySecurity; $a.SetSecurityDescriptorSddlForm($LockedDacl, 'Access'); $a }))
+        Ok 'nor is one with the right ACL and another owner' (-not (Test-Locked $conf))
+        $script:AdminOwner = $me
+        Ok 'the owner was the only difference' (Test-Locked $conf)
+        Remove-Item -LiteralPath $conf -Recurse -Force
+        New-Item -ItemType Directory -Path $conf | Out-Null
+        [IO.File]::WriteAllText($inner, $m0)
+        Ok 'the sample folder starts unlocked' (-not (Test-Locked $conf))
+        $prints = { param($d) (Get-Item -LiteralPath $d -Force).CreationTimeUtc.Ticks; Get-Rules ([IO.Directory]::GetAccessControl($d)) }
+        $start = (& $prints $conf) -join '|'
 
-        # The folder part of -Undo. The owner is the account running this, which needs no administrator rights.
-        $bak = Join-Path $dir $Backup
-        $sddl = $before.GetSecurityDescriptorSddlForm('Access')
-        Write-Atomic $bak (@{ dacl = 'not an ACL'; owners = @(Get-Owners $dir); settings = $two } | ConvertTo-Json -Depth 4)
-        Throws 'a failed undo is reported' { Restore-Folder $dir $bak } '*'
-        Ok 'and keeps its backup' (Test-Path -LiteralPath $bak)
-        $owners = @(Get-Owners $dir)
-        Ok 'the folder and its files have an owner in the backup' ($owners.Count -eq 3 -and -not @($owners | Where-Object { $_.owner -notlike 'S-1-*' }))
-        Write-Atomic $bak (@{ dacl = $sddl; owners = $owners; settings = $two } | ConvertTo-Json -Depth 4)
-        Restore-Folder $dir $bak
-        Ok 'a good undo restores the ACL and then deletes the backup' ((Get-Rules ([IO.Directory]::GetAccessControl($dir))) -eq (Get-Rules $before) -and -not (Test-Path -LiteralPath $bak))
+        # A junction planted in the folder, to a folder that stands for System32.
+        $victim = Join-Path $dir 'victim'; New-Item -ItemType Directory -Path $victim | Out-Null
+        [IO.File]::WriteAllText((Join-Path $victim 'system.dll'), 'x')
+        $safe = (& $prints $victim) -join '|'
+        New-Item -ItemType Junction -Path (Join-Path $conf 'plant') -Target $victim | Out-Null
+        Ok 'locking keeps settings that have the modes' (-not (Protect-Folder $conf @('2960x1848@120')))
+        Ok 'the folder is locked' (Test-Locked $conf)
+        Ok 'with the same settings' ([IO.File]::ReadAllText($inner) -ceq $m0)
+        Ok 'what the junction leads to is untouched' (((& $prints $victim) -join '|') -eq $safe -and (Test-Path -LiteralPath (Join-Path $victim 'system.dll')))
+        Ok 'undo reports no change of settings' (-not (Restore-Folder $conf))
+        Ok 'undo gives the same folder back, its ACL and the junction included' (((& $prints $conf) -join '|') -eq $start -and (Test-Link (Join-Path $conf 'plant')))
+        Ok 'and still leaves the target alone' (((& $prints $victim) -join '|') -eq $safe -and (Test-Path -LiteralPath (Join-Path $victim 'system.dll')))
+        Throws 'a second undo is refused' { Restore-Folder $conf } '*not made by this script*'
+        [IO.Directory]::Delete((Join-Path $conf 'plant'))
+
+        # Errors half way put the earlier folder back.
+        $only = { @(Get-ChildItem -LiteralPath $dir -Directory -Force | ForEach-Object Name | Sort-Object) -join ' ' }
+        $held = [IO.File]::Open($inner, 'Open', 'Read', 'None')
+        try { Throws 'a folder in use is refused' { Protect-Folder $conf @('2960x1848@120') } '*as it was*' } finally { $held.Dispose() }
+        [IO.File]::WriteAllText($inner, 'not xml')
+        Throws 'bad settings are refused after the move' { Protect-Folder $conf @('2960x1848@120') } '*as it was*'
+        Ok 'and the earlier folder is back, with nothing left over' (((& $prints $conf) -join '|') -eq $start -and (& $only) -eq 'conf victim')
+        [IO.File]::WriteAllText($inner, $m0)
+
+        Ok 'a new mode is a change' (Protect-Folder $conf @('2560x1600@90'))
+        Ok 'and is in the new file only' ((Get-SettingsModes ([IO.File]::ReadAllText($inner))) -contains '2560x1600@90' -and [IO.File]::ReadAllText((Join-Path $conf "$Earlier\$Settings")) -ceq $m0)
+        Ok 'undo takes it out again' ((Restore-Folder $conf) -and [IO.File]::ReadAllText($inner) -ceq $m0)
+
+        # The folder itself is a link; then there is no folder, or no settings file, at all.
+        [IO.File]::Delete($inner)
+        Ok 'a folder without settings gets a file' (Protect-Folder $conf @('2960x1848@60'))
+        Ok 'and undo takes the file away' ((Restore-Folder $conf) -and -not (Test-Path -LiteralPath $inner))
+        [IO.Directory]::Delete($conf)
+        Ok 'without a folder one is made' ((Protect-Folder $conf @('2960x1848@60')) -and (Test-Locked $conf))
+        Ok 'and undo removes it' ((Restore-Folder $conf) -and -not (Test-Path -LiteralPath $conf))
+        New-Item -ItemType Junction -Path $conf -Target $victim | Out-Null
+        Throws 'a link in the place of the folder is refused' { Protect-Folder $conf @('2960x1848@60') } '*is a link*'
+        Ok 'and never counts as locked' (-not (Test-Locked $conf))
+        [IO.Directory]::Delete($conf)
+        Ok 'nothing is left over' ((& $only) -eq 'victim' -and ((& $prints $victim) -join '|') -eq $safe)
 
         Invoke-Checked 'cmd.exe' @('/c', 'exit 3010') 3>$null
         Ok 'exit code 3010 (restart needed) is not a failure' $true
@@ -383,7 +481,6 @@ $plan = $PSCmdlet.ParameterSetName -eq 'Plan'
 $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $plan -and -not $admin) { throw 'Run this from an administrator PowerShell. Nothing changed.' }
 $file = Join-Path $ConfDir $Settings
-$saved = Join-Path $ConfDir $Backup
 
 if ($RemoveDriver) {
     $devices = Get-Vdd
@@ -398,12 +495,8 @@ if ($RemoveDriver) {
 }
 
 if ($Undo) {
-    # Only a backup from a locked folder: anyone could have written one into an open folder.
-    if (-not (Test-Path -LiteralPath $saved) -or -not (Test-Locked $ConfDir)) { throw "no backup of this script in $ConfDir. Nothing changed." }
-    $b = [IO.File]::ReadAllText($saved) | ConvertFrom-Json
-    $changed = $b.settings -and ([IO.File]::ReadAllText($file) -cne $b.settings)
-    if ($changed) { Write-Host "Settings: putting the earlier $file back."; Write-Atomic $file $b.settings }
-    Restore-Folder $ConfDir $saved
+    $changed = Restore-Folder $ConfDir
+    Write-Host "Folder: the earlier $ConfDir is back$(if (-not (Test-Path -LiteralPath $ConfDir)) { ' (there was none, so it is gone)' })."
     if ($changed) { Write-Host 'Device: restarting it (the screens may flicker).'; Restart-Vdd }
     Write-Host 'Undone. The driver itself stays installed (-RemoveDriver removes it).'
     exit 0
@@ -427,7 +520,7 @@ if ($devices) {
     $pinned = (Test-Path -LiteralPath $dll) -and $PinnedFiles.Contains((Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash.ToLowerInvariant())
     Write-Host "  1. driver: installed ($($devices[0].InstanceId), version $version, $(if ($pinned) { 'the pinned release' } else { 'NOT the release pinned in this repository' })); left as it is"
 } else { Write-Host "  1. driver: missing; install the pinned release from $Source$(if ($broken) { ' (after removing a device left without a driver)' })" }
-Write-Host "  2. folder ${ConfDir}: $(if ($locked) { 'already read-only for normal programs' } elseif ($folder) { 'make it read-only for normal programs' } else { 'create it, read-only for normal programs' })"
+Write-Host "  2. folder ${ConfDir}: $(if ($locked) { 'already read-only for normal programs' } elseif ($folder) { "replace it with one that is read-only for normal programs; the earlier one moves to $ConfDir\$Earlier, -Undo puts it back" } else { 'create it, read-only for normal programs' })"
 Write-Host "  3. modes: $(if ($write) { "write $file with $($wanted -join ', ')$(if ($devices) { ' and restart the virtual display device' })" } else { "$($wanted -join ', ') already there; file unchanged" })"
 if ($plan) { exit 0 }
 
@@ -447,28 +540,15 @@ try {
     }
 
     # The folder before the driver: a new driver reads its settings as soon as it starts.
-    if (-not $folder) { New-Item -ItemType Directory -Path $ConfDir | Out-Null }
     if (-not $locked) {
-        Assert-NoLinks $ConfDir
-        $old = [IO.Directory]::GetAccessControl($ConfDir).GetSecurityDescriptorSddlForm('Access')
-        $owners = @(Get-Owners $ConfDir)
-        Write-Host "ACL of ${ConfDir}: was $old; owner $($owners[0].owner)"
-        Write-Host "ACL of ${ConfDir}: now $LockedDacl, owner Administrators"
-        # The owner first: an owner can always change the ACL back.
-        Invoke-Checked 'icacls.exe' @($ConfDir, '/setowner', '*S-1-5-32-544', '/T', '/L', '/Q')
-        Set-Dacl $ConfDir $LockedDacl
-        if (@(Get-ChildItem -LiteralPath $ConfDir -Force).Count) { Invoke-Checked 'icacls.exe' @("$ConfDir\*", '/reset', '/T', '/L', '/Q') }
-        if (-not (Test-Locked $ConfDir)) { throw "the ACL of $ConfDir is not the expected one" }
-        # Again, now that nobody else can write: what is in the folder is what stays.
-        Assert-NoLinks $ConfDir
-        $text = if (Test-Path -LiteralPath $file) { [IO.File]::ReadAllText($file) } else { $null }
-        $new = Add-SettingsModes $(if ($text) { $text } else { $BaseSettings }) $wanted
-        $write = $new -cne $text
-        Write-Atomic $saved (@{ dacl = $old; owners = $owners; settings = $text } | ConvertTo-Json -Depth 4)
-        $extra = @(Get-ChildItem -LiteralPath $ConfDir -Force | Where-Object { $_.Name -notin $Settings, $Backup })
-        if ($extra) { Write-Warning "other files in ${ConfDir}, not written by Vetro: $($extra.Name -join ', ')" }
+        Write-Host "Folder: a new $ConfDir, owner Administrators, ACL $LockedDacl"
+        $write = Protect-Folder $ConfDir $wanted
+        if ($folder) { Write-Host "Folder: the earlier one is in $ConfDir\$Earlier, unchanged." }
+        Write-Host "Settings: $file has $((Get-SettingsModes ([IO.File]::ReadAllText($file))) -join ', ')"
+    } elseif ($write) {
+        Write-Host "Settings: writing $file ($((Get-SettingsModes $new) -join ', '))"
+        Write-Atomic $file $new
     }
-    if ($write) { Write-Host "Settings: writing $file ($((Get-SettingsModes $new) -join ', '))"; Write-Atomic $file $new }
 
     if (-not $devices) {
         foreach ($d in $broken) { Invoke-Checked 'pnputil.exe' @('/remove-device', $d.InstanceId) }

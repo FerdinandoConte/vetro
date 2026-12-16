@@ -1,15 +1,21 @@
 //! R5 spike (ARCHITECTURE section 17): create, remove and mode-switch time of the virtual
 //! monitor, and the rate DWM composes it at.
 //!
-//! `cargo run --release -p vetro-display --example vdd_spike` only prints the current state.
-//! `-- --run` CHANGES THE DISPLAYS for about a minute (screens flicker, windows may move), so run
-//! it only with the owner at the PC; `-- --run --primary` also measures with the virtual
-//! monitor as the primary display (R10: the taskbar moves there for a few seconds).
+//! One step per run, each started by the owner in their own terminal, after the one before it
+//! went well (`cargo run --release -p vetro-display --example vdd_spike -- <step>`):
+//! - no step: prints the current state. Changes nothing.
+//! - `--validate`: asks Windows whether it would accept the restore and the other changes.
+//!   Changes nothing.
+//! - `--once`: CHANGES THE DISPLAYS: one create, one remove, one restore.
+//! - `--run`: the full series of measurements, two to three minutes of screens that flicker.
+//! - `--primary`: the DWM rate with the virtual monitor as the primary display (R10: the taskbar
+//!   moves there for a few seconds).
 //!
-//! The changes happen in a child process. This process keeps the starting layout and restores
-//! it when the child ends for any reason: done, failed, crashed, hung or Ctrl+C. Nothing is saved
-//! in Windows' display database, and the run fails if the other monitors' modes, active or
-//! saved, differ at the end: the owner's panel must come back in its own mode.
+//! The changes happen in a child process, and either process restores the starting layout if the
+//! other goes: the parent when the child ends for any reason (done, failed, crashed, hung,
+//! Ctrl+C), the child when the parent does. A lock keeps a second run and the engine out. Nothing
+//! is saved in Windows' display database by Vetro; the tool reports if Windows itself saved
+//! something, and fails if the other monitors' modes, active or saved, differ at the end.
 #![allow(clippy::print_stdout)] // the result is the printout
 
 #[cfg(not(windows))]
@@ -24,10 +30,12 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(windows)]
 mod spike {
-    use std::process::{Command, ExitCode};
+    use std::io::{Read, Write};
+    use std::process::{Child, Command, ExitCode, Stdio};
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, TryLockError};
     use std::time::{Duration, Instant};
-    use vetro_display::vdd::{Layout, Vdd};
+    use vetro_display::vdd::{DisplayLock, Layout, Preset, Vdd, put_back};
     use vetro_display::{Mode, Monitor, VirtualDisplay};
     use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
@@ -58,7 +66,9 @@ mod spike {
     /// Runs per measurement.
     const RUNS: usize = 3;
     /// A child that takes longer is killed and the layout restored.
-    const CHILD_LIMIT: Duration = Duration::from_secs(180);
+    const CHILD_LIMIT: Duration = Duration::from_secs(240);
+    const USAGE: &str = "usage: vdd_spike [--validate | --once | --run | --primary]";
+
     const fn mode(refresh_hz: u32) -> Mode {
         Mode {
             width: 2960,
@@ -69,12 +79,13 @@ mod spike {
 
     pub fn main() -> ExitCode {
         let args: Vec<String> = std::env::args().skip(1).collect();
-        let has = |a: &str| args.iter().any(|x| x == a);
-        let result = match args.first().map(String::as_str) {
-            None => status(),
-            Some("--run") => run(has("--primary")),
-            Some("--child") => measure(has("--primary")),
-            Some(_) => Err("usage: vdd_spike [--run [--primary]]".into()),
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let result = match args[..] {
+            [] => status(),
+            ["--validate"] => validate(),
+            [step @ ("--once" | "--run" | "--primary")] => run(step),
+            ["--child", step] => child(step),
+            _ => Err(USAGE.into()),
         };
         match result {
             Ok(()) => ExitCode::SUCCESS,
@@ -110,64 +121,203 @@ mod spike {
         true.into()
     }
 
-    fn run(primary: bool) -> Res<()> {
+    /// The lock, unless another run or an engine may change the displays. The pipe check finds an
+    /// engine of a version that does not take the lock.
+    fn lock() -> Res<DisplayLock> {
+        let lock = DisplayLock::take()?
+            .ok_or("another vdd_spike or a Vetro engine is using the displays: close it first")?;
+        if has_pipe("vetro-engine")? {
+            return Err("a Vetro engine is running: close it first".into());
+        }
+        Ok(lock)
+    }
+
+    /// Lists the names, opens no pipe.
+    fn has_pipe(prefix: &str) -> std::io::Result<bool> {
+        for pipe in std::fs::read_dir(r"\\.\pipe\")? {
+            if pipe?.file_name().to_string_lossy().starts_with(prefix) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn validate() -> Res<()> {
+        let _lock = lock()?;
+        status()?;
+        println!("would Windows accept (nothing is changed):");
+        for (what, r) in Layout::active()?.validate() {
+            println!(
+                "  {what}: {}",
+                r.map_or_else(|e| e.to_string(), |()| "yes".into())
+            );
+        }
+        Ok(())
+    }
+
+    /// The child's input ends when this process does.
+    fn spawn(cmd: &mut Command) -> std::io::Result<Child> {
+        cmd.stdin(Stdio::piped()).spawn()
+    }
+
+    /// Calls `then` on another thread once `parent` ends, that is, once the parent process is gone.
+    fn when_gone(mut parent: impl Read + Send + 'static, then: impl FnOnce() + Send + 'static) {
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut parent, &mut std::io::sink());
+            then();
+        });
+    }
+
+    fn run(step: &str) -> Res<()> {
+        // Before the layout is read: it must be the owner's, not another run's.
+        let _lock = lock()?;
         status()?;
         let before = Layout::active()?;
-        let saved = Layout::saved()?.describe();
+        let saved = Layout::saved()?;
         // SAFETY: the handler is a plain function that lives as long as the process.
         unsafe { SetConsoleCtrlHandler(Some(on_ctrl), true) }?;
         let mut cmd = Command::new(std::env::current_exe()?);
-        cmd.arg("--child").args(primary.then_some("--primary"));
-        let mut child = cmd.spawn()?;
+        let mut child = spawn(cmd.args(["--child", step]))?;
         let deadline = Instant::now() + CHILD_LIMIT;
         // From here on nothing returns before the restore below.
         let outcome = loop {
             match child.try_wait() {
                 Ok(Some(s)) if s.success() => break Ok(()),
-                Ok(Some(s)) => break Err(format!("the measurement ended early ({s})")),
+                Ok(Some(s)) => break Err(format!("the step ended early ({s})")),
                 Ok(None) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(50));
                 }
                 other => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    break Err(format!("the measurement was stopped ({other:?})"));
+                    break Err(format!("the step was stopped ({other:?})"));
                 }
             }
         };
-        restore(&before)?;
-        let now = Layout::saved()?;
-        if now.describe() != saved {
-            println!("saved by Windows before: {saved:?}");
-            print("saved by Windows now", &now);
-            return Err("WINDOWS SAVED ANOTHER LAYOUT: check the panel's mode in Settings".into());
+        // Each of these is reported, whatever the others say.
+        let restored = restore(&before).map_err(|e| e.to_string());
+        let kept = unsaved(&saved, &before).map_err(|e| e.to_string());
+        let problems: Vec<String> = [outcome, kept, restored]
+            .into_iter()
+            .filter_map(Result::err)
+            .collect();
+        if problems.is_empty() {
+            return Ok(());
         }
-        println!("the layout saved by Windows is unchanged");
-        outcome.map_err(Into::into)
+        Err(problems.join("\nERROR: ").into())
+    }
+
+    /// Windows has the same layout saved as before the run.
+    fn unsaved(saved: &Layout, before: &Layout) -> Res<()> {
+        let now = Layout::saved()?;
+        if now.same(saved) {
+            println!("the layout saved by Windows is unchanged");
+            return Ok(());
+        }
+        print("saved by Windows before", saved);
+        print("saved by Windows now", &now);
+        Err(format!(
+            "WINDOWS SAVED ANOTHER LAYOUT: {}, then check the panel's mode in Settings",
+            win_p(before)
+        )
+        .into())
+    }
+
+    fn win_p(before: &Layout) -> &'static str {
+        match before.preset() {
+            Preset::PanelOnly => "press Win+P and choose 'PC screen only' (Solo schermo PC)",
+            Preset::Duplicate => "press Win+P and choose 'Duplicate' (Duplica)",
+            Preset::Extend => "press Win+P and choose 'Extend' (Estendi)",
+        }
     }
 
     fn restore(before: &Layout) -> Res<()> {
-        let mut last = String::new();
-        for _ in 0..3 {
-            match before.apply() {
-                Ok(()) => {
-                    std::thread::sleep(Duration::from_secs(1));
-                    let now = Layout::active()?;
-                    if now.describe() == before.describe() {
-                        println!("starting layout restored");
-                        return Ok(());
-                    }
-                    print("after restoring", &now);
-                    last = "the layout differs from the starting one".into();
-                }
-                Err(e) => last = e.to_string(),
+        let why = match put_back(before) {
+            Ok(true) => {
+                println!("starting layout restored");
+                return Ok(());
             }
-            std::thread::sleep(Duration::from_secs(1));
+            Ok(false) => "Windows refused the exact layout".to_string(),
+            Err(e) => e.to_string(),
+        };
+        if let Ok(now) = Layout::active() {
+            print("layout now", &now);
         }
         Err(format!(
-            "STARTING LAYOUT NOT RESTORED: {last}. Press Win+P and choose the mode used before"
+            "STARTING LAYOUT NOT RESTORED EXACTLY ({why}): {}",
+            win_p(before)
         )
         .into())
+    }
+
+    /// Held during every display change, so that the restore after a lost parent does not run in
+    /// the middle of one, and the step makes no further change after it.
+    static CHANGE: Mutex<()> = Mutex::new(());
+
+    fn child(step: &str) -> Res<()> {
+        // Keeps other programs out until this process is done too, also without its parent.
+        let _lock = DisplayLock::share()?;
+        let start = Layout::active()?;
+        let before = start.clone();
+        when_gone(std::io::stdin(), move || {
+            let since = Instant::now();
+            let _change = loop {
+                match CHANGE.try_lock() {
+                    Ok(g) => break Some(g),
+                    Err(TryLockError::Poisoned(g)) => break Some(g.into_inner()),
+                    // A change that hangs: restore anyway.
+                    Err(_) if since.elapsed() > Duration::from_secs(15) => break None,
+                    Err(_) => std::thread::sleep(Duration::from_millis(50)),
+                }
+            };
+            let exact = matches!(put_back(&before), Ok(true));
+            // Not `println!`: the output may be gone with the parent.
+            let _ = writeln!(
+                std::io::stdout(),
+                "the main process is gone; starting layout restored exactly: {exact}. If not, {}",
+                win_p(&before)
+            );
+            std::process::exit(3);
+        });
+        // SAFETY: called before this process creates any window.
+        unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }?;
+        match step {
+            "--once" => once(&start),
+            "--run" => measure(&start),
+            "--primary" => primary(),
+            _ => Err(USAGE.into()),
+        }
+    }
+
+    /// Microsoft does not say whether a change that is not saved alters what Windows would go
+    /// back to after a restart: report it after each kind of change.
+    fn report_saved(after: &str, saved: &Layout) -> Res<()> {
+        let now = Layout::saved()?;
+        if now.same(saved) {
+            println!("saved by Windows after {after}: unchanged");
+        } else {
+            print(&format!("SAVED BY WINDOWS AFTER {after}: CHANGED"), &now);
+        }
+        Ok(())
+    }
+
+    fn once(start: &Layout) -> Res<()> {
+        let saved = Layout::saved()?;
+        timed("create @120", || Vdd::detect()?.create(mode(120)))?;
+        print("with the virtual monitor", &Layout::active()?);
+        report_saved("create", &saved)?;
+        take_off()?;
+        print("without it", &Layout::active()?);
+        report_saved("remove", &saved)?;
+        back_to(start)?;
+        report_saved("restore", &saved)
+    }
+
+    fn back_to(start: &Layout) -> Res<()> {
+        match timed("restore", || put_back(start))? {
+            true => Ok(()),
+            false => Err("Windows refused the exact starting layout".into()),
+        }
     }
 
     /// Runs `f`, prints how long it took, and lets the desktop settle before the next change.
@@ -175,18 +325,13 @@ mod spike {
         what: &str,
         f: impl FnOnce() -> Result<T, E>,
     ) -> Res<T> {
+        let guard = CHANGE.lock()?;
         let t = Instant::now();
         let v = f()?;
+        drop(guard);
         println!("{what}: {} ms", t.elapsed().as_millis());
         std::thread::sleep(Duration::from_secs(1));
         Ok(v)
-    }
-
-    /// The other monitors' modes.
-    fn others() -> Res<Vec<String>> {
-        let mut lines = Layout::active()?.describe();
-        lines.retain(|l| !l.contains("(virtual)"));
-        Ok(lines)
     }
 
     /// Off, as after a crash: a fresh `Vdd` does not know who turned the monitor on.
@@ -196,20 +341,17 @@ mod spike {
 
     /// The other monitors' modes next to the virtual monitor and alone, reached from `start`.
     fn modes_from(start: &Layout) -> Res<[Vec<String>; 2]> {
-        start.apply()?;
+        back_to(start)?;
         timed("create @120 from the starting layout", || {
             Vdd::detect()?.create(mode(120))
         })?;
-        let extended = others()?;
+        let extended = Layout::active()?.describe_others();
         take_off()?;
-        Ok([extended, others()?])
+        Ok([extended, Layout::active()?.describe_others()])
     }
 
-    fn measure(primary: bool) -> Res<()> {
-        // SAFETY: called before this process creates any window.
-        unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }?;
-        let start = Layout::active()?;
-        let first = modes_from(&start)?;
+    fn measure(start: &Layout) -> Res<()> {
+        let first = modes_from(start)?;
         println!(
             "other monitors, extended: {:?}; alone: {:?}",
             first[0], first[1]
@@ -230,33 +372,34 @@ mod spike {
         frame_rate("@120, the laptop panel is primary", &m)?;
         let m = timed("switch 120 -> 60", || vdd.create(mode(60)))?;
         frame_rate("@60, the laptop panel is primary", &m)?;
-        if primary {
-            let m = timed("switch 60 -> 120", || vdd.create(mode(120)))?;
-            let layout = Layout::active()?
-                .with_vdd_primary()
-                .ok_or("the virtual monitor is not extended")?;
-            timed("make it primary", || layout.apply())?;
-            print("layout while measuring", &Layout::active()?);
-            frame_rate("@120, the virtual monitor is primary", &m)?;
-        }
-        let last = modes_from(&start)?;
+        let last = modes_from(start)?;
         if last != first {
             return Err(format!("THE OTHER MONITORS' MODES CHANGED: {first:?} -> {last:?}").into());
         }
         // A session on a monitor that was already on must leave it as it was.
-        start.apply()?;
+        back_to(start)?;
         let mut vdd = Vdd::detect()?;
         timed("create @120 from the starting layout", || {
             vdd.create(mode(120))
         })?;
         timed("put back", || vdd.remove())?;
         let now = Layout::active()?;
-        if now.describe() != start.describe() {
+        if !now.same(start) {
             print("after putting back", &now);
             return Err("the starting layout was not put back by `remove`".into());
         }
         println!("the other monitors' modes are unchanged; `remove` put the start back");
         Ok(())
+    }
+
+    fn primary() -> Res<()> {
+        let m = timed("create @120", || Vdd::detect()?.create(mode(120)))?;
+        let layout = Layout::active()?
+            .with_vdd_primary()
+            .ok_or("the virtual monitor is not extended")?;
+        timed("make it primary", || layout.apply())?;
+        print("layout while measuring", &Layout::active()?);
+        frame_rate("@120, the virtual monitor is primary", &m)
     }
 
     fn output(name: &str) -> Res<(IDXGIAdapter1, IDXGIOutput1)> {
@@ -414,5 +557,72 @@ mod spike {
             );
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::path::Path;
+
+        const NAME: &str = "spike::tests::a_killed_parent_leaves_a_child_that_cleans_up";
+
+        #[test]
+        fn pipes_are_found_by_name() {
+            assert!(has_pipe("").unwrap(), "Windows always has some");
+            assert!(!has_pipe("vetro-no-such-pipe").unwrap());
+        }
+
+        /// This same test in another process, as `role`.
+        fn role(role: &str, dir: &Path) -> Command {
+            let mut c = Command::new(std::env::current_exe().unwrap());
+            c.args(["--exact", NAME, "--nocapture"])
+                .env("VDD_SPIKE_ROLE", role)
+                .env("VDD_SPIKE_DIR", dir);
+            c
+        }
+
+        fn wait_for(file: &Path) {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !file.exists() {
+                assert!(Instant::now() < deadline, "{} appears", file.display());
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        /// Real processes, no display: the clean-up writes a file.
+        #[test]
+        fn a_killed_parent_leaves_a_child_that_cleans_up() {
+            let dir = std::env::var_os("VDD_SPIKE_DIR").map(std::path::PathBuf::from);
+            match (std::env::var("VDD_SPIKE_ROLE").as_deref(), dir) {
+                (Ok("parent"), Some(dir)) => {
+                    let mut child = spawn(&mut role("child", &dir)).unwrap();
+                    // `wait` would close it.
+                    let _input = child.stdin.take();
+                    child.wait().unwrap();
+                }
+                (Ok("child"), Some(dir)) => {
+                    let done = dir.join("restored");
+                    when_gone(std::io::stdin(), move || {
+                        std::fs::write(done, "").unwrap();
+                        std::process::exit(0);
+                    });
+                    std::fs::write(dir.join("ready"), "").unwrap();
+                    std::thread::sleep(Duration::from_secs(60));
+                }
+                _ => {
+                    let dir =
+                        std::env::temp_dir().join(format!("vdd-spike-{}", std::process::id()));
+                    std::fs::create_dir_all(&dir).unwrap();
+                    let mut parent = role("parent", &dir).spawn().unwrap();
+                    wait_for(&dir.join("ready"));
+                    std::thread::sleep(Duration::from_millis(300));
+                    assert!(!dir.join("restored").exists(), "not while the parent lives");
+                    parent.kill().unwrap();
+                    parent.wait().unwrap();
+                    wait_for(&dir.join("restored"));
+                    std::fs::remove_dir_all(&dir).unwrap();
+                }
+            }
+        }
     }
 }

@@ -16,7 +16,13 @@ windows = { version = "0.62.2", features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_Threading",
 ] }
+
+[[example]]
+name = "vdd_spike"
+test = true # its restore after a killed parent
 
 # The vdd_spike example: a window that animates, and Desktop Duplication to count its frames.
 [target.'cfg(windows)'.dev-dependencies]

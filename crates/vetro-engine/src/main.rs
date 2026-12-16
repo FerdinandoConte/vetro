@@ -47,6 +47,13 @@ async fn run(mut cfg: config::Config) -> Result<(), String> {
         .map_err(|e| format!("{}: {e} (is another vetro-engine running?)", cfg.pipe))?;
     let engine = Engine::bind(&cfg, &identity).map_err(|e| e.to_string())?;
     #[cfg(windows)]
+    let engine = if cfg.vdd {
+        let vdd = vetro_display::vdd::Vdd::detect().map_err(|e| e.to_string())?;
+        engine.with_display(Box::new(vdd))
+    } else {
+        engine
+    };
+    #[cfg(windows)]
     tokio::spawn(vetro_engine::ipc::serve_pipe(pipe, engine.control()));
     let addr = engine.local_addr().map_err(|e| e.to_string())?;
     eprintln!(

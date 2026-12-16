@@ -2,10 +2,11 @@
 //! mode, kept for the grace period, switched on a new mode, removed at start and stop, and a
 //! host error when it cannot be created. Nothing here touches the PC's screens.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use vetro_display::{Error as DisplayError, Mode, Monitor, VirtualDisplay};
-use vetro_engine::{Config, Engine};
+use vetro_engine::{Config, Control, Engine};
 use vetro_protocol::messages::{
     Capabilities, CodecSupport, Configure, ControlMessage, Display, PairToken, Profile,
 };
@@ -28,6 +29,10 @@ struct Inner {
 }
 
 impl VirtualDisplay for Fake {
+    fn is_on(&self) -> Result<bool, DisplayError> {
+        Ok(self.on().is_some())
+    }
+
     fn create(&mut self, mode: Mode) -> Result<Monitor, DisplayError> {
         let mut s = self.0.lock().unwrap();
         if s.driver_missing {
@@ -50,8 +55,8 @@ impl VirtualDisplay for Fake {
 }
 
 impl Fake {
-    /// As a crashed engine leaves it: on the desktop with nobody to remove it.
-    fn orphaned() -> Self {
+    /// On the desktop before the engine starts.
+    fn already_on() -> Self {
         let f = Self::default();
         f.0.lock().unwrap().on = Some(Mode::from_mhz(1920, 1200, 60_000));
         f
@@ -78,14 +83,20 @@ struct Running {
     addr: std::net::SocketAddr,
     fp: Fingerprint,
     token: PairToken,
+    control: Control,
     stop: tokio::sync::oneshot::Sender<()>,
     run: tokio::task::JoinHandle<Result<(), Error>>,
 }
 
 fn start(fake: &Fake) -> Running {
+    start_with(fake, None)
+}
+
+fn start_with(fake: &Fake, vdd_marker: Option<PathBuf>) -> Running {
     let cfg = Config {
         bind: "127.0.0.1:0".parse().unwrap(),
         vdd_grace: GRACE,
+        vdd_marker,
         ..Config::default()
     };
     let engine = Engine::bind(&cfg, &Identity::generate().unwrap())
@@ -93,6 +104,7 @@ fn start(fake: &Fake) -> Running {
         .with_display(Box::new(fake.clone()));
     let (addr, fp) = (engine.local_addr().unwrap(), engine.fingerprint());
     let token = engine.start_pairing().unwrap();
+    let control = engine.control();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let run = tokio::spawn(engine.run(async {
         let _ = stopped.await;
@@ -101,6 +113,7 @@ fn start(fake: &Fake) -> Running {
         addr,
         fp,
         token,
+        control,
         stop,
         run,
     }
@@ -155,8 +168,10 @@ async fn closed_with(c: &ClientSession) -> Error {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_monitor_follows_the_sessions() {
-    let fake = Fake::orphaned();
-    let e = start(&fake);
+    let fake = Fake::already_on();
+    let marker = std::env::temp_dir().join(format!("vetro-e2e-{}", std::process::id()));
+    std::fs::write(&marker, "").unwrap();
+    let e = start_with(&fake, Some(marker.clone()));
     fake.wait_off().await; // left by a crashed engine: removed before any session
 
     let t = tablet();
@@ -172,6 +187,7 @@ async fn the_monitor_follows_the_sessions() {
     let cfg = stream(&mut a, 119_998, Profile::HevcMain).await.unwrap();
     assert_eq!(cfg.refresh_mhz, 119_998);
     assert_eq!(fake.on(), Some(Mode::from_mhz(2960, 1848, 120_000)));
+    assert!(marker.exists(), "a crash from here on is recovered");
     // A second mode on the same connection is ignored: one stream per connection.
     let again = Capabilities {
         display: Some(Display {
@@ -207,6 +223,7 @@ async fn the_monitor_follows_the_sessions() {
     assert!(fake.on().is_some());
     e.stop().await;
     assert_eq!(fake.on(), None);
+    assert!(!marker.exists());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -221,17 +238,20 @@ async fn a_monitor_that_cannot_be_created_is_a_host_error() {
         .unwrap();
     assert_eq!(stream(&mut a, 60_000, Profile::HevcMain).await, None);
     assert!(matches!(closed_with(&a).await, Error::HostError));
+    let reason = || e.control.status().problem;
+    assert_eq!(reason(), Some(DisplayError::DriverMissing.to_string()));
 
     // Back again (the driver was re-enabled): the next connection works.
     fake.0.lock().unwrap().driver_missing = false;
     let mut b = t.connect(e.addr, e.fp, None).await.unwrap();
     assert!(stream(&mut b, 60_000, Profile::HevcMain).await.is_some());
+    assert_eq!(reason(), None, "gone once a stream starts");
     e.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_client_without_a_usable_codec_never_touches_the_desktop() {
-    let fake = Fake::default();
+async fn without_a_usable_codec_a_monitor_the_owner_turned_on_is_left_alone() {
+    let fake = Fake::already_on();
     let e = start(&fake);
     let t = tablet();
     let mut a = t
@@ -242,9 +262,5 @@ async fn a_client_without_a_usable_codec_never_touches_the_desktop() {
     assert_eq!(stream(&mut a, 60_000, Profile::HevcMain10).await, None);
     closed_with(&a).await;
     e.stop().await;
-    assert!(
-        fake.calls().iter().all(|c| c == "remove"),
-        "{:?}",
-        fake.calls()
-    );
+    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
 }

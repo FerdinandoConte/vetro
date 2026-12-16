@@ -7,7 +7,9 @@
 //! monitor as the primary display (R10: the taskbar moves there for a few seconds).
 //!
 //! The changes happen in a child process. This process keeps the starting layout and restores
-//! it when the child ends for any reason: done, failed, crashed, hung or Ctrl+C.
+//! it when the child ends for any reason: done, failed, crashed, hung or Ctrl+C. Nothing is saved
+//! in Windows' display database, and the run fails if the other monitors' modes, active or
+//! saved, differ at the end: the owner's panel must come back in its own mode.
 #![allow(clippy::print_stdout)] // the result is the printout
 
 #[cfg(not(windows))]
@@ -92,6 +94,7 @@ mod spike {
 
     fn status() -> Res<()> {
         print("active monitors", &Layout::active()?);
+        print("saved by Windows", &Layout::saved()?);
         let modes = Vdd::detect()?.modes()?;
         let modes: Vec<String> = modes.iter().map(Mode::to_string).collect();
         println!("driver found, offers: {}", modes.join(" "));
@@ -110,6 +113,7 @@ mod spike {
     fn run(primary: bool) -> Res<()> {
         status()?;
         let before = Layout::active()?;
+        let saved = Layout::saved()?.describe();
         // SAFETY: the handler is a plain function that lives as long as the process.
         unsafe { SetConsoleCtrlHandler(Some(on_ctrl), true) }?;
         let mut cmd = Command::new(std::env::current_exe()?);
@@ -132,6 +136,13 @@ mod spike {
             }
         };
         restore(&before)?;
+        let now = Layout::saved()?;
+        if now.describe() != saved {
+            println!("saved by Windows before: {saved:?}");
+            print("saved by Windows now", &now);
+            return Err("WINDOWS SAVED ANOTHER LAYOUT: check the panel's mode in Settings".into());
+        }
+        println!("the layout saved by Windows is unchanged");
         outcome.map_err(Into::into)
     }
 
@@ -171,15 +182,43 @@ mod spike {
         Ok(v)
     }
 
+    /// The other monitors' modes.
+    fn others() -> Res<Vec<String>> {
+        let mut lines = Layout::active()?.describe();
+        lines.retain(|l| !l.contains("(virtual)"));
+        Ok(lines)
+    }
+
+    /// Off, as after a crash: a fresh `Vdd` does not know who turned the monitor on.
+    fn take_off() -> Res<()> {
+        timed("remove", || Vdd::detect()?.remove())
+    }
+
+    /// The other monitors' modes next to the virtual monitor and alone, reached from `start`.
+    fn modes_from(start: &Layout) -> Res<[Vec<String>; 2]> {
+        start.apply()?;
+        timed("create @120 from the starting layout", || {
+            Vdd::detect()?.create(mode(120))
+        })?;
+        let extended = others()?;
+        take_off()?;
+        Ok([extended, others()?])
+    }
+
     fn measure(primary: bool) -> Res<()> {
         // SAFETY: called before this process creates any window.
         unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }?;
-        let mut vdd = Vdd::detect()?;
-        timed("remove (from the starting layout)", || vdd.remove())?;
+        let start = Layout::active()?;
+        let first = modes_from(&start)?;
+        println!(
+            "other monitors, extended: {:?}; alone: {:?}",
+            first[0], first[1]
+        );
         for _ in 0..RUNS {
-            timed("create @120", || vdd.create(mode(120)))?;
-            timed("remove", || vdd.remove())?;
+            timed("create @120", || Vdd::detect()?.create(mode(120)))?;
+            take_off()?;
         }
+        let mut vdd = Vdd::detect()?;
         let m = timed("create @120", || vdd.create(mode(120)))?;
         println!("monitor {} on adapter LUID {:#x}", m.name, m.adapter_luid);
         timed("create @120 again (no change)", || vdd.create(mode(120)))?;
@@ -200,6 +239,23 @@ mod spike {
             print("layout while measuring", &Layout::active()?);
             frame_rate("@120, the virtual monitor is primary", &m)?;
         }
+        let last = modes_from(&start)?;
+        if last != first {
+            return Err(format!("THE OTHER MONITORS' MODES CHANGED: {first:?} -> {last:?}").into());
+        }
+        // A session on a monitor that was already on must leave it as it was.
+        start.apply()?;
+        let mut vdd = Vdd::detect()?;
+        timed("create @120 from the starting layout", || {
+            vdd.create(mode(120))
+        })?;
+        timed("put back", || vdd.remove())?;
+        let now = Layout::active()?;
+        if now.describe() != start.describe() {
+            print("after putting back", &now);
+            return Err("the starting layout was not put back by `remove`".into());
+        }
+        println!("the other monitors' modes are unchanged; `remove` put the start back");
         Ok(())
     }
 

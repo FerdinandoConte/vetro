@@ -2,6 +2,8 @@
 //! grace period after it, so a short Wi-Fi drop does not reshuffle the owner's windows.
 
 use crate::log;
+use std::fs::File;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use vetro_display::{Error, Mode, Monitor, VirtualDisplay};
@@ -18,6 +20,11 @@ struct State {
     /// Bumped by every session that takes the monitor and by [`Display::remove_now`], so the
     /// removal timer of an earlier session does nothing.
     holder: u64,
+    /// A `create` worked and is not undone yet. Without it the monitor is not ours to touch.
+    held: bool,
+    /// This file exists while the engine has turned on a monitor that was off, so that after a
+    /// crash the next engine knows the monitor is Vetro's and not the owner's.
+    marker: Option<PathBuf>,
 }
 
 /// A session's hold on the monitor. Dropping it starts the grace period.
@@ -27,8 +34,13 @@ pub(crate) struct Lease {
 }
 
 impl Display {
-    pub fn new(vdd: Box<dyn VirtualDisplay>, grace: Duration) -> Self {
-        let state = Arc::new(Mutex::new(State { vdd, holder: 0 }));
+    pub fn new(vdd: Box<dyn VirtualDisplay>, grace: Duration, marker: Option<PathBuf>) -> Self {
+        let state = Arc::new(Mutex::new(State {
+            vdd,
+            holder: 0,
+            held: false,
+            marker,
+        }));
         Self { state, grace }
     }
 
@@ -47,7 +59,7 @@ impl Display {
             display: self.clone(),
             holder: state.holder,
         };
-        let created = state.vdd.create(mode);
+        let created = state.create(mode);
         // `lease` locks when it drops on the error path below.
         drop(state);
         let monitor = created?;
@@ -59,26 +71,86 @@ impl Display {
         Ok((lease, monitor))
     }
 
-    /// Removes the monitor without a grace period: at start (a crashed engine left it) and at a
-    /// clean stop. Blocks.
+    /// At engine start: takes off the monitor an engine that crashed left on, and no other.
+    /// Blocks.
+    pub fn recover(&self) {
+        let mut state = self.lock();
+        let left_by_us = state.marker.as_ref().is_some_and(|m| m.exists());
+        match (state.vdd.is_on(), left_by_us) {
+            (Ok(true), true) => {
+                log(format_args!(
+                    "the last engine did not stop cleanly: removing its virtual monitor"
+                ));
+                state.held = true;
+                state.remove();
+            }
+            (Ok(true), false) => log(format_args!(
+                "the virtual monitor is already on, not by Vetro: left as it is"
+            )),
+            (Ok(false), _) => state.unmark(),
+            (Err(e), _) => log(format_args!("virtual monitor state unknown: {e}")),
+        }
+    }
+
+    /// Removes the monitor without a grace period, at a clean stop. Blocks.
     pub fn remove_now(&self) {
         let mut state = self.lock();
         state.holder += 1;
-        remove(&mut state);
+        state.remove();
     }
 
     /// Removes the monitor unless another session took it since.
     fn expire(&self, holder: u64) {
         let mut state = self.lock();
         if state.holder == holder {
-            remove(&mut state);
+            state.remove();
         }
     }
 }
 
-fn remove(state: &mut State) {
-    if let Err(e) = state.vdd.remove() {
-        log(format_args!("virtual monitor not removed: {e}"));
+impl State {
+    fn create(&mut self, mode: Mode) -> Result<Monitor, Error> {
+        // A monitor that is on already is not Vetro's: no marker, and `remove` puts it back.
+        if !self.held && !self.vdd.is_on()? {
+            self.mark()?;
+        }
+        let created = self.vdd.create(mode);
+        if created.is_ok() {
+            self.held = true;
+        } else if !self.held && self.vdd.is_on() == Ok(false) {
+            self.unmark();
+        }
+        created
+    }
+
+    fn remove(&mut self) {
+        if !self.held {
+            return;
+        }
+        match self.vdd.remove() {
+            Ok(()) => {
+                self.held = false;
+                self.unmark();
+            }
+            Err(e) => log(format_args!("virtual monitor not removed: {e}")),
+        }
+    }
+
+    fn mark(&self) -> Result<(), Error> {
+        let Some(m) = &self.marker else { return Ok(()) };
+        // On disk before the desktop changes, so it also survives a power cut.
+        File::create(m)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| Error::Os(format!("{}: {e}", m.display())))
+    }
+
+    fn unmark(&self) {
+        if let Some(m) = &self.marker
+            && let Err(e) = std::fs::remove_file(m)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            log(format_args!("{}: {e}", m.display()));
+        }
     }
 }
 
@@ -116,14 +188,20 @@ mod tests {
     struct Fake {
         calls: Arc<Mutex<Vec<String>>>,
         fail: Arc<Mutex<bool>>,
+        on: Arc<Mutex<bool>>,
     }
 
     impl VirtualDisplay for Fake {
+        fn is_on(&self) -> Result<bool, Error> {
+            Ok(*self.on.lock().unwrap())
+        }
+
         fn create(&mut self, mode: Mode) -> Result<Monitor, Error> {
             if *self.fail.lock().unwrap() {
                 return Err(Error::DriverMissing);
             }
             self.calls.lock().unwrap().push(mode.to_string());
+            *self.on.lock().unwrap() = true;
             Ok(Monitor {
                 name: "fake".into(),
                 adapter_luid: 7,
@@ -132,6 +210,7 @@ mod tests {
 
         fn remove(&mut self) -> Result<(), Error> {
             self.calls.lock().unwrap().push("remove".into());
+            *self.on.lock().unwrap() = false;
             Ok(())
         }
     }
@@ -144,7 +223,7 @@ mod tests {
 
     fn display() -> (Fake, Display) {
         let fake = Fake::default();
-        (fake.clone(), Display::new(Box::new(fake), GRACE))
+        (fake.clone(), Display::new(Box::new(fake), GRACE, None))
     }
 
     #[test]
@@ -184,6 +263,65 @@ mod tests {
         assert_eq!(d.acquire(mode(60)).err(), Some(Error::DriverMissing));
         std::thread::sleep(GRACE * 2);
         assert_eq!(fake.calls(), ["2960x1848@120", "remove"]);
+    }
+
+    /// Each test has its own marker file.
+    fn marked(test: &str) -> (Fake, Display, PathBuf) {
+        let marker = std::env::temp_dir().join(format!("vetro-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        let fake = Fake::default();
+        let d = Display::new(Box::new(fake.clone()), GRACE, Some(marker.clone()));
+        (fake, d, marker)
+    }
+
+    #[test]
+    fn the_marker_is_there_exactly_while_vetro_has_turned_the_monitor_on() {
+        let (fake, d, marker) = marked("marker");
+        *fake.fail.lock().unwrap() = true;
+        assert!(d.acquire(mode(120)).is_err());
+        assert!(!marker.exists(), "nothing was turned on");
+        *fake.fail.lock().unwrap() = false;
+        let lease = d.acquire(mode(120)).unwrap();
+        assert!(marker.exists());
+        d.remove_now();
+        assert!(!marker.exists());
+        drop(lease);
+
+        // Turned on by the owner: never marked, so a crash here leaves it on.
+        *fake.on.lock().unwrap() = true;
+        let _lease = d.acquire(mode(120)).unwrap();
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn at_start_only_a_marked_monitor_is_removed() {
+        let (fake, d, marker) = marked("recover");
+        *fake.on.lock().unwrap() = true;
+        d.recover();
+        d.remove_now();
+        assert!(fake.calls().is_empty(), "on, no marker: left alone");
+
+        File::create(&marker).unwrap();
+        d.recover();
+        assert_eq!(fake.calls(), ["remove"]);
+        assert!(!marker.exists());
+
+        // The owner switched it off after the crash: only the marker goes.
+        File::create(&marker).unwrap();
+        d.recover();
+        assert_eq!(fake.calls().len(), 1);
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn a_monitor_that_was_never_created_is_never_removed() {
+        let (fake, d) = display();
+        *fake.on.lock().unwrap() = true;
+        *fake.fail.lock().unwrap() = true;
+        assert!(d.acquire(mode(120)).is_err());
+        std::thread::sleep(GRACE * 2);
+        d.remove_now();
+        assert!(fake.calls().is_empty(), "the owner's monitor stays on");
     }
 
     #[test]

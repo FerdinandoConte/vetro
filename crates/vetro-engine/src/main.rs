@@ -37,6 +37,7 @@ async fn run(mut cfg: config::Config) -> Result<(), String> {
     let path = config::identity_path(|k| std::env::var_os(k))?;
     cfg.paired_file = Some(config::paired_path(|k| std::env::var_os(k))?);
     let dir = path.parent().ok_or("identity path has no directory")?;
+    cfg.vdd_marker = Some(dir.join("virtual-monitor-on"));
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let identity =
         Identity::load_or_generate(&path).map_err(|e| format!("{}: {e}", path.display()))?;

@@ -72,7 +72,7 @@ impl fmt::Display for Error {
                 }
                 write!(
                     f,
-                    "); add it with the administrator step tools/vdd-admin.ps1 -Mode {wanted}"
+                    "); add it with the administrator step tools/vdd-admin.ps1 -Apply -Mode {wanted}"
                 )
             }
             Self::OnlyDisplay => f.write_str("the virtual monitor is the only active display"),
@@ -83,15 +83,20 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// One virtual monitor. Both calls block (Windows takes up to seconds to change the desktop)
+/// One virtual monitor. `create` and `remove` block (Windows takes up to seconds to change the desktop)
 /// and read the real state, so they also work on a monitor a crashed engine left behind.
 pub trait VirtualDisplay: Send {
+    /// Whether the monitor is on the desktop now, whoever put it there (changes nothing).
+    fn is_on(&self) -> Result<bool, Error>;
+
     /// Puts the monitor on the desktop in `mode`, or switches it to `mode` if it is there
     /// already; changes nothing when it already runs in `mode`. On an error the previous
     /// layout is restored.
     fn create(&mut self, mode: Mode) -> Result<Monitor, Error>;
 
-    /// Takes the monitor off the desktop; `Ok` when it is not there.
+    /// Undoes `create`: takes the monitor off the desktop, or, if it was already on before the
+    /// first `create`, puts the layout of that moment back. Without an earlier `create` it takes
+    /// the monitor off. `Ok` when it is not there.
     fn remove(&mut self) -> Result<(), Error>;
 }
 
@@ -125,7 +130,8 @@ mod tests {
         }
         .to_string();
         assert!(
-            e.contains("2960x1848@60 2960x1848@120") && e.ends_with("-Mode 2960x1848@90"),
+            e.contains("2960x1848@60 2960x1848@120")
+                && e.ends_with("vdd-admin.ps1 -Apply -Mode 2960x1848@90"),
             "{e}"
         );
     }

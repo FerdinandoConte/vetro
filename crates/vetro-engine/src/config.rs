@@ -58,6 +58,9 @@ pub struct Config {
     /// passes its own display to `Engine::with_display`.
     pub vdd: bool,
     pub vdd_grace: Duration,
+    /// Exists while the engine has the virtual monitor on; after a crash the next engine removes
+    /// the monitor only if it finds this file. `None` (tests): never.
+    pub vdd_marker: Option<PathBuf>,
     pub pattern: TestPattern,
     pub telemetry_out: Option<PathBuf>,
     pub pair: bool,
@@ -74,6 +77,7 @@ impl Default for Config {
             bind: DEFAULT_BIND.parse().expect("valid default address"),
             vdd: true,
             vdd_grace: VDD_GRACE,
+            vdd_marker: None,
             pattern: TestPattern::MovingBars,
             telemetry_out: None,
             pair: false,

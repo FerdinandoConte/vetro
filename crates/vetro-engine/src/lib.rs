@@ -198,6 +198,7 @@ impl Engine {
             listen: bind.to_string(),
             pairing: false,
             session: None,
+            problem: None,
             devices: devices(&host.paired()),
         };
         let (kick, kick_rx) = mpsc::channel(1);
@@ -223,16 +224,21 @@ impl Engine {
     }
 
     /// Gives each session a virtual monitor in the client's mode. The engine owns that monitor:
-    /// [`Engine::run`] removes it when it starts (a crashed engine may have left it) and stops.
+    /// [`Engine::run`] removes it when it stops, and when it starts if a crashed engine left it
+    /// (`Config::vdd_marker`).
     pub fn with_display(mut self, vdd: Box<dyn VirtualDisplay>) -> Self {
-        self.display = Some(Display::new(vdd, self.cfg.vdd_grace));
+        self.display = Some(Display::new(
+            vdd,
+            self.cfg.vdd_grace,
+            self.cfg.vdd_marker.clone(),
+        ));
         self
     }
 
-    /// Takes the virtual monitor off the desktop, off the async workers (it blocks).
-    async fn remove_display(&self) {
+    /// Runs `f` on the virtual monitor, if there is one, off the async workers (it blocks).
+    async fn with_monitor(&self, f: fn(&Display)) {
         if let Some(d) = self.display.clone() {
-            let _ = tokio::task::spawn_blocking(move || d.remove_now()).await;
+            let _ = tokio::task::spawn_blocking(move || f(&d)).await;
         }
     }
 
@@ -267,7 +273,7 @@ impl Engine {
     /// telemetry.
     pub async fn run(mut self, shutdown: impl Future<Output = ()>) -> Result<(), Error> {
         let mut kick = self.kick.take().expect("`run` consumes self");
-        self.remove_display().await;
+        self.with_monitor(Display::recover).await;
         let advertiser = self.advertise();
         let (tx, mut sessions) = mpsc::channel::<HostSession>(1);
         let shared = self.shared.clone();
@@ -318,7 +324,7 @@ impl Engine {
         }
 
         acceptor.abort();
-        self.remove_display().await;
+        self.with_monitor(Display::remove_now).await;
         if let Some(a) = advertiser {
             // Withdraw first, so no tablet is sent to an engine that is going away. The goodbye
             // waits on a thread: not on an async worker.
@@ -448,7 +454,13 @@ impl Engine {
             }
         };
         s.close(code);
-        shared.publish(|st| st.session = None);
+        shared.publish(|st| {
+            st.session = None;
+            // The tablet is told only "PC error" (close code 4): the reason is for the tray.
+            if code == close_code::HOST_ERROR && st.problem.is_none() {
+                st.problem = Some(format!("{why} (no working hardware video encoder?)"));
+            }
+        });
         drop(streams);
         // Joining the source thread blocks up to `source::MAX_BLOCK`: not on an async worker.
         let _ = tokio::task::spawn_blocking(move || drop(stream)).await;
@@ -574,11 +586,13 @@ impl Engine {
                     .map_err(|_| Error::HostError)?
                     .map_err(|e| {
                         log(format_args!("virtual monitor: {e}"));
+                        self.shared.publish(|st| st.problem = Some(e.to_string()));
                         Error::HostError
                     })?;
                 (Some(lease), Some(monitor.adapter_luid))
             }
         };
+        self.shared.publish(|st| st.problem = None);
         // Opening a hardware encoder takes a few hundred ms: off the async workers.
         let (source, profile, live_retarget) = tokio::task::spawn_blocking(move || {
             open_source(pattern, &candidates, adapter, w, h, hz, kbps)

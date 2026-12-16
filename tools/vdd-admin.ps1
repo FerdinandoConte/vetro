@@ -11,15 +11,16 @@
     1. Driver (only if no device has hardware id Root\MttVDD): copies the bundle (-Source) to a new folder under
        Program Files, which only administrators can write, and checks it THERE: every file against the SHA-256 list inside
        this script, and the signature and signer of MttVDD.cat. Then creates the device and installs the driver on it.
-       An installed driver of another version is reported and left as it is.
+       An installed driver of another version is reported and left as it is. A device without a driver (an install that
+       failed half way) is removed first and counts as missing.
     2. Folder: C:\VirtualDisplayDriver gets an ACL with full access for Administrators and SYSTEM and read access for
        Users and LOCAL SERVICE (the account the driver runs as). Today any program of any user can rewrite the settings.
        The Vetro engine never writes there, so it needs no entry of its own.
     3. Modes: adds each -Mode missing from vdd_settings.xml (written atomically) and restarts the virtual display device,
        because the driver reads the file only when its device starts.
-  The folder's earlier ACL and settings are kept in C:\VirtualDisplayDriver\vetro-backup.json.
+  The folder's earlier ACL, owners and settings are kept in C:\VirtualDisplayDriver\vetro-backup.json.
 
-  -Undo puts that ACL and those settings back (and restarts the device if the settings changed).
+  -Undo puts the ACL, the owners and those settings back (and restarts the device if the settings changed).
   -RemoveDriver removes the virtual display device and its driver package.
 
 .EXAMPLE
@@ -172,7 +173,26 @@ function Set-Dacl([string]$Dir, [string]$Sddl) {
 function Invoke-Checked([string]$Exe, [string[]]$Arguments) {
     Write-Host "  > $Exe $($Arguments -join ' ')"
     & $Exe @Arguments | Out-Host
+    if ($LASTEXITCODE -eq 3010) { Write-Warning 'done, but Windows must restart to finish it'; return }
     if ($LASTEXITCODE -ne 0) { throw "$Exe failed with exit code $LASTEXITCODE" }
+}
+
+function Get-Owners([string]$Dir) {
+    foreach ($i in @(Get-Item -LiteralPath $Dir -Force) + @(Get-ChildItem -LiteralPath $Dir -Recurse -Force)) {
+        @{ path = $i.FullName; owner = (Get-Acl -LiteralPath $i.FullName).GetOwner([Security.Principal.SecurityIdentifier]).Value }
+    }
+}
+
+# Owners and ACL from the backup file. The ACL comes last but one and the backup goes last: until the ACL is back the folder
+# is still locked, so after a failure -Undo can run again.
+function Restore-Folder([string]$Dir, [string]$BackupFile) {
+    $b = [IO.File]::ReadAllText($BackupFile) | ConvertFrom-Json
+    foreach ($o in $b.owners) {
+        if (Test-Path -LiteralPath $o.path) { Invoke-Checked 'icacls.exe' @($o.path, '/setowner', "*$($o.owner)", '/L', '/Q') }
+    }
+    Write-Host "ACL: putting the earlier one back on ${Dir}: $($b.dacl)"
+    Set-Dacl $Dir $b.dacl
+    Remove-Item -LiteralPath $BackupFile -Force
 }
 
 # A link planted in the folder would redirect what an administrator writes.
@@ -203,9 +223,15 @@ function Test-Catalog([string]$Dir) {
     $sig.SignerCertificate.Subject
 }
 
-function Get-Vdd { @(Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object { $_.HardwareID -contains $HwId }) }
+# Every class: a device whose driver install failed may have none.
+function Get-Vdd { @(Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.HardwareID -contains $HwId }) }
 
-# The steps of `devcon install <inf> <hwid>`: create a root-enumerated device, then install the driver on it.
+function Get-DriverVersion($Device) {
+    (Get-PnpDeviceProperty -InstanceId $Device.InstanceId -KeyName 'DEVPKEY_Device_DriverVersion' -ErrorAction SilentlyContinue).Data
+}
+
+# The steps of `devcon install <inf> <hwid>`: create a root-enumerated device, then install the driver on it. If that fails
+# the device is removed again.
 function Install-Driver([string]$Inf) {
     Add-Type -TypeDefinition @'
 using System;
@@ -242,10 +268,15 @@ public static class VddSetup {
             byte[] ids = Encoding.Unicode.GetBytes(hwid + "\0\0"); // REG_MULTI_SZ
             Check(SetupDiSetDeviceRegistryProperty(set, ref d, 1 /*SPDRP_HARDWAREID*/, ids, (uint)ids.Length), "SetupDiSetDeviceRegistryProperty");
             Check(SetupDiCallClassInstaller(0x19 /*DIF_REGISTERDEVICE*/, set, ref d), "DIF_REGISTERDEVICE");
+            bool reboot;
+            if (!UpdateDriverForPlugAndPlayDevices(IntPtr.Zero, hwid, inf, 1 /*INSTALLFLAG_FORCE*/, out reboot)) {
+                var why = new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+                bool removed = SetupDiCallClassInstaller(0x05 /*DIF_REMOVE*/, set, ref d);
+                throw new Exception("the driver was not installed: " + why.Message + (removed
+                    ? " (the new device was removed again)" : " (and the new device could not be removed; -Apply removes it next time)"));
+            }
+            return reboot;
         } finally { SetupDiDestroyDeviceInfoList(set); }
-        bool reboot;
-        Check(UpdateDriverForPlugAndPlayDevices(IntPtr.Zero, hwid, inf, 1 /*INSTALLFLAG_FORCE*/, out reboot), "UpdateDriverForPlugAndPlayDevices");
-        return reboot;
     }
 }
 '@
@@ -313,6 +344,22 @@ function Invoke-SelfTest {
         } finally { Set-Dacl $dir $before.GetSecurityDescriptorSddlForm('Access') }
         Ok 'undo gives the same ACL back' ((Get-Rules ([IO.Directory]::GetAccessControl($dir))) -eq (Get-Rules $before))
 
+        # The folder part of -Undo. The owner is the account running this, which needs no administrator rights.
+        $bak = Join-Path $dir $Backup
+        $sddl = $before.GetSecurityDescriptorSddlForm('Access')
+        Write-Atomic $bak (@{ dacl = 'not an ACL'; owners = @(Get-Owners $dir); settings = $two } | ConvertTo-Json -Depth 4)
+        Throws 'a failed undo is reported' { Restore-Folder $dir $bak } '*'
+        Ok 'and keeps its backup' (Test-Path -LiteralPath $bak)
+        $owners = @(Get-Owners $dir)
+        Ok 'the folder and its files have an owner in the backup' ($owners.Count -eq 3 -and -not @($owners | Where-Object { $_.owner -notlike 'S-1-*' }))
+        Write-Atomic $bak (@{ dacl = $sddl; owners = $owners; settings = $two } | ConvertTo-Json -Depth 4)
+        Restore-Folder $dir $bak
+        Ok 'a good undo restores the ACL and then deletes the backup' ((Get-Rules ([IO.Directory]::GetAccessControl($dir))) -eq (Get-Rules $before) -and -not (Test-Path -LiteralPath $bak))
+
+        Invoke-Checked 'cmd.exe' @('/c', 'exit 3010') 3>$null
+        Ok 'exit code 3010 (restart needed) is not a failure' $true
+        Throws 'another exit code is' { Invoke-Checked 'cmd.exe' @('/c', 'exit 5') } '*exit code 5*'
+
         # Bundle: a wrong file, a missing file and an unsigned catalog.
         $b = Join-Path $dir 'bundle'; New-Item -ItemType Directory -Path $b | Out-Null
         Throws 'an incomplete bundle is refused' { Test-Bundle $b } '*0 files*'
@@ -356,9 +403,7 @@ if ($Undo) {
     $b = [IO.File]::ReadAllText($saved) | ConvertFrom-Json
     $changed = $b.settings -and ([IO.File]::ReadAllText($file) -cne $b.settings)
     if ($changed) { Write-Host "Settings: putting the earlier $file back."; Write-Atomic $file $b.settings }
-    Remove-Item -LiteralPath $saved -Force
-    Write-Host "ACL: putting the earlier one back on ${ConfDir}: $($b.dacl)"
-    Set-Dacl $ConfDir $b.dacl
+    Restore-Folder $ConfDir $saved
     if ($changed) { Write-Host 'Device: restarting it (the screens may flicker).'; Restart-Vdd }
     Write-Host 'Undone. The driver itself stays installed (-RemoveDriver removes it).'
     exit 0
@@ -366,7 +411,9 @@ if ($Undo) {
 
 # Plan and -Apply share the checks, so the plan shows what -Apply would do.
 $wanted = @($Mode | ForEach-Object { $_ -split ',' } | Where-Object { $_ } | ForEach-Object { ConvertTo-Mode $_.Trim() })
-$devices = Get-Vdd
+$found = Get-Vdd
+$devices = @($found | Where-Object { Get-DriverVersion $_ })
+$broken = @($found | Where-Object { -not (Get-DriverVersion $_) })
 $folder = Test-Path -LiteralPath $ConfDir
 $locked = $folder -and (Test-Locked $ConfDir)
 $text = if ($folder -and (Test-Path -LiteralPath $file)) { [IO.File]::ReadAllText($file) } else { $null }
@@ -375,11 +422,11 @@ $write = $new -cne $text
 
 Write-Host $(if ($plan) { 'PLAN (nothing is changed; -Apply does it):' } else { 'APPLYING:' })
 if ($devices) {
-    $version = (Get-PnpDeviceProperty -InstanceId $devices[0].InstanceId -KeyName 'DEVPKEY_Device_DriverVersion').Data
+    $version = Get-DriverVersion $devices[0]
     $dll = Join-Path $env:SystemRoot 'System32\drivers\UMDF\MttVDD.dll'
     $pinned = (Test-Path -LiteralPath $dll) -and $PinnedFiles.Contains((Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash.ToLowerInvariant())
     Write-Host "  1. driver: installed ($($devices[0].InstanceId), version $version, $(if ($pinned) { 'the pinned release' } else { 'NOT the release pinned in this repository' })); left as it is"
-} else { Write-Host "  1. driver: missing; install the pinned release from $Source" }
+} else { Write-Host "  1. driver: missing; install the pinned release from $Source$(if ($broken) { ' (after removing a device left without a driver)' })" }
 Write-Host "  2. folder ${ConfDir}: $(if ($locked) { 'already read-only for normal programs' } elseif ($folder) { 'make it read-only for normal programs' } else { 'create it, read-only for normal programs' })"
 Write-Host "  3. modes: $(if ($write) { "write $file with $($wanted -join ', ')$(if ($devices) { ' and restart the virtual display device' })" } else { "$($wanted -join ', ') already there; file unchanged" })"
 if ($plan) { exit 0 }
@@ -404,7 +451,8 @@ try {
     if (-not $locked) {
         Assert-NoLinks $ConfDir
         $old = [IO.Directory]::GetAccessControl($ConfDir).GetSecurityDescriptorSddlForm('Access')
-        Write-Host "ACL of ${ConfDir}: was $old"
+        $owners = @(Get-Owners $ConfDir)
+        Write-Host "ACL of ${ConfDir}: was $old; owner $($owners[0].owner)"
         Write-Host "ACL of ${ConfDir}: now $LockedDacl, owner Administrators"
         # The owner first: an owner can always change the ACL back.
         Invoke-Checked 'icacls.exe' @($ConfDir, '/setowner', '*S-1-5-32-544', '/T', '/L', '/Q')
@@ -416,13 +464,14 @@ try {
         $text = if (Test-Path -LiteralPath $file) { [IO.File]::ReadAllText($file) } else { $null }
         $new = Add-SettingsModes $(if ($text) { $text } else { $BaseSettings }) $wanted
         $write = $new -cne $text
-        Write-Atomic $saved (@{ dacl = $old; settings = $text } | ConvertTo-Json)
+        Write-Atomic $saved (@{ dacl = $old; owners = $owners; settings = $text } | ConvertTo-Json -Depth 4)
         $extra = @(Get-ChildItem -LiteralPath $ConfDir -Force | Where-Object { $_.Name -notin $Settings, $Backup })
         if ($extra) { Write-Warning "other files in ${ConfDir}, not written by Vetro: $($extra.Name -join ', ')" }
     }
     if ($write) { Write-Host "Settings: writing $file ($((Get-SettingsModes $new) -join ', '))"; Write-Atomic $file $new }
 
     if (-not $devices) {
+        foreach ($d in $broken) { Invoke-Checked 'pnputil.exe' @('/remove-device', $d.InstanceId) }
         Write-Host "Driver: creating the device $HwId and installing the driver (Windows may ask to trust the publisher)."
         if (Install-Driver (Join-Path $pkg 'MttVDD.inf')) { Write-Host 'Windows asks for a restart to finish.' }
     } elseif ($write) {

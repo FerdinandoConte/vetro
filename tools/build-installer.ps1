@@ -4,11 +4,12 @@
 
 .DESCRIPTION
   1. tools/fetch-tauri-cli.ps1, fetch-ffmpeg.ps1 and fetch-vdd.ps1 (pinned, SHA-256 checked, skipped when already there)
-  2. tools/gen-notices.ps1 (target/installer/THIRD-PARTY-NOTICES.md); with -Version it refuses GPL-only libraries in the FFmpeg build
+  2. tools/gen-notices.ps1 (target/installer/THIRD-PARTY-NOTICES.md), which refuses an FFmpeg build with GPL or uncovered code
   3. cargo build --release -p vetro-engine
   4. cargo tauri build with the pinned tauri-cli (never the one on PATH, so CI and your PC build the same way)
   0. refuses a non-MSVC Rust toolchain (the GNU tray cannot start: WebView2Loader.dll is not bundled)
-  5. tools/check-crt.ps1 on both executables (imports only Windows DLLs and bundled ones: no dynamic Visual C++ runtime, no loose DLL)
+  5. tools/check-crt.ps1 on both executables and the FFmpeg DLLs (imports only Windows DLLs and bundled ones: no dynamic Visual C++
+     or C++ runtime, no loose DLL)
   The result is target/release/bundle/nsis/Vetro_<version>_x64-setup.exe. It is NOT signed (Windows SmartScreen warns).
   Nothing is installed or run; no administrator rights. Run it only when the PC is idle (CLAUDE.md, machine etiquette).
 
@@ -43,9 +44,8 @@ Invoke-Step 'fetch-tauri-cli' { powershell -NoProfile -ExecutionPolicy Bypass -F
 $env:PATH = (Join-Path $RepoRoot 'third_party\tauri-cli') + ';' + $env:PATH
 Invoke-Step 'fetch-ffmpeg' { powershell -NoProfile -ExecutionPolicy Bypass -File tools\fetch-ffmpeg.ps1 }
 Invoke-Step 'fetch-vdd' { powershell -NoProfile -ExecutionPolicy Bypass -File tools\fetch-vdd.ps1 }
-# GPL-only code in the FFmpeg build (issue #67) is tolerated in a PR/CI build (no -Version) and refused in a release.
-[string[]]$noticeArgs = if ($Version) { @() } else { @('-AllowGplDeps') }
-Invoke-Step 'gen-notices' { powershell -NoProfile -ExecutionPolicy Bypass -File tools\gen-notices.ps1 @noticeArgs }
+# Also the FFmpeg closure and GPL gate (tools/ffmpeg/check-closure.ps1): fails on anything linked that the notices do not cover.
+Invoke-Step 'gen-notices' { powershell -NoProfile -ExecutionPolicy Bypass -File tools\gen-notices.ps1 }
 Invoke-Step 'cargo build engine' { cargo build --release -p vetro-engine }
 
 # Config overlays, merged in order by tauri-cli: the bundle, then the version (a file: no quoting trouble).
@@ -61,6 +61,6 @@ if ($Version) {
 Invoke-Step 'cargo tauri build' { Push-Location apps\tray; try { cargo tauri build @configs } finally { Pop-Location } }
 # The DLLs the installer puts next to the exes (destinations in the bundle overlay) may be imported; everything else must be Windows' own.
 $bundledDlls = ((Get-Content -Raw installer\tauri.conf.json | ConvertFrom-Json).bundle.resources.PSObject.Properties.Value | Where-Object { $_ -like '*.dll' }) -join ','
-Invoke-Step 'check-crt' { powershell -NoProfile -ExecutionPolicy Bypass -File tools\check-crt.ps1 -Bundled $bundledDlls target\release\Vetro.exe target\release\vetro-engine.exe }
+Invoke-Step 'check-crt' { powershell -NoProfile -ExecutionPolicy Bypass -File tools\check-crt.ps1 -Bundled $bundledDlls target\release\Vetro.exe target\release\vetro-engine.exe third_party\ffmpeg\bin\avutil-60.dll third_party\ffmpeg\bin\avcodec-62.dll }
 
 Get-ChildItem 'target\release\bundle\nsis\*-setup.exe' | ForEach-Object { Write-Host "Installer: $($_.FullName) ($([math]::Round($_.Length / 1MB, 1)) MB)" }

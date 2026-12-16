@@ -258,6 +258,11 @@ impl Host {
         self.trust.stop_pairing();
     }
 
+    /// Whether a pairing window is open (a live token): unknown devices may finish the handshake.
+    pub fn pairing_open(&self) -> bool {
+        self.trust.pairing_open(Instant::now())
+    }
+
     /// Forgets a client: its next handshake is rejected. Returns whether it was paired.
     /// Sessions already running are the caller's to close (M1-12).
     pub fn unpair(&self, client: &Fingerprint) -> bool {
@@ -573,6 +578,12 @@ impl HostSession {
             cursor.split().freeze()
         };
         Ok(self.conn.send_datagram(dgram)?)
+    }
+
+    /// Queues one datagram as given. Tests only: a client test sends part of a frame with it.
+    #[cfg(feature = "test-util")]
+    pub fn send_raw_datagram(&self, dgram: &[u8]) -> Result<(), Error> {
+        Ok(self.conn.send_datagram(Bytes::copy_from_slice(dgram))?)
     }
 
     pub fn rtt(&self) -> Duration {

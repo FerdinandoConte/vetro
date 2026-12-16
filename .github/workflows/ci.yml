@@ -20,15 +20,29 @@ env:
 # Required status checks on main: "rust (windows-latest)", "rust (ubuntu-latest)",
 # "supply-chain (windows-latest)", "supply-chain (ubuntu-latest)", "android".
 # Renaming a job, a matrix entry or a runner renames the check and breaks the required-check rule on main.
+# "rust" needs "ffmpeg" (the Windows tests run against its build). It runs with `if: !cancelled()` so both required rust
+# checks always report: when ffmpeg fails, rust (windows-latest) fails at its first step and rust (ubuntu-latest) runs
+# as usual. Without that `if`, a failed ffmpeg would skip rust, and GitHub counts a skipped required check as passing.
 jobs:
+  # Vetro's own minimal LGPL FFmpeg (issue #67): built on Linux only when tools/ffmpeg/build.sh changes, cached otherwise.
+  ffmpeg:
+    uses: ./.github/workflows/ffmpeg.yml
+
   rust:
     name: rust (${{ matrix.os }})
+    needs: ffmpeg
+    if: ${{ !cancelled() }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         os: [windows-latest, ubuntu-latest]
     steps:
+      - if: runner.os == 'Windows' && needs.ffmpeg.result != 'success'
+        run: |
+          echo "::error::ffmpeg job result: ${{ needs.ffmpeg.result }}"
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
@@ -36,18 +50,26 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # The FFmpeg FFI tests (load, version check, AVCodecContext offsets, every backend's
-      # options) need the pinned LGPL build; tools/fetch-ffmpeg.ps1 checks its SHA-256 on
-      # download. Runners have no GPU, so the encode tests skip (they need an Intel adapter).
+      # options) need the pinned LGPL build: the one the ffmpeg job just built or took from its
+      # cache, installed only if it matches the SHA-256 pinned in tools/fetch-ffmpeg.ps1.
+      # Runners have no GPU, so the encode tests skip (they need an Intel adapter).
       - if: runner.os == 'Windows'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          path: third_party/ffmpeg
-          key: ffmpeg-${{ hashFiles('tools/fetch-ffmpeg.ps1') }}
+          name: vetro-ffmpeg
+          path: third_party/ffmpeg-dist
       - if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          powershell -NoProfile -ExecutionPolicy Bypass -File tools/fetch-ffmpeg.ps1
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools/fetch-ffmpeg.ps1 -From third_party/ffmpeg-dist
           "FFMPEG_DIR=$((Get-Location).Path)\third_party\ffmpeg" >> $env:GITHUB_ENV
+          # With the pinned build now installed, -From must still refuse a folder whose zip is not the pinned one.
+          Copy-Item -Recurse third_party/ffmpeg-dist $env:RUNNER_TEMP/bad-dist
+          Set-Content (Get-ChildItem $env:RUNNER_TEMP/bad-dist/*.zip).FullName 'not the pinned zip'
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools/fetch-ffmpeg.ps1 -From $env:RUNNER_TEMP/bad-dist
+          if ($LASTEXITCODE -eq 0) { throw 'fetch-ffmpeg.ps1 -From accepted a zip that is not the pinned one' }
+          "rejected as expected (a garbage zip with -From, pinned build installed)"
+          $global:LASTEXITCODE = 0 # the runner's pwsh wrapper exits with the last native exit code
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
@@ -58,6 +80,7 @@ jobs:
   supply-chain:
     name: supply-chain (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -76,6 +99,7 @@ jobs:
   # Not a required check. Signing comes later (SignPath, issue #29): this installer triggers SmartScreen.
   installer:
     name: installer (unsigned)
+    needs: ffmpeg
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -84,22 +108,15 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          path: third_party/ffmpeg
-          key: ffmpeg-${{ hashFiles('tools/fetch-ffmpeg.ps1') }}
-      # Fetches FFmpeg, VDD and tauri-cli (all pinned, SHA-256 checked), writes the notices, builds the engine and the installer.
+          name: vetro-ffmpeg
+          path: third_party/ffmpeg-dist
+      # FFmpeg from the ffmpeg job (SHA-256 checked against the pin); build-installer.ps1 then finds it installed.
+      - run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/fetch-ffmpeg.ps1 -From third_party/ffmpeg-dist
+      # Fetches VDD and tauri-cli (pinned, SHA-256 checked), writes the notices (closure and GPL gate on the FFmpeg DLLs),
+      # checks the DLL imports, builds the engine and the installer.
       - run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/build-installer.ps1
-      # The release gate: with a version (a release) the build must refuse the GPL-only library in the pinned
-      # FFmpeg (issue #67). This step passes only if that build FAILS at the GPL gate (not for any other reason).
-      - name: Release build must fail while FFmpeg has GPL-only libraries
-        shell: pwsh
-        run: |
-          $out = powershell -NoProfile -ExecutionPolicy Bypass -File tools/build-installer.ps1 -Version 0.0.1-gatetest 2>&1 | Out-String
-          Write-Host $out
-          if ($LASTEXITCODE -eq 0) { throw 'the release gate did not stop a build with GPL-only libraries' }
-          if ($out -notmatch 'GPL-only code in the FFmpeg build \(libzvbi\)') { throw 'the release build failed, but not at the GPL gate (#67)' }
-          $global:LASTEXITCODE = 0
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: vetro-unsigned-installer
@@ -112,6 +129,7 @@ jobs:
   fuzz-smoke:
     name: fuzz-smoke
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -131,6 +149,7 @@ jobs:
   android:
     name: android
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable

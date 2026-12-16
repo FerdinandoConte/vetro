@@ -167,8 +167,8 @@ async fn within<T>(f: impl Future<Output = T>) -> T {
     tokio::time::timeout(TIMEOUT, f).await.expect("timed out")
 }
 
-/// Accepts the session, checks the client's `Capabilities` and configures a 240 Hz stream; waits
-/// until the client has taken the `Configure`.
+/// Accepts the session, checks the client's `Capabilities` and configures a 1 Hz stream (see
+/// [`configure`]); waits until the client has taken the `Configure`.
 async fn configured(rig: &Rig, run: &Running) -> HostSession {
     let mut h = within(async { rig.host.accept().await.unwrap().establish().await })
         .await
@@ -193,12 +193,16 @@ async fn configured(rig: &Rig, run: &Running) -> HostSession {
     h
 }
 
+/// 1 Hz: the client drops a frame still incomplete one frame interval after its first fragment.
+/// Host and client share this test's thread, so the host's sending work for the next frames
+/// runs between two fragments of one frame; at 240 Hz (4.2 ms) a debug build expired frames
+/// in most runs (#60). No test here is about that deadline; the reassembler's own tests are.
 async fn configure(h: &mut HostSession) {
     let c = Configure {
         profile: Profile::HevcMain,
         width: DISPLAY.width,
         height: DISPLAY.height,
-        refresh_mhz: 240_000,
+        refresh_mhz: 1_000,
         bitrate_kbps: 20_000,
     };
     h.control_tx
@@ -375,6 +379,16 @@ async fn client_telemetry(h: &mut HostSession) -> MsgReceiver<TelemetryMessage> 
 
 #[tokio::test]
 async fn link_feedback_is_sent_every_interval_with_the_received_rate() {
+    // The first FEC frame builds reed-solomon-simd's tables: over 100 ms in a debug build, on
+    // the thread the client's report timer shares, which skewed the report intervals (#60).
+    let info = FrameInfo {
+        frame_id: 0,
+        flags: FrameFlags::KEYFRAME,
+        capture_ts_us: 0,
+    };
+    let mut warm = Fragmenter::new();
+    let datagrams = warm.fragment(info, &frame_bytes(0), 1_200, 20).unwrap();
+    assert!(datagrams.len() > 1);
     let rig = Rig::new(true);
     let run = start(&rig, None, vec![]);
     let mut h = configured(&rig, &run).await;
@@ -541,6 +555,36 @@ async fn a_lost_frame_is_requested_as_a_keyframe_with_its_id() {
 }
 
 #[tokio::test]
+async fn a_frame_left_incomplete_by_a_stalled_stream_expires_and_is_requested() {
+    // Nothing arrives after the incomplete frame, so no push expires it: only the client's
+    // frame-interval timer (1 s at 1 Hz) can.
+    let rig = Rig::new(true);
+    let mut run = start(&rig, None, vec![]);
+    let mut h = configured(&rig, &run).await;
+    let mut frag = Fragmenter::new();
+    send(&h, &mut frag, 0, 0);
+    expect_frames(&mut run, [0]).await;
+    let info = FrameInfo {
+        frame_id: 1,
+        flags: FrameFlags::empty(),
+        capture_ts_us: 1,
+    };
+    let max = h.max_datagram_size().unwrap();
+    let datagrams: Vec<Vec<u8>> = frag
+        .fragment(info, &[1; 20_000], max, 0)
+        .unwrap()
+        .map(<[u8]>::to_vec)
+        .collect();
+    assert!(datagrams.len() > 1);
+    for d in &datagrams[1..] {
+        h.send_raw_datagram(d).unwrap();
+    }
+    assert_eq!(keyframe_request(&rig, &mut h).await, 1);
+    let s = run.stats.snapshot();
+    assert_eq!((s.frames_lost, s.keyframe_requests), (1, 1));
+}
+
+#[tokio::test]
 async fn a_frame_the_decoder_had_no_room_for_is_requested_as_a_keyframe() {
     let rig = Rig::new(true);
     let mut run = start(&rig, None, vec![3]);
@@ -562,11 +606,9 @@ async fn a_numbering_restart_requests_a_keyframe() {
     let mut h = configured(&rig, &run).await;
 
     let mut frag = Fragmenter::new();
-    for id in 100..=180 {
-        send(&h, &mut frag, id, 0);
-    }
-    expect_frames(&mut run, 100..=180).await;
-    // 170 frames older than the newest: the host restarted its numbering.
+    send(&h, &mut frag, 100, 0);
+    expect_frames(&mut run, [100]).await;
+    // 90 frames older than the newest, past `RESTART_WINDOW`: the host restarted its numbering.
     send(&h, &mut frag, 10, 0);
     send(&h, &mut frag, 11, 0);
     expect_frames(&mut run, [10, 11]).await;

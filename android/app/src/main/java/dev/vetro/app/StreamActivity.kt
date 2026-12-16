@@ -90,7 +90,6 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
         }
         // From API 35 (our target) windows are edge-to-edge already and the call is deprecated.
         if (Build.VERSION.SDK_INT < 35) window.setDecorFitsSystemWindows(false)
-        hideSystemBars()
 
         val surfaceView = SurfaceView(this)
         surfaceView.holder.addCallback(this)
@@ -108,6 +107,7 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
                 addView(hud, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START))
             },
         )
+        hideSystemBars() // after setContentView: before it there is no decor view and the platform getter throws (issue #20)
         showHud()
     }
 
@@ -138,6 +138,7 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun hideSystemBars() {
+        if (window.peekDecorView() == null) return // no content view yet (e.g. focus event after bad extras)
         window.insetsController?.let {
             it.hide(WindowInsets.Type.systemBars())
             it.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE

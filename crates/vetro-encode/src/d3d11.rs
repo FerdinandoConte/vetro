@@ -41,8 +41,9 @@ fn win(what: &'static str) -> impl FnOnce(windows::core::Error) -> Error {
 }
 
 impl Device {
-    /// Opens a device on the adapter with `luid`, or on the first hardware adapter when `None`.
-    pub fn open(luid: Option<LUID>) -> Result<Self, Error> {
+    /// Opens a device on the adapter with `luid` (`HighPart << 32 | LowPart`), or on the first
+    /// hardware adapter when `None`.
+    pub fn open(luid: Option<u64>) -> Result<Self, Error> {
         // SAFETY: plain factory creation.
         let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.map_err(win("DXGI"))?;
         for i in 0.. {
@@ -55,7 +56,8 @@ impl Device {
             let software = desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0;
             let wanted = match luid {
                 Some(l) => {
-                    l.LowPart == desc.AdapterLuid.LowPart && l.HighPart == desc.AdapterLuid.HighPart
+                    let a = desc.AdapterLuid;
+                    l == u64::from(a.HighPart as u32) << 32 | u64::from(a.LowPart)
                 }
                 None => !software,
             };

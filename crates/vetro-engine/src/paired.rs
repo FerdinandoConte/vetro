@@ -73,9 +73,16 @@ pub fn save(path: &Path, paired: &[Fingerprint]) -> io::Result<()> {
         paired: list,
     })
     .map_err(io::Error::other)?;
-    let tmp = path.with_extension("json.tmp");
+    replace(path, &json)
+}
+
+/// Writes the file whole or not at all.
+pub(crate) fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    // Appended to the whole name: installer/hooks.nsh deletes these files by name.
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
     let mut f = std::fs::File::create(&tmp)?;
-    f.write_all(&json)?;
+    f.write_all(bytes)?;
     f.sync_all()?;
     drop(f);
     // Replaces an existing file (MoveFileExW with MOVEFILE_REPLACE_EXISTING on Windows).

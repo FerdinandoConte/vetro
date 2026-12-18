@@ -1,0 +1,681 @@
+//! The virtual monitor's lifetime (ARCHITECTURE section 5.1): created for a session, kept for a
+//! grace period after it, so a short Wi-Fi drop does not reshuffle the owner's windows.
+
+use crate::log;
+use crate::marker::Marker;
+use std::io::ErrorKind;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+use vetro_display::{Error, Mode, Monitor, Preset, Snapshot, VirtualDisplay};
+
+/// The one virtual monitor, shared by the sessions that follow each other.
+#[derive(Clone)]
+pub(crate) struct Display {
+    state: Arc<Mutex<State>>,
+    grace: Duration,
+}
+
+struct State {
+    vdd: Box<dyn VirtualDisplay>,
+    /// Bumped by every session that takes the monitor and by [`Display::remove_now`], so the
+    /// removal timer of an earlier session does nothing.
+    holder: u64,
+    /// The last failed removal, so that each retry does not log the same line.
+    failure: Option<Error>,
+    /// The desktop as Vetro found it, while it has not been put back yet. Without it the monitor
+    /// is not ours to touch.
+    before: Option<Snapshot>,
+    /// The same for the next engine, if this one is killed ([`Marker`]).
+    marker: Option<PathBuf>,
+}
+
+/// A session's hold on the monitor. Dropping it starts the grace period.
+pub(crate) struct Lease {
+    display: Display,
+    holder: u64,
+}
+
+impl Display {
+    pub fn new(vdd: Box<dyn VirtualDisplay>, grace: Duration, marker: Option<PathBuf>) -> Self {
+        let state = Arc::new(Mutex::new(State {
+            vdd,
+            holder: 0,
+            failure: None,
+            before: None,
+            marker,
+        }));
+        Self { state, grace }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The monitor in `mode`: created, or the one still there from the last session, switched
+    /// if its mode differs. Blocks while Windows changes the desktop.
+    pub fn acquire(&self, mode: Mode) -> Result<(Lease, Monitor), Error> {
+        let start = Instant::now();
+        let mut state = self.lock();
+        state.holder += 1;
+        // Before `create`: if that fails, an earlier session's monitor still gets its timer.
+        let lease = Lease {
+            display: self.clone(),
+            holder: state.holder,
+        };
+        let created = state.create(mode);
+        // `lease` locks when it drops on the error path below.
+        drop(state);
+        let monitor = created?;
+        log(format_args!(
+            "virtual monitor {} at {mode}, ready in {} ms",
+            monitor.name,
+            start.elapsed().as_millis()
+        ));
+        Ok((lease, monitor))
+    }
+
+    /// At engine start: undoes what an engine that was killed left, and nothing else. Blocks.
+    pub fn recover(&self) {
+        let mut state = self.lock();
+        if !state.remove() {
+            // As after a session: a lease that ends now keeps trying.
+            state.holder += 1;
+            let lease = Lease {
+                display: self.clone(),
+                holder: state.holder,
+            };
+            drop(state);
+            drop(lease);
+        }
+    }
+
+    /// Removes the monitor without a grace period, at a clean stop. Blocks.
+    pub fn remove_now(&self) {
+        let mut state = self.lock();
+        state.holder += 1;
+        state.remove();
+    }
+
+    /// Removes the monitor unless another session took it since. `false`: it is still there and
+    /// nobody else will remove it, so try again later (with the lid closed it can be the only
+    /// screen, and then it has to stay).
+    fn expire(&self, holder: u64) -> bool {
+        let mut state = self.lock();
+        state.holder != holder || state.remove()
+    }
+}
+
+impl State {
+    fn create(&mut self, mode: Mode) -> Result<Monitor, Error> {
+        self.adopt()?;
+        let first = self.before.is_none();
+        let before = match &self.before {
+            Some(b) => b.clone(),
+            None => self.vdd.state()?,
+        };
+        self.mark(before.preset, None)?;
+        self.before = Some(before.clone());
+        let created = self.vdd.create(mode);
+        let same = |now: Snapshot| now.layout == before.layout;
+        if created.is_err() && first && self.vdd.state().is_ok_and(same) {
+            self.release();
+        } else {
+            self.record();
+        }
+        created
+    }
+
+    /// Puts the monitor back to how it was. `false`: that failed, try again later.
+    fn remove(&mut self) -> bool {
+        let from_marker = self.before.is_none();
+        let removed = self.adopt().and_then(|()| match &self.before {
+            Some(b) => self.vdd.remove(b),
+            None => Ok(()),
+        });
+        let Err(e) = removed else {
+            self.failure = None;
+            self.release();
+            return true;
+        };
+        if self.failure.as_ref() != Some(&e) {
+            log(format_args!("virtual monitor not put back yet: {e}"));
+        }
+        // With the virtual monitor as the only screen nothing was changed: the marker keeps the
+        // layout to compare with once there is another screen.
+        if e != Error::OnlyDisplay {
+            self.record();
+        }
+        self.failure = Some(e);
+        if from_marker {
+            // The next try compares again: the owner may change the layout until then.
+            self.before = None;
+        }
+        false
+    }
+
+    /// Takes over the monitor an engine that was killed left on, if the marker says so and the
+    /// layout is still the one that engine made. Any other layout is somebody's choice, and
+    /// then the monitor counts as the owner's.
+    fn adopt(&mut self) -> Result<(), Error> {
+        let (None, Some(path)) = (&self.before, &self.marker) else {
+            return Ok(());
+        };
+        let marker = match Marker::load(path) {
+            Ok(None) => return Ok(()),
+            Ok(Some(m)) => m,
+            Err(e) if e.kind() == ErrorKind::InvalidData => {
+                log(format_args!(
+                    "{}: {e}; the screens stay as they are",
+                    path.display()
+                ));
+                self.unmark();
+                return Ok(());
+            }
+            Err(e) => return Err(Error::Os(format!("{}: {e}", path.display()))),
+        };
+        let now = self.vdd.state()?;
+        // Vetro always leaves the monitor extended. Killed in the middle of a change it could not
+        // note the layout: then that has to be enough. As the only screen (lid closed) it cannot be
+        // compared yet: `remove` fails then, and the next try compares again.
+        let left_by_vetro = marker.left.is_none_or(|l| l == now.layout);
+        if now.only || (now.preset == Preset::Extend && left_by_vetro) {
+            if self.failure.is_none() {
+                log(format_args!(
+                    "the last engine did not stop cleanly: its virtual monitor was {:?} before",
+                    marker.before
+                ));
+            }
+            self.before = Some(Snapshot::new(marker.before, ""));
+        } else {
+            log(format_args!(
+                "the screens changed since the last engine was killed: they stay as they are"
+            ));
+            self.unmark();
+        }
+        Ok(())
+    }
+
+    /// Notes the layout Vetro made.
+    fn record(&self) {
+        if let (Some(before), Ok(now)) = (&self.before, self.vdd.state())
+            && let Err(e) = self.mark(before.preset, Some(now.layout))
+        {
+            log(format_args!("{e}"));
+        }
+    }
+
+    fn release(&mut self) {
+        self.before = None;
+        self.unmark();
+    }
+
+    /// On disk before the desktop changes, so it also survives a power cut.
+    fn mark(&self, before: Preset, left: Option<String>) -> Result<(), Error> {
+        let Some(path) = &self.marker else {
+            return Ok(());
+        };
+        Marker::new(before, left)
+            .save(path)
+            .map_err(|e| Error::Os(format!("{}: {e}", path.display())))
+    }
+
+    fn unmark(&self) {
+        if let Some(m) = &self.marker
+            && let Err(e) = std::fs::remove_file(m)
+            && e.kind() != ErrorKind::NotFound
+        {
+            log(format_args!("{}: {e}", m.display()));
+        }
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let (display, holder) = (self.display.clone(), self.holder);
+        // A thread, not a tokio task: the removal blocks, and the lease can drop anywhere.
+        let timer = std::thread::Builder::new()
+            .name("vdd-grace".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(display.grace);
+                    if display.expire(holder) {
+                        break;
+                    }
+                }
+            });
+        if timer.is_err() {
+            self.display.expire(holder);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GRACE: Duration = Duration::from_millis(300);
+
+    fn mode(refresh_hz: u32) -> Mode {
+        Mode {
+            width: 2960,
+            height: 1848,
+            refresh_hz,
+        }
+    }
+
+    const DUPLICATE: &str = "duplicate";
+    /// The layout with the lid closed.
+    const ONLY: &str = "only";
+
+    /// A desktop: how the monitor is, and the layout text.
+    #[derive(Clone)]
+    struct Fake {
+        now: Arc<Mutex<(Preset, String)>>,
+        calls: Arc<Mutex<Vec<String>>>,
+        fail: Arc<Mutex<bool>>,
+        /// How many removals fail.
+        stuck: Arc<Mutex<u32>>,
+        /// A `create` that fails has turned the monitor on and leaves it on.
+        half: Arc<Mutex<bool>>,
+        /// How many reads of the state fail.
+        blind: Arc<Mutex<u32>>,
+        blind_after_create: Arc<Mutex<bool>>,
+    }
+
+    impl Default for Fake {
+        fn default() -> Self {
+            Self {
+                now: Arc::new(Mutex::new((Preset::PanelOnly, "off".into()))),
+                calls: Arc::default(),
+                fail: Arc::default(),
+                stuck: Arc::default(),
+                half: Arc::default(),
+                blind: Arc::default(),
+                blind_after_create: Arc::default(),
+            }
+        }
+    }
+
+    impl VirtualDisplay for Fake {
+        fn state(&self) -> Result<Snapshot, Error> {
+            let mut blind = self.blind.lock().unwrap();
+            if *blind > 0 {
+                *blind -= 1;
+                return Err(Error::Os("unreadable".into()));
+            }
+            let (preset, layout) = self.now();
+            let mut now = Snapshot::new(preset, layout);
+            now.only = now.layout == ONLY;
+            Ok(now)
+        }
+
+        fn create(&mut self, mode: Mode) -> Result<Monitor, Error> {
+            if *self.fail.lock().unwrap() {
+                if *self.half.lock().unwrap() {
+                    self.set(Preset::Extend, "half way");
+                }
+                *self.blind.lock().unwrap() = (*self.blind_after_create.lock().unwrap()).into();
+                return Err(Error::DriverMissing);
+            }
+            self.calls.lock().unwrap().push(mode.to_string());
+            self.set(Preset::Extend, &mode.to_string());
+            Ok(Monitor {
+                name: "fake".into(),
+                adapter_luid: 7,
+            })
+        }
+
+        fn remove(&mut self, before: &Snapshot) -> Result<(), Error> {
+            let mut stuck = self.stuck.lock().unwrap();
+            if *stuck > 0 {
+                *stuck -= 1;
+                return Err(Error::Os("stuck".into()));
+            }
+            if self.now().1 == ONLY && before.preset != Preset::Extend {
+                return Err(Error::OnlyDisplay);
+            }
+            self.calls.lock().unwrap().push("remove".into());
+            match before.preset {
+                // Seen by this process, so exactly; after a crash it stays as it is.
+                Preset::Extend if before.layout.is_empty() => {}
+                Preset::Extend => self.set(Preset::Extend, &before.layout),
+                Preset::Duplicate => self.set(Preset::Duplicate, DUPLICATE),
+                Preset::PanelOnly => self.set(Preset::PanelOnly, "off"),
+            }
+            Ok(())
+        }
+    }
+
+    impl Fake {
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+
+        fn now(&self) -> (Preset, String) {
+            self.now.lock().unwrap().clone()
+        }
+
+        fn set(&self, preset: Preset, layout: &str) {
+            *self.now.lock().unwrap() = (preset, layout.into());
+        }
+
+        fn is_off(&self) -> bool {
+            self.now().0 == Preset::PanelOnly
+        }
+    }
+
+    fn display() -> (Fake, Display) {
+        let fake = Fake::default();
+        (fake.clone(), Display::new(Box::new(fake), GRACE, None))
+    }
+
+    #[test]
+    fn removed_once_the_grace_period_is_over_and_not_before() {
+        let (fake, d) = display();
+        let (lease, monitor) = d.acquire(mode(120)).unwrap();
+        assert_eq!(monitor.adapter_luid, 7);
+        std::thread::sleep(GRACE * 2);
+        assert_eq!(fake.calls(), ["2960x1848@120"], "kept while in use");
+        drop(lease);
+        assert_eq!(fake.calls(), ["2960x1848@120"], "kept in the grace period");
+        std::thread::sleep(GRACE * 2);
+        assert_eq!(fake.calls(), ["2960x1848@120", "remove"]);
+    }
+
+    #[test]
+    fn a_session_within_the_grace_period_keeps_the_monitor() {
+        let (fake, d) = display();
+        drop(d.acquire(mode(120)).unwrap());
+        let held = d.acquire(mode(60)).unwrap();
+        std::thread::sleep(GRACE * 2);
+        assert_eq!(
+            fake.calls(),
+            ["2960x1848@120", "2960x1848@60"],
+            "switched in place; the first session's timer does nothing"
+        );
+        drop(held);
+        std::thread::sleep(GRACE * 2);
+        assert_eq!(fake.calls().last().unwrap(), "remove");
+    }
+
+    #[test]
+    fn a_failed_create_still_removes_the_earlier_monitor() {
+        let (fake, d) = display();
+        drop(d.acquire(mode(120)).unwrap());
+        *fake.fail.lock().unwrap() = true;
+        assert_eq!(d.acquire(mode(60)).err(), Some(Error::DriverMissing));
+        std::thread::sleep(GRACE * 2);
+        assert_eq!(fake.calls(), ["2960x1848@120", "remove"]);
+    }
+
+    /// Each test has its own marker file.
+    fn marked(test: &str) -> (Fake, Display, PathBuf) {
+        let marker = std::env::temp_dir().join(format!("vetro-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        let fake = Fake::default();
+        let d = Display::new(Box::new(fake.clone()), GRACE, Some(marker.clone()));
+        (fake, d, marker)
+    }
+
+    /// The engine is killed: nothing of it runs any more. The next one has the same desktop and
+    /// marker file.
+    fn kill(fake: &Fake, d: Display, marker: &std::path::Path) -> Display {
+        d.lock().holder += 1; // its timers do nothing
+        Display::new(Box::new(fake.clone()), GRACE, Some(marker.into()))
+    }
+
+    #[test]
+    fn the_marker_is_there_exactly_while_the_monitor_is_not_as_it_was() {
+        let (fake, d, marker) = marked("marker");
+        for (preset, layout) in [
+            (Preset::PanelOnly, "off"),
+            (Preset::Duplicate, DUPLICATE),
+            (Preset::Extend, "the owner's"),
+        ] {
+            fake.set(preset, layout);
+            *fake.fail.lock().unwrap() = true;
+            assert!(d.acquire(mode(120)).is_err());
+            assert!(!marker.exists(), "nothing was changed");
+            *fake.fail.lock().unwrap() = false;
+            let lease = d.acquire(mode(120)).unwrap();
+            let m = Marker::load(&marker).unwrap().unwrap();
+            assert_eq!(m, Marker::new(preset, Some("2960x1848@120".into())));
+            d.remove_now();
+            assert!(!marker.exists());
+            assert_eq!(fake.now(), (preset, layout.into()));
+            drop(lease);
+        }
+    }
+
+    #[test]
+    fn a_kill_never_changes_what_the_monitor_goes_back_to() {
+        for (preset, layout) in [(Preset::PanelOnly, "off"), (Preset::Duplicate, DUPLICATE)] {
+            let (fake, mut d, marker) = marked(&format!("kill-{preset:?}"));
+            fake.set(preset, layout);
+            // Twice: the second engine must not take the first one's layout for the owner's.
+            for _ in 0..2 {
+                let lease = d.acquire(mode(120)).unwrap();
+                d = kill(&fake, d, &marker);
+                drop(lease);
+                d.recover();
+                assert_eq!(fake.now(), (preset, layout.into()), "at the next start");
+                assert!(!marker.exists());
+            }
+            drop(d.acquire(mode(60)).unwrap());
+            std::thread::sleep(GRACE * 2);
+            assert_eq!(fake.now(), (preset, layout.into()), "after a full session");
+
+            // The same when the next start could not put it back and a session came first.
+            let lease = d.acquire(mode(120)).unwrap();
+            d = kill(&fake, d, &marker);
+            drop(lease);
+            *fake.stuck.lock().unwrap() = 1;
+            d.recover();
+            assert!(marker.exists());
+            drop(d.acquire(mode(60)).unwrap());
+            std::thread::sleep(GRACE * 2);
+            assert_eq!(fake.now(), (preset, layout.into()));
+            assert!(!marker.exists());
+        }
+    }
+
+    #[test]
+    fn after_a_kill_a_monitor_that_was_extended_stays_on() {
+        let (fake, d, marker) = marked("kill-extended");
+        fake.set(Preset::Extend, "the owner's");
+        let _lease = d.acquire(mode(120)).unwrap();
+        kill(&fake, d, &marker).recover();
+        assert_eq!(fake.now().0, Preset::Extend);
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn a_layout_the_owner_chose_after_a_kill_is_never_changed() {
+        let chosen = [
+            (Preset::PanelOnly, "off"),
+            (Preset::Duplicate, DUPLICATE),
+            (Preset::Extend, "moved by hand"),
+        ];
+        for (preset, layout) in chosen {
+            // Before the next start, and while that start keeps trying.
+            for trying in [false, true] {
+                let (fake, d, marker) = marked(&format!("chosen-{preset:?}-{trying}"));
+                let _lease = d.acquire(mode(120)).unwrap();
+                let d = kill(&fake, d, &marker);
+                if trying {
+                    *fake.stuck.lock().unwrap() = 1;
+                    d.recover();
+                }
+                fake.set(preset, layout);
+                if trying {
+                    std::thread::sleep(GRACE * 2);
+                } else {
+                    d.recover();
+                }
+                assert_eq!(fake.calls(), ["2960x1848@120"]);
+                assert!(!marker.exists());
+                // From now on it is the owner's: a session puts it back.
+                drop(d.acquire(mode(60)).unwrap());
+                d.remove_now();
+                assert_eq!(fake.now(), (preset, layout.into()));
+            }
+        }
+    }
+
+    #[test]
+    fn with_the_lid_closed_the_marker_waits_for_another_screen() {
+        // The lid opens on the layout Vetro made, or on another one.
+        for (opened, end) in [
+            ("2960x1848@120", Preset::PanelOnly),
+            ("another", Preset::Extend),
+        ] {
+            let (fake, d, marker) = marked(&format!("lid-{end:?}"));
+            let _lease = d.acquire(mode(120)).unwrap();
+            let d = kill(&fake, d, &marker);
+            let noted = Marker::load(&marker).unwrap().unwrap();
+            fake.set(Preset::Extend, ONLY);
+            d.recover();
+            std::thread::sleep(GRACE * 2);
+            assert_eq!(Marker::load(&marker).unwrap(), Some(noted), "untouched");
+            fake.set(Preset::Extend, opened);
+            std::thread::sleep(GRACE * 2);
+            assert_eq!(fake.now().0, end);
+            assert!(!marker.exists());
+        }
+        // A session with the lid still closed works, and the monitor is still Vetro's.
+        let (fake, d, marker) = marked("lid-session");
+        let _lease = d.acquire(mode(120)).unwrap();
+        let d = kill(&fake, d, &marker);
+        fake.set(Preset::Extend, ONLY);
+        drop(d.acquire(mode(60)).unwrap());
+        d.remove_now();
+        assert!(fake.is_off() && !marker.exists());
+    }
+
+    #[test]
+    fn killed_in_the_middle_of_a_change() {
+        let (fake, d, marker) = marked("middle");
+        let save = |before| Marker::new(before, None).save(&marker).unwrap();
+        // Nothing had changed yet.
+        save(Preset::PanelOnly);
+        d.recover();
+        assert!(fake.calls().is_empty() && !marker.exists());
+        // Extended, in a layout the engine could not note any more.
+        fake.set(Preset::Extend, "on the way");
+        save(Preset::Duplicate);
+        d.recover();
+        assert_eq!(fake.now().0, Preset::Duplicate);
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn without_a_marker_that_can_be_read_the_desktop_is_left_alone() {
+        let (fake, d, marker) = marked("bad");
+        fake.set(Preset::Extend, "2960x1848@120");
+        d.recover();
+        for old in ["", r#"{"v":2}"#] {
+            std::fs::write(&marker, old).unwrap();
+            d.recover();
+            assert!(!marker.exists());
+        }
+        d.remove_now();
+        assert!(fake.calls().is_empty());
+        assert_eq!(fake.now().0, Preset::Extend);
+    }
+
+    #[test]
+    fn a_removal_that_fails_is_tried_again_until_it_works_or_a_session_comes() {
+        let (fake, d, marker) = marked("retry");
+        drop(d.acquire(mode(120)).unwrap());
+        *fake.stuck.lock().unwrap() = 2;
+        std::thread::sleep(GRACE * 5);
+        assert_eq!(fake.calls(), ["2960x1848@120", "remove"]);
+        assert!(!marker.exists());
+
+        // The lid is still closed when the tablet comes back: the timer lets go.
+        drop(d.acquire(mode(120)).unwrap());
+        *fake.stuck.lock().unwrap() = 1;
+        std::thread::sleep(GRACE * 3 / 2);
+        assert!(marker.exists(), "still on, still ours");
+        let _held = d.acquire(mode(120)).unwrap();
+        std::thread::sleep(GRACE * 2);
+        assert_eq!(fake.calls().last().unwrap(), "2960x1848@120");
+    }
+
+    /// Fails with the monitor left on, as when Windows also refuses the restore.
+    fn fail_half_way(fake: &Fake, d: &Display) {
+        *fake.fail.lock().unwrap() = true;
+        *fake.half.lock().unwrap() = true;
+        assert!(d.acquire(mode(120)).is_err());
+        *fake.fail.lock().unwrap() = false;
+    }
+
+    #[test]
+    fn a_create_that_fails_with_the_monitor_on_is_cleaned_up() {
+        let (fake, d, marker) = marked("half");
+        fail_half_way(&fake, &d);
+        assert!(marker.exists());
+        std::thread::sleep(GRACE * 2);
+        assert!(fake.is_off(), "by the timer");
+        assert!(!marker.exists());
+
+        fail_half_way(&fake, &d);
+        d.remove_now();
+        assert!(fake.is_off(), "by a clean stop");
+        assert!(!marker.exists());
+
+        // Unknown after the failure: it may be on, so it stays ours until it is put back.
+        *fake.blind_after_create.lock().unwrap() = true;
+        fail_half_way(&fake, &d);
+        assert!(marker.exists());
+        std::thread::sleep(GRACE * 2);
+        assert!(fake.is_off());
+
+        // A session first.
+        fail_half_way(&fake, &d);
+        drop(d.acquire(mode(120)).unwrap());
+        assert!(marker.exists());
+        std::thread::sleep(GRACE * 2);
+        assert!(fake.is_off(), "not taken for the owner's");
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn a_recovery_that_fails_is_tried_again() {
+        for blind in [false, true] {
+            let (fake, d, marker) = marked(&format!("recover-retry-{blind}"));
+            let _lease = d.acquire(mode(120)).unwrap();
+            let d = kill(&fake, d, &marker);
+            *(if blind { &fake.blind } else { &fake.stuck })
+                .lock()
+                .unwrap() = 1;
+            d.recover();
+            assert!(marker.exists() && !fake.is_off());
+            std::thread::sleep(GRACE * 2);
+            assert!(fake.is_off());
+            assert!(!marker.exists());
+        }
+    }
+
+    #[test]
+    fn a_monitor_that_was_never_created_is_never_removed() {
+        let (fake, d) = display();
+        fake.set(Preset::Extend, "the owner's");
+        *fake.fail.lock().unwrap() = true;
+        assert!(d.acquire(mode(120)).is_err());
+        std::thread::sleep(GRACE * 2);
+        d.remove_now();
+        assert!(fake.calls().is_empty(), "the owner's monitor stays on");
+    }
+
+    #[test]
+    fn a_clean_stop_removes_at_once_and_only_once() {
+        let (fake, d) = display();
+        drop(d.acquire(mode(120)).unwrap());
+        d.remove_now();
+        assert_eq!(fake.calls(), ["2960x1848@120", "remove"]);
+        std::thread::sleep(GRACE * 2);
+        assert_eq!(fake.calls().len(), 2, "the old timer does nothing");
+    }
+}

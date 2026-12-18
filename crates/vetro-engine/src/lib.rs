@@ -3,8 +3,9 @@
 //! M1-4 skeleton: command line, identity path, one session at a time, a synthetic
 //! [`source::VideoSource`] on its own thread, the per-frame send path and JSONL telemetry.
 //! M1-12: the tray's [`Control`] handle (served over the pipe by [`ipc`]) and the paired
-//! devices on disk ([`paired`]). Capture (M1-9), the virtual display (M1-8) and input
-//! injection (M1-10) slot in later. `--test-pattern gpu-bars` already runs the real encoder
+//! devices on disk ([`paired`]). M1-8: a virtual monitor per session ([`Engine::with_display`]);
+//! until capture (M1-9) the stream is still the test pattern, not that monitor. Input
+//! injection (M1-10) slots in later. `--test-pattern gpu-bars` already runs the real encoder
 //! (M1-7): bars drawn on the GPU, encoded zero-copy by the GPU's FFmpeg hardware encoder.
 //!
 //! Session flow (section 7): the client's `Capabilities` (with its display mode) starts the
@@ -19,7 +20,9 @@
 
 pub mod config;
 pub mod discovery;
+mod display;
 pub mod ipc;
+mod marker;
 pub mod paired;
 mod pump;
 pub mod source;
@@ -27,6 +30,7 @@ pub mod telemetry;
 
 pub use config::{Config, TestPattern};
 
+use display::{Display, Lease};
 use pump::{EncodedFrame, Pump};
 use source::{Clock, MovingBars, VideoSource};
 use std::fmt;
@@ -38,6 +42,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 use telemetry::{FrameRecord, Record, Telemetry};
 use tokio::sync::{mpsc, watch};
+use vetro_display::{Mode, VirtualDisplay};
 use vetro_encode::backend;
 use vetro_encode::rate::RateController;
 use vetro_ipc::{Device, PairingStarted, Settings, Status};
@@ -71,6 +76,8 @@ struct Stream {
     pump: Pump,
     rate: RateController,
     sent: Sent,
+    /// Last, so the source has stopped when the monitor's grace period starts.
+    _monitor: Option<Lease>,
 }
 
 impl Stream {
@@ -121,6 +128,7 @@ pub struct Engine {
     clock: Clock,
     cfg: Config,
     telemetry: Telemetry,
+    display: Option<Display>,
     /// The other end of `Shared::kick`; moved into the session loop by [`Engine::run`].
     kick: Option<mpsc::Receiver<()>>,
 }
@@ -191,6 +199,7 @@ impl Engine {
             listen: bind.to_string(),
             pairing: false,
             session: None,
+            problem: None,
             devices: devices(&host.paired()),
         };
         let (kick, kick_rx) = mpsc::channel(1);
@@ -210,8 +219,28 @@ impl Engine {
             clock: Clock::new(),
             cfg: cfg.clone(),
             telemetry,
+            display: None,
             kick: Some(kick_rx),
         })
+    }
+
+    /// Gives each session a virtual monitor in the client's mode. The engine owns that monitor:
+    /// [`Engine::run`] removes it when it stops, and when it starts if a crashed engine left it
+    /// (`Config::vdd_marker`).
+    pub fn with_display(mut self, vdd: Box<dyn VirtualDisplay>) -> Self {
+        self.display = Some(Display::new(
+            vdd,
+            self.cfg.vdd_grace,
+            self.cfg.vdd_marker.clone(),
+        ));
+        self
+    }
+
+    /// Runs `f` on the virtual monitor, if there is one, off the async workers (it blocks).
+    async fn with_monitor(&self, f: fn(&Display)) {
+        if let Some(d) = self.display.clone() {
+            let _ = tokio::task::spawn_blocking(move || f(&d)).await;
+        }
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr, Error> {
@@ -245,6 +274,7 @@ impl Engine {
     /// telemetry.
     pub async fn run(mut self, shutdown: impl Future<Output = ()>) -> Result<(), Error> {
         let mut kick = self.kick.take().expect("`run` consumes self");
+        self.with_monitor(Display::recover).await;
         let advertiser = self.advertise();
         let (tx, mut sessions) = mpsc::channel::<HostSession>(1);
         let shared = self.shared.clone();
@@ -295,6 +325,7 @@ impl Engine {
         }
 
         acceptor.abort();
+        self.with_monitor(Display::remove_now).await;
         if let Some(a) = advertiser {
             // Withdraw first, so no tablet is sent to an engine that is going away. The goodbye
             // waits on a thread: not on an async worker.
@@ -424,7 +455,13 @@ impl Engine {
             }
         };
         s.close(code);
-        shared.publish(|st| st.session = None);
+        shared.publish(|st| {
+            st.session = None;
+            // The tablet is told only "PC error" (close code 4): the reason is for the tray.
+            if code == close_code::HOST_ERROR && st.problem.is_none() {
+                st.problem = Some(format!("{why} (no working hardware video encoder?)"));
+            }
+        });
         drop(streams);
         // Joining the source thread blocks up to `source::MAX_BLOCK`: not on an async worker.
         let _ = tokio::task::spawn_blocking(move || drop(stream)).await;
@@ -487,8 +524,10 @@ impl Engine {
     ) -> Result<bool, Error> {
         match msg {
             ControlMessage::Capabilities(caps) => {
-                // shortcut: a later Capabilities (mode change) is ignored until the virtual
-                // display can follow it (M1-8).
+                // shortcut: a later Capabilities (mode change) is ignored; the tablet reconnects
+                // to change mode. A second stream on one connection must continue the frame
+                // numbering across its `Configure` (section 7.1), or the client's new reassembler
+                // takes late fragments of the old stream for new frames.
                 if stream.is_none() {
                     *stream = Some(self.start_stream(s, caps).await?);
                 }
@@ -530,15 +569,37 @@ impl Engine {
         // The host's list is known only by opening encoders: candidates are the client's
         // profiles at this mode, best first (ADR-0005).
         let candidates = backend::candidates(None, &caps.codecs, d.width, d.height, d.refresh_mhz);
+        if candidates.is_empty() {
+            // Before the virtual monitor, so a hopeless session does not touch the desktop.
+            return Err(Error::Protocol("no codec in common with the client"));
+        }
         // The cap the tray can set (`settings.set`), read once per stream.
         let kbps = self.shared.bitrate_kbps.load(Ordering::Relaxed);
         let pattern = self.cfg.pattern;
         let (w, h, hz) = (d.width, d.height, d.refresh_mhz);
+        // The monitor first: the encoder must run on the GPU that renders it (section 5.1).
+        let (lease, adapter) = match self.display.clone() {
+            None => (None, None),
+            Some(display) => {
+                let mode = Mode::from_mhz(w, h, hz);
+                let (lease, monitor) = tokio::task::spawn_blocking(move || display.acquire(mode))
+                    .await
+                    .map_err(|_| Error::HostError)?
+                    .map_err(|e| {
+                        log(format_args!("virtual monitor: {e}"));
+                        self.shared.publish(|st| st.problem = Some(e.to_string()));
+                        Error::HostError
+                    })?;
+                (Some(lease), Some(monitor.adapter_luid))
+            }
+        };
+        self.shared.publish(|st| st.problem = None);
         // Opening a hardware encoder takes a few hundred ms: off the async workers.
-        let (source, profile, live_retarget) =
-            tokio::task::spawn_blocking(move || open_source(pattern, &candidates, w, h, hz, kbps))
-                .await
-                .map_err(|_| Error::HostError)??;
+        let (source, profile, live_retarget) = tokio::task::spawn_blocking(move || {
+            open_source(pattern, &candidates, adapter, w, h, hz, kbps)
+        })
+        .await
+        .map_err(|_| Error::HostError)??;
         if backend::is_experimental(profile) {
             log(format_args!("streaming {profile:?} (experimental)"));
         }
@@ -554,6 +615,7 @@ impl Engine {
             pump: Pump::start(source, self.clock)?,
             rate: RateController::new(kbps, live_retarget),
             sent: Sent::new(self.clock.now_us()),
+            _monitor: lease,
         })
     }
 
@@ -834,10 +896,11 @@ fn ready_msg<M: vetro_protocol::messages::StreamMessage>(
 
 /// The session's source, the profile it encodes, and whether it retargets in place (rate
 /// control paces changes for one that needs a new encoder each time). `candidates` is best
-/// first.
+/// first; `adapter` is the LUID of the GPU to encode on (`None`: the first hardware one).
 fn open_source(
     pattern: TestPattern,
     candidates: &[Profile],
+    adapter: Option<u64>,
     width: u32,
     height: u32,
     refresh_mhz: u32,
@@ -854,23 +917,37 @@ fn open_source(
             true,
         )),
         #[cfg(windows)]
-        TestPattern::GpuBars => gpu_bars(candidates, width, height, refresh_mhz, bitrate_kbps),
+        TestPattern::GpuBars => gpu_bars(
+            candidates,
+            adapter,
+            width,
+            height,
+            refresh_mhz,
+            bitrate_kbps,
+        ),
         #[cfg(windows)]
-        TestPattern::Scripted => gpu_bars(candidates, width, height, refresh_mhz, bitrate_kbps)
-            .map(|(src, p, live)| (Box::new(source::Scripted::new(src)) as _, p, live)),
+        TestPattern::Scripted => gpu_bars(
+            candidates,
+            adapter,
+            width,
+            height,
+            refresh_mhz,
+            bitrate_kbps,
+        )
+        .map(|(src, p, live)| (Box::new(source::Scripted::new(src)) as _, p, live)),
         #[cfg(not(windows))]
         TestPattern::GpuBars | TestPattern::Scripted => {
-            let _ = (width, height);
+            let _ = (adapter, width, height);
             Err(Error::Protocol("gpu-bars needs Windows"))
         }
     }
 }
 
 /// GPU bars into the render adapter's hardware encoder: the first candidate that opens.
-/// shortcut: the default hardware adapter; the VDD adapter's LUID comes with M1-8.
 #[cfg(windows)]
 fn gpu_bars(
     candidates: &[Profile],
+    adapter: Option<u64>,
     width: u32,
     height: u32,
     refresh_mhz: u32,
@@ -885,7 +962,7 @@ fn gpu_bars(
         log(format_args!("encoder: {e}"));
         Error::HostError
     };
-    let device = Device::open(None).map_err(fail)?;
+    let device = Device::open(adapter).map_err(fail)?;
     let bars = Bars::new(&device, width, height).map_err(fail)?;
     let mut last = vetro_encode::Error("no candidates".into());
     for &profile in candidates {
@@ -964,6 +1041,7 @@ mod tests {
             pump: Pump::start(Box::new(MovingBars::new(60_000, CAP)), engine.clock).unwrap(),
             rate: RateController::new(CAP, true),
             sent: Sent::new(engine.clock.now_us()),
+            _monitor: None,
         });
         let (_keep, mut c, mut rx) = telemetry_pair().await;
         // The first report, then the stall: a second report waits in the stream past the timeout.

@@ -4158,6 +4158,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "vetro-display"
+version = "0.0.0"
+dependencies = [
+ "windows",
+]
+
+[[package]]
 name = "vetro-encode"
 version = "0.0.0"
 dependencies = [
@@ -4178,6 +4185,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "vetro-client",
+ "vetro-display",
  "vetro-encode",
  "vetro-ipc",
  "vetro-protocol",

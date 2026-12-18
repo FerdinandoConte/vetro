@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/vetro-protocol",
     "crates/vetro-transport",
+    "crates/vetro-display",
     "crates/vetro-encode",
     "crates/vetro-engine",
     "crates/vetro-client",

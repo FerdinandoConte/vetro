@@ -859,6 +859,7 @@ impl VirtualDisplay for Vdd {
         Ok(Snapshot {
             preset: now.preset(),
             layout: now.text(),
+            only: now.has_vdd() && now.other_targets(is_vdd).is_empty(),
             exact: Some(now),
         })
     }
@@ -1166,6 +1167,7 @@ mod tests {
         let known = |l: &Layout| Snapshot {
             preset: l.preset_with(vdd),
             layout: l.text(),
+            only: false,
             exact: Some(l.clone()),
         };
         let remove = |d: &mut Fake, before: &Snapshot| remove_on(d, before, vdd);

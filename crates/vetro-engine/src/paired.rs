@@ -78,7 +78,9 @@ pub fn save(path: &Path, paired: &[Fingerprint]) -> io::Result<()> {
 
 /// Writes the file whole or not at all.
 pub(crate) fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let tmp = path.with_extension("tmp");
+    // Appended to the whole name: installer/hooks.nsh deletes these files by name.
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
     let mut f = std::fs::File::create(&tmp)?;
     f.write_all(bytes)?;
     f.sync_all()?;
@@ -107,7 +109,7 @@ mod tests {
         assert_eq!(load(&path).unwrap(), vec![fp(1), fp(2)]);
         save(&path, &[fp(2)]).unwrap();
         assert_eq!(load(&path).unwrap(), vec![fp(2)]);
-        assert!(!path.with_extension("tmp").exists());
+        assert!(!path.with_extension("json.tmp").exists());
         std::fs::write(&path, b"{}").unwrap();
         let e = load(&path).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidData);

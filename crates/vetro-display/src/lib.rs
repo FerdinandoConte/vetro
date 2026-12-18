@@ -61,6 +61,8 @@ pub struct Snapshot {
     pub preset: Preset,
     /// Every monitor's place and mode. Equal texts mean the same desktop, also in another process.
     pub layout: String,
+    /// The virtual monitor is the only active one, as with the laptop's lid closed.
+    pub only: bool,
     /// To go back to exactly this. Only within the process that took the snapshot.
     #[cfg(windows)]
     exact: Option<vdd::Layout>,
@@ -72,6 +74,7 @@ impl Snapshot {
         Self {
             preset,
             layout: layout.into(),
+            only: false,
             #[cfg(windows)]
             exact: None,
         }

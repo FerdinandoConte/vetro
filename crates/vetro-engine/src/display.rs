@@ -141,8 +141,12 @@ impl State {
         if self.failure.as_ref() != Some(&e) {
             log(format_args!("virtual monitor not put back yet: {e}"));
         }
+        // With the virtual monitor as the only screen nothing was changed: the marker keeps the
+        // layout to compare with once there is another screen.
+        if e != Error::OnlyDisplay {
+            self.record();
+        }
         self.failure = Some(e);
-        self.record();
         if from_marker {
             // The next try compares again: the owner may change the layout until then.
             self.before = None;
@@ -172,8 +176,10 @@ impl State {
         };
         let now = self.vdd.state()?;
         // Vetro always leaves the monitor extended. Killed in the middle of a change it could not
-        // note the layout: then that has to be enough.
-        if now.preset == Preset::Extend && marker.left.is_none_or(|l| l == now.layout) {
+        // note the layout: then that has to be enough. As the only screen (lid closed) it cannot be
+        // compared yet: `remove` fails then, and the next try compares again.
+        let left_by_vetro = marker.left.is_none_or(|l| l == now.layout);
+        if now.only || (now.preset == Preset::Extend && left_by_vetro) {
             if self.failure.is_none() {
                 log(format_args!(
                     "the last engine did not stop cleanly: its virtual monitor was {:?} before",
@@ -259,6 +265,8 @@ mod tests {
     }
 
     const DUPLICATE: &str = "duplicate";
+    /// The layout with the lid closed.
+    const ONLY: &str = "only";
 
     /// A desktop: how the monitor is, and the layout text.
     #[derive(Clone)]
@@ -266,7 +274,7 @@ mod tests {
         now: Arc<Mutex<(Preset, String)>>,
         calls: Arc<Mutex<Vec<String>>>,
         fail: Arc<Mutex<bool>>,
-        /// How many removals fail, as with the lid closed.
+        /// How many removals fail.
         stuck: Arc<Mutex<u32>>,
         /// A `create` that fails has turned the monitor on and leaves it on.
         half: Arc<Mutex<bool>>,
@@ -297,7 +305,9 @@ mod tests {
                 return Err(Error::Os("unreadable".into()));
             }
             let (preset, layout) = self.now();
-            Ok(Snapshot::new(preset, layout))
+            let mut now = Snapshot::new(preset, layout);
+            now.only = now.layout == ONLY;
+            Ok(now)
         }
 
         fn create(&mut self, mode: Mode) -> Result<Monitor, Error> {
@@ -320,6 +330,9 @@ mod tests {
             let mut stuck = self.stuck.lock().unwrap();
             if *stuck > 0 {
                 *stuck -= 1;
+                return Err(Error::Os("stuck".into()));
+            }
+            if self.now().1 == ONLY && before.preset != Preset::Extend {
                 return Err(Error::OnlyDisplay);
             }
             self.calls.lock().unwrap().push("remove".into());
@@ -508,6 +521,36 @@ mod tests {
                 assert_eq!(fake.now(), (preset, layout.into()));
             }
         }
+    }
+
+    #[test]
+    fn with_the_lid_closed_the_marker_waits_for_another_screen() {
+        // The lid opens on the layout Vetro made, or on another one.
+        for (opened, end) in [
+            ("2960x1848@120", Preset::PanelOnly),
+            ("another", Preset::Extend),
+        ] {
+            let (fake, d, marker) = marked(&format!("lid-{end:?}"));
+            let _lease = d.acquire(mode(120)).unwrap();
+            let d = kill(&fake, d, &marker);
+            let noted = Marker::load(&marker).unwrap().unwrap();
+            fake.set(Preset::Extend, ONLY);
+            d.recover();
+            std::thread::sleep(GRACE * 2);
+            assert_eq!(Marker::load(&marker).unwrap(), Some(noted), "untouched");
+            fake.set(Preset::Extend, opened);
+            std::thread::sleep(GRACE * 2);
+            assert_eq!(fake.now().0, end);
+            assert!(!marker.exists());
+        }
+        // A session with the lid still closed works, and the monitor is still Vetro's.
+        let (fake, d, marker) = marked("lid-session");
+        let _lease = d.acquire(mode(120)).unwrap();
+        let d = kill(&fake, d, &marker);
+        fake.set(Preset::Extend, ONLY);
+        drop(d.acquire(mode(60)).unwrap());
+        d.remove_now();
+        assert!(fake.is_off() && !marker.exists());
     }
 
     #[test]

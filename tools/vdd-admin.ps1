@@ -56,6 +56,7 @@ if (-not $Source) { $Source = Join-Path (Split-Path -Parent $PSScriptRoot) 'thir
 $ConfDir  = 'C:\VirtualDisplayDriver'
 $Settings = 'vdd_settings.xml'
 $Earlier  = 'before-vetro'
+$Note     = 'vetro-note.txt'
 $HwId     = 'Root\MttVDD'
 # ADR-0017 (a): the list comes from this script, never from the bundle. Same content as tools/vdd-files.sha256 (-SelfTest checks).
 $PinnedFiles = @'
@@ -186,8 +187,10 @@ function New-LockedFolder([string]$Dir) {
 
 # Deletes our own folder by the names this script writes, never recursively: it may hold somebody's earlier folder.
 function Remove-LockedFolder([string]$Dir) {
-    $f = Join-Path $Dir $Settings
-    if (Test-Path -LiteralPath $f) { [IO.File]::Delete($f) }
+    foreach ($name in $Settings, $Note) {
+        $f = Join-Path $Dir $name
+        if (Test-Path -LiteralPath $f) { [IO.File]::Delete($f) }
+    }
     [IO.Directory]::Delete($Dir)
 }
 
@@ -206,6 +209,8 @@ function Protect-Folder([string]$Dir, [string[]]$Wanted) {
             try { [IO.Directory]::Move($Dir, $old) } catch { throw "cannot move $Dir (a program is using it?): $($_.Exception.InnerException.Message)" }
             $moved = $true
             if (Test-Link $old) { throw "refusing: $Dir is a link" }
+            # The earlier folder keeps its ACL, so other programs can still delete it: -Undo must know that it was there.
+            Write-Atomic (Join-Path $new $Note) "The folder that was here before is in $Earlier. tools/vdd-admin.ps1 -Undo puts it back."
             $f = Join-Path $old $Settings
             if (Test-Path -LiteralPath $f) {
                 if (Test-Link $f) { throw "refusing: $Settings is a link" }
@@ -230,13 +235,16 @@ function Protect-Folder([string]$Dir, [string[]]$Wanted) {
 # The opposite. Returns whether the settings the driver will read differ from before.
 function Restore-Folder([string]$Dir) {
     if (-not (Test-Path -LiteralPath $Dir) -or -not (Test-Locked $Dir)) { throw "$Dir was not made by this script. Nothing changed." }
+    $there = Test-Path -LiteralPath (Join-Path $Dir $Earlier)
+    $had = $there -or (Test-Path -LiteralPath (Join-Path $Dir $Note))
+    if ($had -and -not $there) { throw "the earlier folder, $Dir\$Earlier, is gone: another program deleted it, so it cannot be put back. Nothing changed: the driver keeps its settings in $Dir." }
     $read = { param($d) $f = Join-Path $d $Settings; if ((Test-Path -LiteralPath $f) -and -not (Test-Link $f)) { [IO.File]::ReadAllText($f) } }
     $now = & $read $Dir
     $away = "$Dir-vetro-$([guid]::NewGuid().ToString('N'))"
     [IO.Directory]::Move($Dir, $away)
     $old = Join-Path $away $Earlier
     $before = $null
-    if (Test-Path -LiteralPath $old) {
+    if ($had) {
         $before = & $read $old
         try { [IO.Directory]::Move($old, $Dir) } catch {
             $why = "$($_.Exception.Message)"
@@ -286,9 +294,14 @@ function Test-Catalog([string]$Dir) {
 # Every class: a device whose driver install failed may have none.
 function Get-Vdd { @(Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.HardwareID -contains $HwId }) }
 
-function Get-DriverVersion($Device) {
-    (Get-PnpDeviceProperty -InstanceId $Device.InstanceId -KeyName 'DEVPKEY_Device_DriverVersion' -ErrorAction SilentlyContinue).Data
+# A property the device does not have comes back as an object without Data, and strict mode makes reading it an error.
+function Get-Data($Property) { if ($Property -and $Property.PSObject.Properties['Data']) { $Property.Data } }
+
+function Get-DeviceProperty($Device, [string]$Key) {
+    Get-Data (Get-PnpDeviceProperty -InstanceId $Device.InstanceId -KeyName $Key -ErrorAction SilentlyContinue)
 }
+
+function Get-DriverVersion($Device) { Get-DeviceProperty $Device 'DEVPKEY_Device_DriverVersion' }
 
 # The steps of `devcon install <inf> <hwid>`: create a root-enumerated device, then install the driver on it. If that fails
 # the device is removed again.
@@ -451,6 +464,13 @@ function Invoke-SelfTest {
         Ok 'a folder without settings gets a file' (Protect-Folder $conf @('2960x1848@60'))
         Ok 'and undo takes the file away' ((Restore-Folder $conf) -and -not (Test-Path -LiteralPath $inner))
         [IO.Directory]::Delete($conf)
+        New-Item -ItemType Directory -Path $conf | Out-Null
+        [IO.File]::WriteAllText($inner, $m0)
+        Protect-Folder $conf @('2960x1848@60') | Out-Null
+        Remove-Item -LiteralPath (Join-Path $conf $Earlier) -Recurse -Force
+        Throws 'undo refuses when the earlier folder was deleted' { Restore-Folder $conf } '*is gone*Nothing changed*'
+        Ok 'and leaves the driver its settings' ((Test-Locked $conf) -and [IO.File]::ReadAllText($inner) -ceq $m0)
+        Remove-LockedFolder $conf
         Ok 'without a folder one is made' ((Protect-Folder $conf @('2960x1848@60')) -and (Test-Locked $conf))
         Ok 'and undo removes it' ((Restore-Folder $conf) -and -not (Test-Path -LiteralPath $conf))
         New-Item -ItemType Junction -Path $conf -Target $victim | Out-Null
@@ -458,6 +478,12 @@ function Invoke-SelfTest {
         Ok 'and never counts as locked' (-not (Test-Locked $conf))
         [IO.Directory]::Delete($conf)
         Ok 'nothing is left over' ((& $only) -eq 'victim' -and ((& $prints $victim) -join '|') -eq $safe)
+
+        Ok 'a device property that does not exist is empty' ($null -eq (Get-Data ([pscustomobject]@{ KeyName = 'x'; Type = 'Empty' })) -and $null -eq (Get-Data $null))
+        Ok 'one that exists is read' ((Get-Data ([pscustomobject]@{ Data = '1.2' })) -eq '1.2')
+        # Read-only, on whatever devices this PC has.
+        foreach ($d in @(Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { -not $_.Service } | Select-Object -First 5)) { Get-DriverVersion $d | Out-Null }
+        Ok 'reading the driver version of real devices never fails' $true
 
         Invoke-Checked 'cmd.exe' @('/c', 'exit 3010') 3>$null
         Ok 'exit code 3010 (restart needed) is not a failure' $true
@@ -491,9 +517,10 @@ if ($RemoveDriver) {
     $devices = Get-Vdd
     if (-not $devices) { Write-Host 'No virtual display device; nothing to remove.'; exit 0 }
     foreach ($d in $devices) {
-        $inf = (Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName 'DEVPKEY_Device_DriverInfPath').Data
+        $inf = Get-DeviceProperty $d 'DEVPKEY_Device_DriverInfPath'
         Invoke-Checked 'pnputil.exe' @('/remove-device', $d.InstanceId)
         if ($inf -match '^oem\d+\.inf$') { Invoke-Checked 'pnputil.exe' @('/delete-driver', $inf, '/uninstall') }
+        else { Write-Warning "no driver package is known for $($d.InstanceId): only the device was removed" }
     }
     Write-Host "Driver removed. $ConfDir is left as it is."
     exit 0

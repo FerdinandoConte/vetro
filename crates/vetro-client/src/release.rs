@@ -108,7 +108,7 @@ mod tests {
     fn outputs_announced_on_the_looper_are_released_in_order_also_when_stopping_at_once() {
         const FRAMES: usize = 1_000;
         let (post, rx) = channel();
-        let (queue, outputs) = ReleaseQueue::new(FRAMES);
+        let (queue, outputs) = ReleaseQueue::new(FRAMES + 1); // one more for the close
         let queue = std::sync::Arc::new(queue);
         let q = queue.clone();
         let codec = looper(rx, move |i| assert!(q.push(out(i))));

@@ -324,26 +324,53 @@ mod spike {
 
     /// Microsoft does not say whether a change that is not saved alters what Windows would go
     /// back to after a restart: report it after each kind of change.
-    fn report_saved(after: &str, saved: &Layout) -> Res<()> {
+    fn report_saved(after: &str, saved: &Layout) -> Res<bool> {
         let now = Layout::saved()?;
-        if now.same(saved) {
+        let same = now.same(saved);
+        if same {
             println!("saved by Windows after {after}: unchanged");
         } else {
             print(&format!("SAVED BY WINDOWS AFTER {after}: CHANGED"), &now);
         }
-        Ok(())
+        Ok(same)
+    }
+
+    /// What the engine's recovery after a kill relies on: the layout it notes right after a create
+    /// is the one the next start reads, and Windows does not save it as the owner's.
+    fn engine_checks(noted: &str, later: &str, saved_kept: bool) -> Result<(), &'static str> {
+        if noted == later && saved_kept {
+            return Ok(());
+        }
+        Err(
+            "DO NOT RUN THE ENGINE WITH THE VIRTUAL MONITOR YET (use --no-vdd): after a kill it \
+             could not put the screens back. Reason: the layout text or the layout saved by \
+             Windows changed after the create, see above",
+        )
     }
 
     fn once(start: &Layout) -> Res<()> {
         let saved = Layout::saved()?;
-        timed("create @120", || Vdd::detect()?.create(mode(120)))?;
+        // Read at once, as the engine does.
+        let noted = timed("create @120 and read the layout", || {
+            let mut vdd = Vdd::detect()?;
+            vdd.create(mode(120))?;
+            vdd.state()
+        })?;
+        std::thread::sleep(Duration::from_secs(4)); // `timed` waited 1 s
+        let later = Vdd::detect()?.state()?;
+        println!("layout text right after the create: {}", noted.layout);
+        println!("layout text 5 s later:              {}", later.layout);
         print("with the virtual monitor", &Layout::active()?);
-        report_saved("create", &saved)?;
+        let saved_kept = report_saved("create", &saved)?;
+        // Said now, in case a later step fails; returned only after the restore.
+        let checks = engine_checks(&noted.layout, &later.layout, saved_kept);
+        println!("{}", checks.err().unwrap_or("engine checks passed"));
         take_off()?;
         print("without it", &Layout::active()?);
         report_saved("remove", &saved)?;
         back_to(start)?;
-        report_saved("restore", &saved)
+        report_saved("restore", &saved)?;
+        Ok(checks?)
     }
 
     fn back_to(start: &Layout) -> Res<()> {
@@ -599,6 +626,15 @@ mod spike {
     mod tests {
         use super::*;
         use std::path::Path;
+
+        #[test]
+        fn either_engine_check_stops_the_engine() {
+            assert_eq!(engine_checks("a", "a", true), Ok(()));
+            for (later, saved_kept) in [("b", true), ("a", false)] {
+                let e = engine_checks("a", later, saved_kept).unwrap_err();
+                assert!(e.starts_with("DO NOT RUN THE ENGINE"));
+            }
+        }
 
         const NAME: &str = "spike::tests::a_killed_parent_leaves_a_child_that_cleans_up";
 

@@ -69,10 +69,12 @@ impl DisplayLock {
     /// The lock is the existence of the named object; its mutex is never waited on, so it has no
     /// owning thread. The flag: this call created it.
     fn open(name: &str) -> Result<(Self, bool), Error> {
+        // Outlives the block: freeing it could change the last error.
+        let name = HSTRING::from(name);
         // SAFETY: a live NUL-terminated name; the new handle is owned from here on. The last
         // error is read before any other call.
         unsafe {
-            let h = CreateMutexW(None, false, &HSTRING::from(name))
+            let h = CreateMutexW(None, false, &name)
                 .map_err(|e| Error::Os(format!("CreateMutex: {e}")))?;
             let first = GetLastError() != ERROR_ALREADY_EXISTS;
             let _name = Owned::new(h);
@@ -281,9 +283,7 @@ impl Layout {
     /// here. Changes nothing.
     pub fn validate(&self) -> Vec<(&'static str, Result<(), Error>)> {
         let all = Some((&self.paths[..], &self.modes[..]));
-        let others = self.others_unset(is_vdd);
-        let off = Some((&others[..], &[][..]));
-        let remembered = SDC_TOPOLOGY_SUPPLIED | SDC_ALLOW_PATH_ORDER_CHANGES;
+        let [(others, remembered), (others_reset, chosen)] = self.off_requests(is_vdd);
         let supplied = SDC_USE_SUPPLIED_DISPLAY_CONFIG;
         [
             ("this layout, exactly", all, supplied),
@@ -292,11 +292,15 @@ impl Layout {
                 all,
                 supplied | SDC_ALLOW_CHANGES,
             ),
-            ("without the virtual monitor", off, remembered),
+            (
+                "without the virtual monitor",
+                Some((&others[..], &[][..])),
+                remembered,
+            ),
             (
                 "without it, modes chosen by Windows",
-                off,
-                supplied | SDC_ALLOW_CHANGES,
+                Some((&others_reset[..], &[][..])),
+                chosen,
             ),
             ("extend", None, Preset::Extend.flag()),
             ("duplicate", None, Preset::Duplicate.flag()),
@@ -428,6 +432,27 @@ impl Layout {
             p.targetInfo.Anonymous.modeInfoIdx = NO_MODE;
         }
         paths
+    }
+
+    /// The two ways to take the virtual monitor off, in the order to try them: the modes Windows
+    /// remembers for the other monitors, or, if it has never shown them on their own, the best
+    /// modes it finds.
+    fn off_requests(
+        &self,
+        is_vdd: impl Fn(&DISPLAYCONFIG_PATH_INFO) -> bool,
+    ) -> [(Vec<DISPLAYCONFIG_PATH_INFO>, SET_DISPLAY_CONFIG_FLAGS); 2] {
+        let remembered = self.others_unset(is_vdd);
+        let mut chosen = remembered.clone();
+        for p in &mut chosen {
+            p.targetInfo.refreshRate = DISPLAYCONFIG_RATIONAL::default();
+        }
+        [
+            (
+                remembered,
+                SDC_TOPOLOGY_SUPPLIED | SDC_ALLOW_PATH_ORDER_CHANGES,
+            ),
+            (chosen, SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES),
+        ]
     }
 
     /// The other monitors while the virtual one is extended, given `extended` as Windows just
@@ -697,20 +722,12 @@ fn attach(before: &Layout, device: &Device, mode: Mode) -> Result<(), Error> {
 
 /// Takes the virtual monitor off the desktop; the others get the modes Windows remembers.
 fn take_off(active: &Layout) -> Result<(), Error> {
-    let mut paths = active.others_unset(is_vdd);
-    if paths.is_empty() {
+    let [(remembered, flags), (chosen, chosen_flags)] = active.off_requests(is_vdd);
+    if remembered.is_empty() {
         return Err(Error::OnlyDisplay);
     }
-    let remembered = SDC_TOPOLOGY_SUPPLIED | SDC_ALLOW_PATH_ORDER_CHANGES;
-    if set(Some((&paths, &[])), remembered).is_err() {
-        // Windows has never shown these monitors on their own: it picks their best modes.
-        for p in &mut paths {
-            p.targetInfo.refreshRate = DISPLAYCONFIG_RATIONAL::default();
-        }
-        set(
-            Some((&paths, &[])),
-            SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
-        )?;
+    if set(Some((&remembered, &[])), flags).is_err() {
+        set(Some((&chosen, &[])), chosen_flags)?;
     }
     settle(|| Ok((!Layout::active()?.has_vdd()).then_some(())))?
         .ok_or_else(|| Error::Os("Windows left the virtual monitor on".into()))
@@ -803,7 +820,7 @@ impl VirtualDisplay for Vdd {
         Ok(Layout::active()?.has_vdd())
     }
 
-    fn create(&mut self, mode: Mode) -> Result<Monitor, Error> {
+    fn create(&mut self, mode: Mode, ours: bool) -> Result<Monitor, Error> {
         let device = Device::find().ok_or(Error::DriverMissing)?;
         let offered = device.modes();
         if !offered.contains(&mode) {
@@ -830,7 +847,7 @@ impl VirtualDisplay for Vdd {
                 log_others("turning the virtual monitor on", &before);
                 if !self.created {
                     self.created = true;
-                    self.undo = if before.has_vdd() {
+                    self.undo = if before.has_vdd() && !ours {
                         Undo::PutBack(before)
                     } else {
                         Undo::TakeOff

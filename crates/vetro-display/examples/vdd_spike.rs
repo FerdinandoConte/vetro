@@ -281,12 +281,22 @@ mod spike {
         });
         // SAFETY: called before this process creates any window.
         unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }?;
-        match step {
+        let result = match step {
             "--once" => once(&start),
             "--run" => measure(&start),
-            "--primary" => primary(),
+            "--primary" => primary(&start),
             _ => Err(USAGE.into()),
-        }
+        };
+        // A step that works ends in the starting layout. After one that fails, go back here too:
+        // the parent may be gone already.
+        let back = match &result {
+            Ok(()) => Ok(()),
+            Err(_) => back_to(&start),
+        };
+        // If the thread above is restoring, this waits until it ends the process. Never given
+        // back: nothing may start a change while this process ends.
+        std::mem::forget(CHANGE.lock());
+        result.and(back)
     }
 
     /// Microsoft does not say whether a change that is not saved alters what Windows would go
@@ -303,7 +313,7 @@ mod spike {
 
     fn once(start: &Layout) -> Res<()> {
         let saved = Layout::saved()?;
-        timed("create @120", || Vdd::detect()?.create(mode(120)))?;
+        timed("create @120", || Vdd::detect()?.create(mode(120), false))?;
         print("with the virtual monitor", &Layout::active()?);
         report_saved("create", &saved)?;
         take_off()?;
@@ -343,7 +353,7 @@ mod spike {
     fn modes_from(start: &Layout) -> Res<[Vec<String>; 2]> {
         back_to(start)?;
         timed("create @120 from the starting layout", || {
-            Vdd::detect()?.create(mode(120))
+            Vdd::detect()?.create(mode(120), false)
         })?;
         let extended = Layout::active()?.describe_others();
         take_off()?;
@@ -357,20 +367,22 @@ mod spike {
             first[0], first[1]
         );
         for _ in 0..RUNS {
-            timed("create @120", || Vdd::detect()?.create(mode(120)))?;
+            timed("create @120", || Vdd::detect()?.create(mode(120), false))?;
             take_off()?;
         }
         let mut vdd = Vdd::detect()?;
-        let m = timed("create @120", || vdd.create(mode(120)))?;
+        let m = timed("create @120", || vdd.create(mode(120), false))?;
         println!("monitor {} on adapter LUID {:#x}", m.name, m.adapter_luid);
-        timed("create @120 again (no change)", || vdd.create(mode(120)))?;
+        timed("create @120 again (no change)", || {
+            vdd.create(mode(120), false)
+        })?;
         for _ in 0..RUNS {
-            timed("switch 120 -> 60", || vdd.create(mode(60)))?;
-            timed("switch 60 -> 120", || vdd.create(mode(120)))?;
+            timed("switch 120 -> 60", || vdd.create(mode(60), false))?;
+            timed("switch 60 -> 120", || vdd.create(mode(120), false))?;
         }
         print("layout while measuring", &Layout::active()?);
         frame_rate("@120, the laptop panel is primary", &m)?;
-        let m = timed("switch 120 -> 60", || vdd.create(mode(60)))?;
+        let m = timed("switch 120 -> 60", || vdd.create(mode(60), false))?;
         frame_rate("@60, the laptop panel is primary", &m)?;
         let last = modes_from(start)?;
         if last != first {
@@ -380,7 +392,7 @@ mod spike {
         back_to(start)?;
         let mut vdd = Vdd::detect()?;
         timed("create @120 from the starting layout", || {
-            vdd.create(mode(120))
+            vdd.create(mode(120), false)
         })?;
         timed("put back", || vdd.remove())?;
         let now = Layout::active()?;
@@ -392,14 +404,15 @@ mod spike {
         Ok(())
     }
 
-    fn primary() -> Res<()> {
-        let m = timed("create @120", || Vdd::detect()?.create(mode(120)))?;
+    fn primary(start: &Layout) -> Res<()> {
+        let m = timed("create @120", || Vdd::detect()?.create(mode(120), false))?;
         let layout = Layout::active()?
             .with_vdd_primary()
             .ok_or("the virtual monitor is not extended")?;
         timed("make it primary", || layout.apply())?;
         print("layout while measuring", &Layout::active()?);
-        frame_rate("@120, the virtual monitor is primary", &m)
+        frame_rate("@120, the virtual monitor is primary", &m)?;
+        back_to(start)
     }
 
     fn output(name: &str) -> Res<(IDXGIAdapter1, IDXGIOutput1)> {

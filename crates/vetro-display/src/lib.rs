@@ -91,8 +91,11 @@ pub trait VirtualDisplay: Send {
 
     /// Puts the monitor on the desktop in `mode`, or switches it to `mode` if it is there
     /// already; changes nothing when it already runs in `mode`. On an error the previous
-    /// layout is restored.
-    fn create(&mut self, mode: Mode) -> Result<Monitor, Error>;
+    /// layout is restored, as far as Windows allows ([`VirtualDisplay::is_on`] tells).
+    ///
+    /// `ours`: if the monitor is on already, it is one that Vetro turned on and could not remove
+    /// yet, not the owner's. `remove` then takes it off instead of putting it back.
+    fn create(&mut self, mode: Mode, ours: bool) -> Result<Monitor, Error>;
 
     /// Undoes `create`: takes the monitor off the desktop, or, if it was already on before the
     /// first `create`, puts the layout of that moment back. Without an earlier `create` it takes

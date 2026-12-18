@@ -33,7 +33,7 @@ impl VirtualDisplay for Fake {
         Ok(self.on().is_some())
     }
 
-    fn create(&mut self, mode: Mode) -> Result<Monitor, DisplayError> {
+    fn create(&mut self, mode: Mode, _ours: bool) -> Result<Monitor, DisplayError> {
         let mut s = self.0.lock().unwrap();
         if s.driver_missing {
             return Err(DisplayError::DriverMissing);

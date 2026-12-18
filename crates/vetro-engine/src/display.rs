@@ -80,7 +80,8 @@ impl Display {
         let mut state = self.lock();
         let left_by_us = state.marker.as_ref().is_some_and(|m| m.exists());
         match (state.vdd.is_on(), left_by_us) {
-            (Ok(true), true) => {
+            // Also when the state cannot be read: the marker says it is ours, so keep trying.
+            (Ok(true) | Err(_), true) => {
                 log(format_args!(
                     "the last engine did not stop cleanly: removing its virtual monitor"
                 ));
@@ -100,7 +101,7 @@ impl Display {
                 "the virtual monitor is already on, not by Vetro: left as it is"
             )),
             (Ok(false), _) => state.unmark(),
-            (Err(e), _) => log(format_args!("virtual monitor state unknown: {e}")),
+            (Err(e), false) => log(format_args!("virtual monitor state unknown: {e}")),
         }
     }
 
@@ -123,14 +124,19 @@ impl Display {
 impl State {
     fn create(&mut self, mode: Mode) -> Result<Monitor, Error> {
         // A monitor that is on already is not Vetro's: no marker, and `remove` puts it back.
-        if !self.held && !self.vdd.is_on()? {
+        let was_off = !self.held && !self.vdd.is_on()?;
+        if was_off {
             self.mark()?;
         }
-        let created = self.vdd.create(mode);
+        let created = self.vdd.create(mode, self.held);
         if created.is_ok() {
             self.held = true;
-        } else if !self.held && self.vdd.is_on() == Ok(false) {
-            self.unmark();
+        } else if was_off {
+            // It can have come on before the failure, and stayed: then it is ours to remove.
+            self.held = self.vdd.is_on() != Ok(false);
+            if !self.held {
+                self.unmark();
+            }
         }
         created
     }
@@ -215,19 +221,36 @@ mod tests {
         on: Arc<Mutex<bool>>,
         /// How many removals fail, as with the lid closed.
         stuck: Arc<Mutex<u32>>,
+        /// A `create` that fails has turned the monitor on and leaves it on.
+        half: Arc<Mutex<bool>>,
+        /// How many reads of the state fail.
+        blind: Arc<Mutex<u32>>,
+        blind_after_create: Arc<Mutex<bool>>,
+        /// What `remove` goes back to, as `Vdd` keeps it.
+        found_on: Arc<Mutex<Option<bool>>>,
     }
 
     impl VirtualDisplay for Fake {
         fn is_on(&self) -> Result<bool, Error> {
+            let mut blind = self.blind.lock().unwrap();
+            if *blind > 0 {
+                *blind -= 1;
+                return Err(Error::Os("unreadable".into()));
+            }
             Ok(*self.on.lock().unwrap())
         }
 
-        fn create(&mut self, mode: Mode) -> Result<Monitor, Error> {
+        fn create(&mut self, mode: Mode, ours: bool) -> Result<Monitor, Error> {
             if *self.fail.lock().unwrap() {
+                if *self.half.lock().unwrap() {
+                    *self.on.lock().unwrap() = true;
+                }
+                *self.blind.lock().unwrap() = (*self.blind_after_create.lock().unwrap()).into();
                 return Err(Error::DriverMissing);
             }
             self.calls.lock().unwrap().push(mode.to_string());
-            *self.on.lock().unwrap() = true;
+            let was_on = std::mem::replace(&mut *self.on.lock().unwrap(), true);
+            (self.found_on.lock().unwrap()).get_or_insert(was_on && !ours);
             Ok(Monitor {
                 name: "fake".into(),
                 adapter_luid: 7,
@@ -241,7 +264,7 @@ mod tests {
                 return Err(Error::OnlyDisplay);
             }
             self.calls.lock().unwrap().push("remove".into());
-            *self.on.lock().unwrap() = false;
+            *self.on.lock().unwrap() = self.found_on.lock().unwrap().take().unwrap_or(false);
             Ok(())
         }
     }
@@ -361,6 +384,84 @@ mod tests {
         let _held = d.acquire(mode(120)).unwrap();
         std::thread::sleep(GRACE * 2);
         assert_eq!(fake.calls().last().unwrap(), "2960x1848@120");
+    }
+
+    /// Fails with the monitor left on, as when Windows also refuses the restore.
+    fn fail_half_way(fake: &Fake, d: &Display) {
+        *fake.fail.lock().unwrap() = true;
+        *fake.half.lock().unwrap() = true;
+        assert!(d.acquire(mode(120)).is_err());
+        *fake.fail.lock().unwrap() = false;
+    }
+
+    #[test]
+    fn a_create_that_fails_with_the_monitor_on_is_cleaned_up() {
+        let (fake, d, marker) = marked("half");
+        fail_half_way(&fake, &d);
+        assert!(marker.exists());
+        std::thread::sleep(GRACE * 2);
+        assert!(!*fake.on.lock().unwrap(), "by the timer");
+        assert!(!marker.exists());
+
+        fail_half_way(&fake, &d);
+        d.remove_now();
+        assert!(!*fake.on.lock().unwrap(), "by a clean stop");
+        assert!(!marker.exists());
+
+        // Unknown after the failure: it may be on, so it stays ours until it is known to be off.
+        *fake.blind_after_create.lock().unwrap() = true;
+        fail_half_way(&fake, &d);
+        assert!(marker.exists());
+        std::thread::sleep(GRACE * 2);
+        assert!(!*fake.on.lock().unwrap());
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn a_session_after_a_failed_removal_does_not_take_the_monitor_for_the_owners() {
+        // After a create that failed half way, and after a crash whose clean-up failed.
+        for crash in [false, true] {
+            let (fake, d, marker) = marked(&format!("following-{crash}"));
+            if crash {
+                *fake.on.lock().unwrap() = true;
+                *fake.stuck.lock().unwrap() = 1;
+                File::create(&marker).unwrap();
+                d.recover();
+            } else {
+                fail_half_way(&fake, &d);
+            }
+            let lease = d.acquire(mode(120)).unwrap();
+            assert!(marker.exists());
+            drop(lease);
+            std::thread::sleep(GRACE * 2);
+            assert!(!*fake.on.lock().unwrap(), "off again, crash: {crash}");
+            assert!(!marker.exists());
+        }
+    }
+
+    #[test]
+    fn a_monitor_the_owner_turned_on_is_put_back_on() {
+        let (fake, d) = display();
+        *fake.on.lock().unwrap() = true;
+        drop(d.acquire(mode(120)).unwrap());
+        drop(d.acquire(mode(60)).unwrap());
+        std::thread::sleep(GRACE * 2);
+        assert_eq!(fake.calls().last().unwrap(), "remove");
+        assert!(*fake.on.lock().unwrap());
+    }
+
+    #[test]
+    fn recovery_with_an_unreadable_state_keeps_the_marker_and_tries_again() {
+        let (fake, d, marker) = marked("blind");
+        *fake.on.lock().unwrap() = true;
+        *fake.blind.lock().unwrap() = 1;
+        *fake.stuck.lock().unwrap() = 1;
+        File::create(&marker).unwrap();
+        d.recover();
+        assert!(marker.exists());
+        std::thread::sleep(GRACE * 2);
+        assert_eq!(fake.calls(), ["remove"]);
+        assert!(!marker.exists());
     }
 
     #[test]

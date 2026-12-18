@@ -199,6 +199,8 @@ async fn run_session<D: Decoder>(
         let mut session = client
             .connect(cfg.host, cfg.host_fingerprint, cfg.pair_token.clone())
             .await?;
+        // The probe blocks this thread: a codec that hangs in it must read as a stall.
+        stats.alive(cfg.clock.now_us());
         let caps = capabilities(&cfg.display, decoder.profiles());
         session.control_tx.send(&caps).await?;
         Ok::<_, Error>(session)
@@ -233,7 +235,7 @@ async fn run_session<D: Decoder>(
 
     let main = async {
         let clock = cfg.clock;
-        let (events, mut events_rx) = DecoderEvents::new(clock);
+        let (_, mut events_rx) = DecoderEvents::new(clock); // one queue per `Configure`
         let mut sync = ClockSync::new();
         let mut times = FrameTimes::default();
         let mut video: Option<Video> = None;
@@ -261,7 +263,13 @@ async fn run_session<D: Decoder>(
                 () = &mut stop => return Ok(End::Stopped),
                 msg = control_rx.recv() => match msg? {
                     Some(ControlMessage::Configure(c)) => {
-                        decoder.configure(&c, events.clone()).map_err(Error::Decoder)?;
+                        // Before the decoder, which may hang or fail: the pairing is confirmed
+                        // now, and a hang must read as a stall.
+                        stats.set_streaming(clock.now_us());
+                        // What the replaced codec still reports goes to the old, closed queue.
+                        let (events, rx) = DecoderEvents::new(clock);
+                        events_rx = rx;
+                        decoder.configure(&c, events).map_err(Error::Decoder)?;
                         let mut v = Video::new(&c, clock.now_us());
                         feedback_tick.reset();
                         expire_tick = tokio::time::interval(Duration::from_micros(v.keys.interval_us));
@@ -271,7 +279,6 @@ async fn run_session<D: Decoder>(
                         }
                         v.keys.flush(clock.now_us(), rtt_us(), &request);
                         video = Some(v);
-                        stats.set_streaming();
                         *configured = Some(Instant::now());
                     }
                     Some(ControlMessage::ClockSyncResponse(r)) => {
@@ -303,7 +310,7 @@ async fn run_session<D: Decoder>(
                                 }
                                 match pushed {
                                     Ok(PushOutcome::Complete(frame)) => {
-                                        stats.frame_complete(frame.fec_recovered);
+                                        stats.frame_complete(frame.fec_recovered, received_us);
                                         let info = frame.info;
                                         completed = Some(info);
                                         let decode_in_us = clock.now_us();
@@ -345,6 +352,7 @@ async fn run_session<D: Decoder>(
                     }
                 }
                 _ = feedback_tick.tick() => {
+                    stats.alive(clock.now_us());
                     if let Some(v) = &mut video {
                         let fb = v.meter.report(clock.now_us(), v.reassembler.lost_frames());
                         // Dropped when the queue is full; the host backs off if reports stop.

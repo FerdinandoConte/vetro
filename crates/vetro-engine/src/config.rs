@@ -58,8 +58,8 @@ pub struct Config {
     /// passes its own display to `Engine::with_display`.
     pub vdd: bool,
     pub vdd_grace: Duration,
-    /// Exists while the engine has the virtual monitor on; after a crash the next engine removes
-    /// the monitor only if it finds this file. `None` (tests): never.
+    /// What the next engine needs to undo this one's change of the desktop if this one is killed
+    /// (`marker.rs`). `None` (tests): nothing is undone then.
     pub vdd_marker: Option<PathBuf>,
     pub pattern: TestPattern,
     pub telemetry_out: Option<PathBuf>,

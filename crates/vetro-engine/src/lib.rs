@@ -22,6 +22,7 @@ pub mod config;
 pub mod discovery;
 mod display;
 pub mod ipc;
+mod marker;
 pub mod paired;
 mod pump;
 pub mod source;

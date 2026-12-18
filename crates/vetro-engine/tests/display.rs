@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use vetro_display::{Error as DisplayError, Mode, Monitor, VirtualDisplay};
+use vetro_display::{Error as DisplayError, Mode, Monitor, Preset, Snapshot, VirtualDisplay};
 use vetro_engine::{Config, Control, Engine};
 use vetro_protocol::messages::{
     Capabilities, CodecSupport, Configure, ControlMessage, Display, PairToken, Profile,
@@ -29,11 +29,14 @@ struct Inner {
 }
 
 impl VirtualDisplay for Fake {
-    fn is_on(&self) -> Result<bool, DisplayError> {
-        Ok(self.on().is_some())
+    fn state(&self) -> Result<Snapshot, DisplayError> {
+        Ok(match self.on() {
+            Some(mode) => Snapshot::new(Preset::Extend, mode.to_string()),
+            None => Snapshot::new(Preset::PanelOnly, "off"),
+        })
     }
 
-    fn create(&mut self, mode: Mode, _ours: bool) -> Result<Monitor, DisplayError> {
+    fn create(&mut self, mode: Mode) -> Result<Monitor, DisplayError> {
         let mut s = self.0.lock().unwrap();
         if s.driver_missing {
             return Err(DisplayError::DriverMissing);
@@ -46,8 +49,9 @@ impl VirtualDisplay for Fake {
         })
     }
 
-    fn remove(&mut self) -> Result<(), DisplayError> {
+    fn remove(&mut self, before: &Snapshot) -> Result<(), DisplayError> {
         let mut s = self.0.lock().unwrap();
+        assert_eq!(before.preset, Preset::PanelOnly);
         s.calls.push("remove".into());
         s.on = None;
         Ok(())
@@ -170,9 +174,10 @@ async fn closed_with(c: &ClientSession) -> Error {
 async fn the_monitor_follows_the_sessions() {
     let fake = Fake::already_on();
     let marker = std::env::temp_dir().join(format!("vetro-e2e-{}", std::process::id()));
-    std::fs::write(&marker, "").unwrap();
+    let left = r#"{"v":1,"before":"off","left":"1920x1200@60"}"#;
+    std::fs::write(&marker, left).unwrap();
     let e = start_with(&fake, Some(marker.clone()));
-    fake.wait_off().await; // left by a crashed engine: removed before any session
+    fake.wait_off().await; // left by a killed engine: removed before any session
 
     let t = tablet();
     let mut a = t

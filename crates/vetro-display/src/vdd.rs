@@ -10,7 +10,8 @@
 //! combination of screens, and those belong to the owner. A layout saved while the virtual
 //! monitor duplicates the panel would make the duplicate's mode the panel's own.
 
-use crate::{Error, Mode, Monitor, VirtualDisplay};
+pub use crate::Preset;
+use crate::{Error, Mode, Monitor, Snapshot, VirtualDisplay};
 use std::time::{Duration, Instant};
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
@@ -151,14 +152,6 @@ impl Device {
     fn current(&self) -> Option<Mode> {
         self.mode(ENUM_CURRENT_SETTINGS)
     }
-}
-
-/// What the owner can choose with Win+P.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Preset {
-    PanelOnly,
-    Duplicate,
-    Extend,
 }
 
 impl Preset {
@@ -341,6 +334,20 @@ impl Layout {
         f
     }
 
+    /// [`Snapshot::layout`]. Without the adapters' LUIDs: they change at each restart.
+    fn text(&self) -> String {
+        let mut monitors: Vec<_> = self
+            .facts()
+            .into_iter()
+            .map(|((_, _, id), at, hz)| match at {
+                Some((x, y, w, h)) => format!("{id}:{w}x{h}{x:+}{y:+}@{hz}"),
+                None => format!("{id}:@{hz}"),
+            })
+            .collect();
+        monitors.sort_unstable();
+        monitors.join(" ")
+    }
+
     /// The same monitors in the same modes and places.
     pub fn same(&self, other: &Self) -> bool {
         self.facts() == other.facts()
@@ -471,7 +478,10 @@ impl Layout {
     }
 
     /// The monitors other than the virtual one, in a fixed order.
-    fn other_targets(&self) -> Vec<(i32, u32, u32)> {
+    fn other_targets(
+        &self,
+        is_vdd: impl Fn(&DISPLAYCONFIG_PATH_INFO) -> bool,
+    ) -> Vec<(i32, u32, u32)> {
         let mut t: Vec<_> = self
             .paths
             .iter()
@@ -658,33 +668,12 @@ fn render_adapter(name: &str) -> Result<Option<u64>, Error> {
 }
 
 /// The installed driver's monitor.
-pub struct Vdd {
-    /// A `create` worked since the last `remove`.
-    created: bool,
-    /// What `remove` does, as the first such `create` found things.
-    undo: Undo,
-}
-
-enum Undo {
-    /// The monitor was off, or a crashed engine left it on.
-    TakeOff,
-    /// It was on already, so it is not ours to switch off: back to this layout.
-    PutBack(Layout),
-}
+pub struct Vdd(());
 
 impl Vdd {
-    fn new() -> Self {
-        Self {
-            created: false,
-            undo: Undo::TakeOff,
-        }
-    }
-
     /// `Err(DriverMissing)` without an enabled driver device.
     pub fn detect() -> Result<Self, Error> {
-        Device::find()
-            .map(|_| Self::new())
-            .ok_or(Error::DriverMissing)
+        Device::find().map(|_| Self(())).ok_or(Error::DriverMissing)
     }
 
     /// The modes the driver offers (read-only).
@@ -733,7 +722,7 @@ fn take_off(active: &Layout) -> Result<(), Error> {
         .ok_or_else(|| Error::Os("Windows left the virtual monitor on".into()))
 }
 
-/// What [`put_back`] does to the desktop, so that a test can refuse each step.
+/// What [`put_back`] and `remove` do to the desktop, so that a test can refuse each step.
 trait Desktop {
     fn active(&mut self) -> Result<Layout, Error>;
     fn apply(&mut self, l: &Layout) -> Result<(), Error>;
@@ -806,6 +795,55 @@ fn put_back_on(
         || (d.apply(found).is_ok() && d.active().is_ok_and(|now| now.same(found))))
 }
 
+/// [`VirtualDisplay::remove`].
+fn remove_on(
+    d: &mut impl Desktop,
+    before: &Snapshot,
+    is_vdd: impl Fn(&DISPLAYCONFIG_PATH_INFO) -> bool,
+) -> Result<(), Error> {
+    let active = d.active()?;
+    if active.find(&is_vdd).is_none() {
+        return Ok(());
+    }
+    let others = active.other_targets(&is_vdd);
+    match (&before.exact, before.preset) {
+        (_, Preset::PanelOnly) => d.take_off(&active),
+        (Some(found), _) if found.other_targets(&is_vdd) == others => {
+            if !put_back_on(d, found, is_vdd)? {
+                eprintln!("vetro-display: the earlier layout came back only in part");
+            }
+            Ok(())
+        }
+        // Another process saw the layout, or the owner plugged or unplugged a monitor since: it
+        // cannot come back exactly. The monitor was on before Vetro, so it stays on.
+        (_, Preset::Extend) => Ok(()),
+        (_, Preset::Duplicate) => {
+            // shortcut: Windows' preset duplicates every monitor, so with more than one other the
+            // virtual one goes off instead; store the whole layout if that matters to somebody.
+            if active.preset_with(&is_vdd) == Preset::Duplicate
+                || (others.len() == 1 && duplicate(d, &is_vdd))
+            {
+                return Ok(());
+            }
+            // Nobody sees the copy: off is the next best, better than a desktop nobody sees.
+            let now = d.active()?;
+            match now.find(&is_vdd) {
+                Some(_) => d.take_off(&now),
+                None => Ok(()),
+            }
+        }
+    }
+}
+
+fn duplicate(d: &mut impl Desktop, is_vdd: impl Fn(&DISPLAYCONFIG_PATH_INFO) -> bool) -> bool {
+    if d.preset(Preset::Duplicate).is_err() {
+        return false;
+    }
+    d.pause();
+    d.active()
+        .is_ok_and(|now| now.preset_with(is_vdd) == Preset::Duplicate)
+}
+
 /// Logs what a change did to the owner's monitors; nothing when they are as before.
 fn log_others(what: &str, before: &Layout) {
     let Ok(now) = Layout::active() else { return };
@@ -816,11 +854,16 @@ fn log_others(what: &str, before: &Layout) {
 }
 
 impl VirtualDisplay for Vdd {
-    fn is_on(&self) -> Result<bool, Error> {
-        Ok(Layout::active()?.has_vdd())
+    fn state(&self) -> Result<Snapshot, Error> {
+        let now = Layout::active()?;
+        Ok(Snapshot {
+            preset: now.preset(),
+            layout: now.text(),
+            exact: Some(now),
+        })
     }
 
-    fn create(&mut self, mode: Mode, ours: bool) -> Result<Monitor, Error> {
+    fn create(&mut self, mode: Mode) -> Result<Monitor, Error> {
         let device = Device::find().ok_or(Error::DriverMissing)?;
         let offered = device.modes();
         if !offered.contains(&mode) {
@@ -845,14 +888,6 @@ impl VirtualDisplay for Vdd {
         match adapter {
             Ok(adapter_luid) => {
                 log_others("turning the virtual monitor on", &before);
-                if !self.created {
-                    self.created = true;
-                    self.undo = if before.has_vdd() && !ours {
-                        Undo::PutBack(before)
-                    } else {
-                        Undo::TakeOff
-                    };
-                }
                 Ok(Monitor { name, adapter_luid })
             }
             Err(e) if ready => Err(e),
@@ -864,23 +899,10 @@ impl VirtualDisplay for Vdd {
         }
     }
 
-    fn remove(&mut self) -> Result<(), Error> {
+    fn remove(&mut self, before: &Snapshot) -> Result<(), Error> {
         let active = Layout::active()?;
-        if active.has_vdd() {
-            match &self.undo {
-                Undo::TakeOff => take_off(&active)?,
-                Undo::PutBack(found) if found.other_targets() == active.other_targets() => {
-                    if !put_back(found)? {
-                        eprintln!("vetro-display: the earlier layout came back only in part");
-                    }
-                }
-                // The owner plugged or unplugged a monitor since: the old layout no longer fits,
-                // and the virtual monitor was on before us, so it stays.
-                Undo::PutBack(_) => {}
-            }
-            log_others("turning the virtual monitor off", &active);
-        }
-        *self = Self::new();
+        remove_on(&mut Windows, before, is_vdd)?;
+        log_others("putting the virtual monitor back", &active);
         Ok(())
     }
 }
@@ -1135,6 +1157,70 @@ mod tests {
             Ok(())
         }
         fn pause(&mut self) {}
+    }
+
+    #[test]
+    fn removing_goes_back_to_how_the_monitor_was() {
+        let dup = layout(&[PANEL, (VDD, 0, 0, 0, 1920, 1080)]);
+        let ext = layout(&[PANEL_OWN, (VDD, 4, 2960, 0, 2960, 1848)]);
+        let known = |l: &Layout| Snapshot {
+            preset: l.preset_with(vdd),
+            layout: l.text(),
+            exact: Some(l.clone()),
+        };
+        let remove = |d: &mut Fake, before: &Snapshot| remove_on(d, before, vdd);
+
+        // In the process that saw it: exactly.
+        let mut d = fake(&ext);
+        remove(&mut d, &known(&dup)).unwrap();
+        assert!(d.now.same(&dup) && d.presets.is_empty());
+
+        // In the next one: the same kind of layout.
+        let crashed = |p| Snapshot::new(p, "");
+        let mut d = fake(&ext);
+        remove(&mut d, &crashed(Preset::Duplicate)).unwrap();
+        assert_eq!(d.now.preset_with(vdd), Preset::Duplicate);
+        remove(&mut d, &crashed(Preset::Duplicate)).unwrap();
+        assert_eq!(
+            d.presets,
+            [Preset::Duplicate],
+            "nothing to do the second time"
+        );
+        let mut d = fake(&ext);
+        remove(&mut d, &crashed(Preset::Extend)).unwrap();
+        assert!(d.now.same(&ext), "left on");
+        remove(&mut d, &crashed(Preset::PanelOnly)).unwrap();
+        assert!(d.now.find(vdd).is_none());
+
+        // No duplicate possible, or it would also duplicate a third monitor: off.
+        let mut d = fake(&ext);
+        d.refuse = vec![Preset::Duplicate];
+        remove(&mut d, &crashed(Preset::Duplicate)).unwrap();
+        assert!(d.now.find(vdd).is_none());
+        let third = (3, 1, -800, 0, 800, 600);
+        let mut d = fake(&layout(&[PANEL, (VDD, 4, 1920, 0, 2960, 1848), third]));
+        remove(&mut d, &known(&dup)).unwrap();
+        assert!(d.presets.is_empty());
+        assert_eq!(monitors(&d.now), [PANEL, third]);
+    }
+
+    #[test]
+    fn the_layout_text_tells_desktops_apart_and_ignores_the_adapter() {
+        let ext = layout(&[PANEL, (VDD, 4, 1920, 0, 2960, 1848)]);
+        assert_eq!(ext.text(), "100:2960x1848+1920+0@0 1:1920x1080+0+0@0");
+        let mut restarted = ext.clone();
+        for p in &mut restarted.paths {
+            p.targetInfo.adapterId.LowPart += 1000;
+        }
+        assert_eq!(restarted.text(), ext.text());
+        let moved = layout(&[PANEL, (VDD, 4, -2960, 0, 2960, 1848)]);
+        assert_ne!(moved.text(), ext.text());
+        let mut slower = ext.clone();
+        slower.paths[1].targetInfo.refreshRate = DISPLAYCONFIG_RATIONAL {
+            Numerator: 60,
+            Denominator: 1,
+        };
+        assert_ne!(slower.text(), ext.text());
     }
 
     #[test]

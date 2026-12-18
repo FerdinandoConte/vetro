@@ -73,9 +73,14 @@ pub fn save(path: &Path, paired: &[Fingerprint]) -> io::Result<()> {
         paired: list,
     })
     .map_err(io::Error::other)?;
-    let tmp = path.with_extension("json.tmp");
+    replace(path, &json)
+}
+
+/// Writes the file whole or not at all.
+pub(crate) fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let tmp = path.with_extension("tmp");
     let mut f = std::fs::File::create(&tmp)?;
-    f.write_all(&json)?;
+    f.write_all(bytes)?;
     f.sync_all()?;
     drop(f);
     // Replaces an existing file (MoveFileExW with MOVEFILE_REPLACE_EXISTING on Windows).
@@ -102,7 +107,7 @@ mod tests {
         assert_eq!(load(&path).unwrap(), vec![fp(1), fp(2)]);
         save(&path, &[fp(2)]).unwrap();
         assert_eq!(load(&path).unwrap(), vec![fp(2)]);
-        assert!(!path.with_extension("json.tmp").exists());
+        assert!(!path.with_extension("tmp").exists());
         std::fs::write(&path, b"{}").unwrap();
         let e = load(&path).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidData);

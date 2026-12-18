@@ -44,6 +44,40 @@ pub struct Monitor {
     pub adapter_luid: u64,
 }
 
+/// Where the virtual monitor is, as the owner would choose it with Win+P.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Preset {
+    /// Off.
+    PanelOnly,
+    /// A copy of another monitor.
+    Duplicate,
+    /// Its own part of the desktop.
+    Extend,
+}
+
+/// The desktop at one moment.
+#[derive(Clone)]
+pub struct Snapshot {
+    pub preset: Preset,
+    /// Every monitor's place and mode. Equal texts mean the same desktop, also in another process.
+    pub layout: String,
+    /// To go back to exactly this. Only within the process that took the snapshot.
+    #[cfg(windows)]
+    exact: Option<vdd::Layout>,
+}
+
+impl Snapshot {
+    /// What is known of a desktop that another process saw.
+    pub fn new(preset: Preset, layout: impl Into<String>) -> Self {
+        Self {
+            preset,
+            layout: layout.into(),
+            #[cfg(windows)]
+            exact: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     /// The driver is not installed, or its device is disabled.
@@ -83,24 +117,21 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// One virtual monitor. `create` and `remove` block (Windows takes up to seconds to change the desktop)
-/// and read the real state, so they also work on a monitor a crashed engine left behind.
+/// One virtual monitor. `create` and `remove` block: Windows takes up to seconds to change the
+/// desktop. The caller keeps the [`Snapshot`] from before the first `create`; nothing is remembered
+/// here, so an engine that starts after a crash works the same way.
 pub trait VirtualDisplay: Send {
-    /// Whether the monitor is on the desktop now, whoever put it there (changes nothing).
-    fn is_on(&self) -> Result<bool, Error>;
+    /// The desktop now (changes nothing).
+    fn state(&self) -> Result<Snapshot, Error>;
 
     /// Puts the monitor on the desktop in `mode`, or switches it to `mode` if it is there
     /// already; changes nothing when it already runs in `mode`. On an error the previous
-    /// layout is restored, as far as Windows allows ([`VirtualDisplay::is_on`] tells).
-    ///
-    /// `ours`: if the monitor is on already, it is one that Vetro turned on and could not remove
-    /// yet, not the owner's. `remove` then takes it off instead of putting it back.
-    fn create(&mut self, mode: Mode, ours: bool) -> Result<Monitor, Error>;
+    /// layout is restored, as far as Windows allows ([`VirtualDisplay::state`] tells).
+    fn create(&mut self, mode: Mode) -> Result<Monitor, Error>;
 
-    /// Undoes `create`: takes the monitor off the desktop, or, if it was already on before the
-    /// first `create`, puts the layout of that moment back. Without an earlier `create` it takes
-    /// the monitor off. `Ok` when it is not there.
-    fn remove(&mut self) -> Result<(), Error>;
+    /// Puts the monitor back to how it was `before`: off, a copy, or its own part of the desktop.
+    /// `Ok` when it is off already.
+    fn remove(&mut self, before: &Snapshot) -> Result<(), Error>;
 }
 
 #[cfg(test)]

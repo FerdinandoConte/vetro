@@ -194,22 +194,30 @@ function Remove-LockedFolder([string]$Dir) {
     [IO.Directory]::Delete($Dir)
 }
 
-# Where a run that was killed between two renames left the earlier folder: $Dir is missing, and one of our locked folders
-# next to it holds the earlier one. Changes nothing.
+# The locked folders next to $Dir in which a run that was killed between two renames left the earlier folder.
 function Find-Interrupted([string]$Dir) {
-    if (Test-Path -LiteralPath $Dir) { return }
-    $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $Dir) -Directory -Force -Filter "$(Split-Path -Leaf $Dir)-vetro-*" |
-        Where-Object { (Test-Locked $_.FullName) -and (Test-Path -LiteralPath (Join-Path $_.FullName $Earlier)) })
-    if ($left.Count -gt 1) { throw "more than one interrupted run: $($left.FullName -join ', '). Nothing changed." }
-    if ($left) { $left[0].FullName }
+    Get-ChildItem -LiteralPath (Split-Path -Parent $Dir) -Directory -Force -Filter "$(Split-Path -Leaf $Dir)-vetro-*" |
+        Where-Object { try { Test-Locked $_.FullName } catch { $false } } | # another program's, with an ACL we cannot read
+        Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName $Earlier) } | ForEach-Object { $_.FullName }
 }
 
-# Puts that folder back. Returns whether there was one.
+# What to tell the owner about them; nothing if there are none.
+function Get-InterruptedNote([string]$Dir) {
+    $left = @(Find-Interrupted $Dir)
+    if (-not $left) { return }
+    $where = @($left | ForEach-Object { Join-Path $_ $Earlier }) -join ', '
+    if (Test-Path -LiteralPath $Dir) { "an earlier run was interrupted, and $Dir was made again since. The folder from before that run is still in $where; this script leaves it there." }
+    else { "an earlier run was interrupted: the folder from before it is in $where. -Apply and -Undo first put it back as $Dir." }
+}
+
+# Puts that folder back if $Dir is missing. Returns whether it did.
 function Repair-Folder([string]$Dir) {
-    $left = Find-Interrupted $Dir
+    if (Test-Path -LiteralPath $Dir) { return $false }
+    $left = @(Find-Interrupted $Dir)
     if (-not $left) { return $false }
-    [IO.Directory]::Move((Join-Path $left $Earlier), $Dir)
-    Remove-LockedFolder $left
+    if ($left.Count -gt 1) { throw "more than one interrupted run: $($left -join ', '). Nothing changed." }
+    [IO.Directory]::Move((Join-Path $left[0] $Earlier), $Dir)
+    Remove-LockedFolder $left[0]
     $true
 }
 
@@ -499,7 +507,14 @@ function Invoke-SelfTest {
             $half = New-LockedFolder $conf
             [IO.Directory]::Move($conf, (Join-Path $half $Earlier))
         }
+        Ok 'without an interrupted run there is nothing to say' ($null -eq (Get-InterruptedNote $conf))
         & $cut
+        $left = Join-Path (Find-Interrupted $conf) $Earlier
+        Ok 'after a kill half way the note says what will be put back' ((Get-InterruptedNote $conf) -like "*in $left. -Apply and -Undo first*")
+        New-Item -ItemType Directory -Path $conf | Out-Null
+        Ok 'and where the earlier folder is if the folder was made again' ((Get-InterruptedNote $conf) -like "*made again*still in $left;*")
+        Ok 'which is then left alone' (-not (Repair-Folder $conf) -and (Test-Path -LiteralPath $left))
+        [IO.Directory]::Delete($conf)
         Ok 'undo after a kill half way puts the earlier folder back' ((Restore-Folder $conf) -and -not (Test-Locked $conf) -and [IO.File]::ReadAllText($inner) -ceq $m0)
         Remove-Item -LiteralPath $conf -Recurse -Force
         & $cut
@@ -565,6 +580,9 @@ if ($RemoveDriver) {
     exit 0
 }
 
+$interrupted = Get-InterruptedNote $ConfDir
+if ($interrupted) { Write-Warning $interrupted }
+
 if ($Undo) {
     $changed = Restore-Folder $ConfDir
     Write-Host "Folder: the earlier $ConfDir is back$(if (-not (Test-Path -LiteralPath $ConfDir)) { ' (there was none, so it is gone)' })."
@@ -578,9 +596,8 @@ $wanted = @($Mode | ForEach-Object { $_ -split ',' } | Where-Object { $_ } | For
 $found = Get-Vdd
 $devices = @($found | Where-Object { Get-DriverVersion $_ })
 $broken = @($found | Where-Object { -not (Get-DriverVersion $_) })
-$half = Find-Interrupted $ConfDir
-if ($half -and $plan) { Write-Host "NOTE: an earlier run was interrupted. -Apply and -Undo first put $half\$Earlier back as $ConfDir." }
-if ($half -and -not $plan -and (Repair-Folder $ConfDir)) { Write-Host "Folder: an earlier run was interrupted; $ConfDir is back." }
+$repaired = -not $plan -and (Repair-Folder $ConfDir)
+if ($repaired) { Write-Host "Folder: $ConfDir from before the interrupted run is back." }
 $folder = Test-Path -LiteralPath $ConfDir
 $locked = $folder -and (Test-Locked $ConfDir)
 $text = if ($folder -and (Test-Path -LiteralPath $file)) { [IO.File]::ReadAllText($file) } else { $null }
@@ -628,7 +645,7 @@ try {
         foreach ($d in $broken) { Invoke-Checked 'pnputil.exe' @('/remove-device', $d.InstanceId) }
         Write-Host "Driver: creating the device $HwId and installing the driver (Windows may ask to trust the publisher)."
         if (Install-Driver (Join-Path $pkg 'MttVDD.inf')) { Write-Host 'Windows asks for a restart to finish.' }
-    } elseif ($write) {
+    } elseif ($write -or $repaired) { # without its folder the driver may have started with no settings
         Write-Host 'Device: restarting it, so the driver reads the new modes (the screens may flicker).'
         Restart-Vdd
     }

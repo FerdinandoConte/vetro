@@ -267,7 +267,7 @@ async fn run_session<D: Decoder>(
                         expire_tick = tokio::time::interval(Duration::from_micros(v.keys.interval_us));
                         expire_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
                         if let Some(id) = early.take() {
-                            v.keys.want(id, false);
+                            v.keys.want(id);
                         }
                         v.keys.flush(clock.now_us(), rtt_us(), &request);
                         video = Some(v);
@@ -311,15 +311,13 @@ async fn run_session<D: Decoder>(
                                             times.queued(info.frame_id, received_us, decode_in_us, frame.fec_recovered);
                                         } else {
                                             stats.decoder_drop();
-                                            v.keys.want(info.frame_id, false);
+                                            v.keys.want(info.frame_id);
                                         }
                                     }
                                     Ok(PushOutcome::Pending | PushOutcome::Ignored) => {}
                                     Err(_) => stats.bad_datagram(),
                                 }
-                                // A restart is only detected on a push; it must be seen before
-                                // the keyframe check of a frame that completed in that push.
-                                v.keys.observe(&v.reassembler, Some(header.frame_id), stats);
+                                v.keys.observe(&v.reassembler, stats);
                                 if let Some(info) = completed {
                                     v.keys.completed(&info);
                                 }
@@ -340,7 +338,7 @@ async fn run_session<D: Decoder>(
                     if let Some(v) = &mut video {
                         let now_us = clock.now_us();
                         v.reassembler.expire(now_us);
-                        v.keys.observe(&v.reassembler, None, stats);
+                        v.keys.observe(&v.reassembler, stats);
                         v.keys.flush(now_us, rtt_us(), &request);
                     }
                 }
@@ -438,7 +436,7 @@ impl Video {
         Self {
             keys: Keys::new(cfg.frame_timeout_us.max(1)),
             reassembler: Reassembler::new(cfg),
-            meter: LinkMeter::new(now_us),
+            meter: LinkMeter::new(now_us, cfg.frame_timeout_us),
         }
     }
 }
@@ -446,10 +444,8 @@ impl Video {
 /// When to ask the host for a keyframe.
 ///
 /// A request is wanted when the reassembler lost a frame (id = `last_lost_frame()`), when the
-/// host's numbering restarted (id = first new frame − 1, since `last_lost_frame()` is `None`
-/// then; never rate-limited), when the decoder dropped a frame (its id), and when the first
-/// complete frame after `Configure` or a restart is not a keyframe (its id − 1: the keyframe
-/// before it never arrived).
+/// decoder dropped a frame (its id), and when the first complete frame after `Configure` is not a
+/// keyframe (its id − 1: the keyframe before it never arrived).
 ///
 /// Requests are suppressed for one RTT (at least one frame interval) after the previous one: a
 /// frame lost in that time left the host before the request arrived, so the keyframe that
@@ -458,18 +454,11 @@ impl Video {
 struct Keys {
     interval_us: u64,
     seen_lost: u64,
-    seen_restarts: u64,
-    /// No complete frame yet since `Configure` or the last restart.
+    /// No complete frame yet since `Configure`.
     need_key: bool,
-    want: Option<Want>,
+    /// Frame id to request; the newest wins.
+    want: Option<u32>,
     last_sent_us: Option<u64>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Want {
-    id: u32,
-    /// Ignores the rate limit (numbering restart).
-    force: bool,
 }
 
 impl Keys {
@@ -477,59 +466,48 @@ impl Keys {
         Self {
             interval_us,
             seen_lost: 0,
-            seen_restarts: 0,
             need_key: true,
             want: None,
             last_sent_us: None,
         }
     }
 
-    /// Wants a request for `id`; the newest id wins, `force` sticks.
-    fn want(&mut self, id: u32, force: bool) {
-        let force = force || self.want.is_some_and(|w| w.force);
-        self.want = Some(Want { id, force });
+    fn want(&mut self, id: u32) {
+        self.want = Some(id);
     }
 
-    /// Turns the reassembler's loss and restart counters into a wanted request. `trigger` is
-    /// the frame id just pushed, if any.
-    fn observe(&mut self, r: &Reassembler, trigger: Option<u32>, stats: &Stats) {
-        let (lost, restarts) = (r.lost_frames(), r.stream_restarts());
-        if lost == self.seen_lost && restarts == self.seen_restarts {
+    /// Turns the reassembler's loss counter into a wanted request.
+    fn observe(&mut self, r: &Reassembler, stats: &Stats) {
+        let lost = r.lost_frames();
+        if lost == self.seen_lost {
             return;
         }
-        stats.set_lost(lost, restarts);
-        if restarts != self.seen_restarts {
-            if let Some(t) = trigger {
-                self.want(t.wrapping_sub(1), true);
-            }
-            self.need_key = true;
-        } else if let Some(id) = r.last_lost_frame() {
-            self.want(id, false);
+        stats.set_lost(lost);
+        if let Some(id) = r.last_lost_frame() {
+            self.want(id);
         }
         self.seen_lost = lost;
-        self.seen_restarts = restarts;
     }
 
     /// A frame completed: the first one of a stream must be a keyframe.
     fn completed(&mut self, info: &FrameInfo) {
         if std::mem::take(&mut self.need_key) && !info.flags.contains(FrameFlags::KEYFRAME) {
-            self.want(info.frame_id.wrapping_sub(1), false);
+            self.want(info.frame_id.wrapping_sub(1));
         }
     }
 
     /// Sends the wanted request if the rate limit allows; `request` returns whether it was
     /// queued.
     fn flush(&mut self, now_us: u64, rtt_us: u64, request: &impl Fn(u32) -> bool) {
-        let Some(w) = self.want else { return };
+        let Some(id) = self.want else { return };
         let window = rtt_us.max(self.interval_us);
-        let ready = w.force
-            || self
-                .last_sent_us
-                .is_none_or(|t| now_us.saturating_sub(t) >= window);
+        let ready = self
+            .last_sent_us
+            .is_none_or(|t| now_us.saturating_sub(t) >= window);
         if !ready {
             // A request went out within the window: its keyframe covers this one.
             self.want = None;
-        } else if request(w.id) {
+        } else if request(id) {
             self.last_sent_us = Some(now_us);
             self.want = None;
         }
@@ -582,16 +560,9 @@ mod tests {
     fn a_full_control_queue_keeps_the_request_and_does_not_start_the_window() {
         let log = RefCell::new(Vec::new());
         let mut k = Keys::new(1_000);
-        k.want(3, false);
+        k.want(3);
         k.flush(0, 0, &recorder(false, &log));
-        assert_eq!(
-            k.want,
-            Some(Want {
-                id: 3,
-                force: false
-            }),
-            "kept for a retry"
-        );
+        assert_eq!(k.want, Some(3), "kept for a retry");
         // Had the failed attempt started the window, this would be suppressed.
         k.flush(10, 0, &recorder(true, &log));
         assert_eq!(*log.borrow(), [3, 3]);
@@ -599,22 +570,20 @@ mod tests {
     }
 
     #[test]
-    fn requests_inside_the_window_are_suppressed_unless_forced() {
+    fn requests_inside_the_window_are_suppressed() {
         let log = RefCell::new(Vec::new());
         let mut k = Keys::new(1_000);
-        k.want(1, false);
+        k.want(1);
         k.flush(0, 0, &recorder(true, &log));
-        k.want(2, false);
+        k.want(2);
         k.flush(500, 0, &recorder(true, &log));
         assert_eq!(k.want, None, "covered by the pending keyframe");
-        k.want(3, false);
+        k.want(3);
         k.flush(900, 2_000, &recorder(true, &log));
         assert_eq!(k.want, None, "the window is at least one RTT");
-        k.want(4, true);
-        k.flush(950, 2_000, &recorder(true, &log));
-        k.want(5, false);
-        k.flush(2_950, 2_000, &recorder(true, &log));
-        assert_eq!(*log.borrow(), [1, 4, 5]);
+        k.want(4);
+        k.flush(2_000, 2_000, &recorder(true, &log));
+        assert_eq!(*log.borrow(), [1, 4]);
     }
 
     #[test]
@@ -626,27 +595,7 @@ mod tests {
 
         let mut k = Keys::new(1_000);
         k.completed(&info(7, false));
-        assert_eq!(
-            k.want,
-            Some(Want {
-                id: 6,
-                force: false
-            })
-        );
-    }
-
-    #[test]
-    fn a_wanted_restart_stays_forced_when_a_newer_loss_joins_it() {
-        let mut k = Keys::new(1_000);
-        k.want(9, true);
-        k.want(12, false);
-        assert_eq!(
-            k.want,
-            Some(Want {
-                id: 12,
-                force: true
-            })
-        );
+        assert_eq!(k.want, Some(6));
     }
 
     #[test]

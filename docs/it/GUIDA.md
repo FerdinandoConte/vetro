@@ -230,7 +230,7 @@ Servono solo sul **tuo** tablet, per lo sviluppo. Chi userà Vetro non dovrà fa
 
 Questo è il controllo fisico della tappa M1-6: collegare il tablet al motore. Serve il tablet con il debug USB attivo (sezione 14), il cavo USB per installare l'app e il Wi-Fi di casa, **lo stesso** per PC e tablet. Il PC deve avere il Wi-Fi impostato come **Privata** (sezione 13). Per `gpu-bars` serve anche FFmpeg, già scaricato (sezione 13, "Scaricare FFmpeg").
 
-**Cosa aspettarti:** il motore manda un disegno di prova, non il desktop (il desktop arriva con la M1-9). Con `--test-pattern gpu-bars` vedi **barre colorate che si muovono**. In alto a sinistra compare **Streaming** e il tablet resta a **120 Hz**. Se compare "Connection failed", scrivi a Claude cosa hai visto.
+**Cosa aspettarti:** il motore manda un disegno di prova, non il desktop (il desktop arriva con la M1-9). Con `--test-pattern gpu-bars` vedi **barre colorate che si muovono**. In alto a sinistra compare **Streaming** e il tablet resta a **120 Hz**. Se compare "Connection failed" o "No picture", scrivi a Claude cosa hai visto.
 
 1. **Scarica l'app.** Apri PowerShell nella cartella del progetto (`cd $HOME\Progetto_senza_nome`) e restaci per i punti 1 e 3. Claude ti dice il numero della prova automatica, qui `NUMERO`. Solo l'APK va in una cartella temporanea, fuori dal progetto:
    `gh run download NUMERO --name vetro-debug-apk --dir $env:TEMP\vetro-apk`

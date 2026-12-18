@@ -8,23 +8,29 @@
 //!   a bounded channel. [`Decoder::decode`] never waits for one: with none free, the access unit
 //!   is dropped and the session requests a keyframe.
 //! - Output: every decoded buffer is released for rendering at once (latency-first
-//!   presentation). The presentation time carries the frame id, so output and render events map
-//!   back to frames.
+//!   presentation), by a thread that does only that. The presentation time carries the frame id,
+//!   so output and render events map back to frames.
+//! - Callbacks make no codec call. The NDK runs them on the looper thread that also serves every
+//!   synchronous call (`createAMediaCodec` gives `MediaCodec` and `CodecHandler` one `ALooper`),
+//!   so `AMediaCodec_releaseOutputBuffer` in a callback waits for itself forever (#91).
 //! - Render times come from `AMediaCodec_setOnFrameRenderedCallback` (API 33), looked up at run
 //!   time because `minSdk` is 30; below API 33 `rendered_us` stays 0 (unknown).
 
 use crate::decoder::{Decoder, DecoderError, DecoderEvent, DecoderEvents};
+use crate::release::{self, Output, ReleaseQueue};
 use ndk_sys as sys;
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr::{NonNull, null_mut};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc;
+use std::thread::JoinHandle;
 use vetro_protocol::datagram::FrameInfo;
 use vetro_protocol::messages::{Configure, Profile};
 
-/// More than any codec has input buffers, so an announced index is never lost.
-const INPUT_SLOTS: usize = 256;
+/// More than any codec has input or output buffers, so an announced index always fits. One that
+/// does not fails the stream: without it the codec would starve in silence.
+const BUFFER_SLOTS: usize = 256;
 
 /// One reference to an `ANativeWindow`, released on drop.
 pub(crate) struct Window(NonNull<sys::ANativeWindow>);
@@ -71,6 +77,7 @@ impl MediaCodecDecoder {
 /// What the codec's callback thread may touch.
 struct Shared {
     inputs: mpsc::SyncSender<usize>,
+    outputs: ReleaseQueue,
     events: DecoderEvents,
     render_events: bool,
     /// The codec's async error status, 0 while healthy. Sticky, because the error event can be
@@ -78,12 +85,22 @@ struct Shared {
     error: AtomicI32,
 }
 
-/// A started codec. Drop stops and deletes it before `shared`, which its callbacks read, is
-/// freed.
+impl Shared {
+    fn fail(&self, what: &'static str, code: i32) {
+        self.error.store(code, Ordering::Release);
+        // Wakes the session if it is idle; `decode` reports it otherwise.
+        self.events
+            .send(DecoderEvent::Error(DecoderError { what, code }));
+    }
+}
+
+/// A started codec. Drop ends the release thread, then stops and deletes the codec, before
+/// `shared`, which its callbacks read, is freed.
 struct Codec {
     ptr: NonNull<sys::AMediaCodec>,
     inputs: mpsc::Receiver<usize>,
     shared: Box<Shared>,
+    releaser: Option<JoinHandle<()>>,
 }
 
 // SAFETY: AMediaCodec may be called from any thread. `Codec` is used by one thread at a time
@@ -92,12 +109,33 @@ unsafe impl Send for Codec {}
 
 impl Drop for Codec {
     fn drop(&mut self) {
+        // First, so that no other thread uses the codec below. Its calls are served by the
+        // looper thread, which never waits for this one.
+        if let Some(t) = self.releaser.take() {
+            self.shared.outputs.close();
+            let _ = t.join();
+        }
         // SAFETY: `ptr` is a codec we own. AMediaCodec_delete stops its looper, so no callback
         // runs after it returns and `shared` (dropped after this body) is no longer read.
         unsafe {
             sys::AMediaCodec_stop(self.ptr.as_ptr());
             sys::AMediaCodec_delete(self.ptr.as_ptr());
         }
+    }
+}
+
+/// The codec pointer, for the release thread.
+struct ReleasePtr(NonNull<sys::AMediaCodec>);
+
+// SAFETY: AMediaCodec may be called from any thread, and `Codec` joins the release thread before
+// it deletes the codec.
+unsafe impl Send for ReleasePtr {}
+
+impl ReleasePtr {
+    fn release(&self, out: Output) {
+        // SAFETY: the codec is alive (see above) and `out.index` is an output buffer it handed
+        // us, released once. It fails only if the codec or the surface is already gone.
+        unsafe { sys::AMediaCodec_releaseOutputBuffer(self.0.as_ptr(), out.index, out.render) };
     }
 }
 
@@ -168,17 +206,32 @@ impl Decoder for MediaCodecDecoder {
             code: 0,
         })?;
         let set_rendered = frame_rendered_setter();
-        let (tx, inputs) = mpsc::sync_channel(INPUT_SLOTS);
-        let codec = Codec {
+        let (tx, inputs) = mpsc::sync_channel(BUFFER_SLOTS);
+        let (outputs, to_release) = ReleaseQueue::new(BUFFER_SLOTS);
+        let mut codec = Codec {
             ptr,
             inputs,
             shared: Box::new(Shared {
                 inputs: tx,
+                outputs,
                 events,
                 render_events: set_rendered.is_some(),
                 error: AtomicI32::new(0),
             }),
+            releaser: None,
         };
+        let to = ReleasePtr(ptr);
+        let releaser = std::thread::Builder::new()
+            .name("vetro-release".into())
+            .spawn(move || {
+                super::urgent_display();
+                release::run(to_release, |out| to.release(out));
+            })
+            .map_err(|_| DecoderError {
+                what: "release thread",
+                code: 0,
+            })?;
+        codec.releaser = Some(releaser);
         let userdata = (&raw const *codec.shared).cast_mut().cast::<c_void>();
         let c = ptr.as_ptr();
 
@@ -338,13 +391,15 @@ unsafe fn shared<'a>(userdata: *mut c_void) -> &'a Shared {
 unsafe extern "C" fn on_input(_: *mut sys::AMediaCodec, userdata: *mut c_void, index: i32) {
     // SAFETY: called by the codec with the userdata registered in `configure`.
     let s = unsafe { shared(userdata) };
-    if let Ok(i) = usize::try_from(index) {
-        let _ = s.inputs.try_send(i);
+    if let Ok(i) = usize::try_from(index)
+        && let Err(mpsc::TrySendError::Full(_)) = s.inputs.try_send(i)
+    {
+        s.fail("input queue full", -1);
     }
 }
 
 unsafe extern "C" fn on_output(
-    codec: *mut sys::AMediaCodec,
+    _: *mut sys::AMediaCodec,
     userdata: *mut c_void,
     index: i32,
     info: *mut sys::AMediaCodecBufferInfo,
@@ -357,13 +412,17 @@ unsafe extern "C" fn on_output(
     };
     let config = info.flags & sys::AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG != 0;
     let render = info.size > 0 && !config;
-    // SAFETY: `idx` is the output buffer the codec just handed us; releasing it from the
-    // callback thread is allowed. Latency-first: render at once.
-    unsafe { sys::AMediaCodec_releaseOutputBuffer(codec, idx, render) };
+    // Taken before the hand-off, so its delay counts as presentation time.
+    let at_us = s.events.now_us();
+    if !s.outputs.push(Output { index: idx, render }) {
+        s.fail("output queue full", -1);
+        return;
+    }
+    // The render callback runs on this same thread, so `Decoded` always comes before `Rendered`.
     if render {
         s.events.send(DecoderEvent::Decoded {
             frame_id: info.presentationTimeUs as u32,
-            at_us: s.events.now_us(),
+            at_us,
             render_pending: s.render_events,
         });
     }
@@ -386,13 +445,7 @@ unsafe extern "C" fn on_error(
     // SAFETY: called by the codec with the userdata registered in `configure`.
     let s = unsafe { shared(userdata) };
     // Any status, even 0, marks the codec failed.
-    let code = if error.0 == 0 { -1 } else { error.0 };
-    s.error.store(code, Ordering::Release);
-    // Wakes the session if it is idle; `decode` reports it otherwise.
-    s.events.send(DecoderEvent::Error(DecoderError {
-        what: "codec error",
-        code,
-    }));
+    s.fail("codec error", if error.0 == 0 { -1 } else { error.0 });
 }
 
 unsafe extern "C" fn on_rendered(

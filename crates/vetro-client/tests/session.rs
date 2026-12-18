@@ -757,3 +757,67 @@ async fn a_stream_that_does_not_start_with_a_keyframe_requests_one() {
     expect_frames(&mut run, [5]).await;
     assert_eq!(keyframe_request(&rig, &mut h).await, 4);
 }
+
+/// Takes every access unit and never puts a frame out, like a codec that hangs (#91).
+struct SilentDecoder;
+
+impl Decoder for SilentDecoder {
+    fn profiles(&self) -> Vec<Profile> {
+        vec![Profile::HevcMain, Profile::H264High]
+    }
+
+    fn configure(&mut self, _: &Configure, _: DecoderEvents) -> Result<(), DecoderError> {
+        Ok(())
+    }
+
+    fn decode(&mut self, _: &FrameInfo, _: &[u8]) -> Result<bool, DecoderError> {
+        Ok(true)
+    }
+}
+
+#[tokio::test]
+async fn a_decoder_that_puts_nothing_out_is_a_stall_and_an_idle_stream_is_not() {
+    let rig = Rig::new(true);
+    let (stop, stop_rx) = oneshot::channel::<()>();
+    let stats = Arc::new(Stats::default());
+    let (client, cfg, st) = (rig.client.clone(), rig.config(None), stats.clone());
+    let task = tokio::spawn(async move {
+        let stop = async {
+            let _ = stop_rx.await;
+        };
+        session::run(&client, &cfg, &mut SilentDecoder, &st, stop).await
+    });
+    let run = Running {
+        task,
+        stop,
+        frames: mpsc::unbounded_channel().1,
+        stats,
+    };
+    let h = configured(&rig, &run).await;
+
+    // No frames, as with a still picture: the loop keeps giving signs of life.
+    let first = run.stats.snapshot().alive_us;
+    within(async {
+        while run.stats.snapshot().alive_us == first {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(!run.stats.snapshot().stalled(rig.clock.now_us()));
+
+    let mut frag = Fragmenter::new();
+    within(async {
+        for id in 0.. {
+            send(&h, &mut frag, id, 0);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            if run.stats.snapshot().stalled(rig.clock.now_us()) {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(run.stats.snapshot().undecoded > 64);
+
+    run.stop.send(()).unwrap();
+    assert!(matches!(within(run.task).await.unwrap(), Ok(End::Stopped)));
+}

@@ -9,6 +9,10 @@ use vetro_protocol::messages::ClientFrameTimes;
 #[derive(Debug, Default)]
 pub struct Stats {
     streaming: AtomicBool,
+    /// Session clock at the last sign of life of the session loop.
+    alive_us: AtomicU64,
+    /// Frames completed since the decoder last put one out.
+    undecoded: AtomicU64,
     reconnecting: AtomicBool,
     frames_complete: AtomicU64,
     frames_decoded: AtomicU64,
@@ -32,6 +36,10 @@ pub struct StatsSnapshot {
     /// The host failed and the client is reconnecting (`session::run_reconnecting`), until the
     /// next `Configure`.
     pub reconnecting: bool,
+    /// Session clock at the last sign of life of the session loop (every 100 ms).
+    pub alive_us: u64,
+    /// Frames completed since the decoder last put one out.
+    pub undecoded: u64,
     /// Frames reassembled (after FEC).
     pub frames_complete: u64,
     /// Frames the decoder reported as decoded.
@@ -49,12 +57,30 @@ pub struct StatsSnapshot {
     pub clock: Option<ClockEstimate>,
 }
 
+impl StatsSnapshot {
+    /// The session loop is stuck if it gave no sign of life for this long.
+    pub const STALL_US: u64 = 2_000_000;
+    /// More frames than a decoder holds back: about half a second at 120 Hz.
+    pub const STALL_FRAMES: u64 = 64;
+
+    /// The stream is set up but makes no progress at `now_us` (session clock): the session loop
+    /// is stuck, or frames go into the decoder and none comes out. A still picture is not a
+    /// stall: the host then sends no frames.
+    pub fn stalled(&self, now_us: u64) -> bool {
+        self.streaming
+            && (now_us.saturating_sub(self.alive_us) > Self::STALL_US
+                || self.undecoded > Self::STALL_FRAMES)
+    }
+}
+
 impl Stats {
     pub fn snapshot(&self) -> StatsSnapshot {
         let rtt = self.clock_rtt_plus_one_us.load(Relaxed);
         StatsSnapshot {
             streaming: self.streaming.load(Relaxed),
             reconnecting: self.reconnecting.load(Relaxed),
+            alive_us: self.alive_us.load(Relaxed),
+            undecoded: self.undecoded.load(Relaxed),
             frames_complete: self.frames_complete.load(Relaxed),
             frames_decoded: self.frames_decoded.load(Relaxed),
             frames_lost: self.frames_lost.load(Relaxed),
@@ -70,7 +96,13 @@ impl Stats {
         }
     }
 
-    pub(crate) fn set_streaming(&self) {
+    pub(crate) fn alive(&self, now_us: u64) {
+        self.alive_us.store(now_us, Relaxed);
+    }
+
+    pub(crate) fn set_streaming(&self, now_us: u64) {
+        self.alive(now_us);
+        self.undecoded.store(0, Relaxed);
         self.streaming.store(true, Relaxed);
         self.reconnecting.store(false, Relaxed);
     }
@@ -81,12 +113,14 @@ impl Stats {
 
     pub(crate) fn frame_complete(&self, fec_recovered: u16) {
         self.frames_complete.fetch_add(1, Relaxed);
+        self.undecoded.fetch_add(1, Relaxed);
         self.fec_recovered
             .fetch_add(u64::from(fec_recovered), Relaxed);
     }
 
     pub(crate) fn frame_decoded(&self) {
         self.frames_decoded.fetch_add(1, Relaxed);
+        self.undecoded.store(0, Relaxed);
     }
 
     pub(crate) fn set_lost(&self, lost: u64, restarts: u64) {
@@ -210,6 +244,27 @@ mod tests {
         t.queued(1 + IN_FLIGHT as u32, 2, 2, 0);
         assert_eq!(t.decoded(1, 5, false), None);
         assert!(t.decoded(1 + IN_FLIGHT as u32, 5, false).is_some());
+    }
+
+    #[test]
+    fn a_stall_is_a_silent_loop_or_a_decoder_that_puts_nothing_out() {
+        const T: u64 = StatsSnapshot::STALL_US;
+        let s = Stats::default();
+        assert!(!s.snapshot().stalled(10 * T), "not streaming yet");
+        s.set_streaming(T);
+        assert!(!s.snapshot().stalled(2 * T), "idle, but recent");
+        assert!(s.snapshot().stalled(2 * T + 1), "the loop is stuck");
+        s.alive(2 * T);
+        assert!(!s.snapshot().stalled(2 * T + 1));
+
+        for _ in 0..StatsSnapshot::STALL_FRAMES {
+            s.frame_complete(0);
+        }
+        assert!(!s.snapshot().stalled(2 * T), "the decoder may hold these");
+        s.frame_complete(0);
+        assert!(s.snapshot().stalled(2 * T));
+        s.frame_decoded();
+        assert!(!s.snapshot().stalled(2 * T), "it recovers");
     }
 
     #[test]

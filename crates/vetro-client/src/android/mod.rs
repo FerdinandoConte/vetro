@@ -29,7 +29,7 @@
 //!     @JvmStatic external fun nativePaired(handle: Long): Boolean
 //!
 //!     /** Stops the session and frees the handle. Call exactly once per handle, before the
-//!      *  surface is destroyed. Blocks until the session thread has ended. */
+//!      *  surface is destroyed. Waits for the session thread to end, at most 500 ms. */
 //!     @JvmStatic external fun nativeStop(handle: Long)
 //! }
 //! ```
@@ -39,7 +39,9 @@
 //! code 2 right after connecting), `4` failed (anything else, a panic included), `5` host error
 //! (the host closed with code 4: its encoder kept failing, and the reconnects below failed too),
 //! `6` reconnecting (after a host error the session reconnects by itself with a bounded back-off,
-//! `session::Reconnect`; it reads as streaming again once the host sends `Configure`).
+//! `session::Reconnect`; it reads as streaming again once the host sends `Configure`), `7`
+//! stalled (streaming, but the session is stuck or the decoder puts no frame out,
+//! `telemetry::StatsSnapshot::stalled`; it reads as streaming again if frames come).
 //!
 //! `nativeStart` returns 0 for: a non-IP `host`, port 0 or out of range, a fingerprint that is
 //! not 32 bytes, a token that is not null or 16 bytes, a path that is not valid UTF-8, a mode
@@ -64,7 +66,7 @@ use std::path::PathBuf;
 use std::ptr::null_mut;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::thread::JoinHandle;
+use std::sync::mpsc;
 use std::time::Duration;
 use tokio::sync::oneshot;
 use vetro_protocol::messages::{Display, MAX_DIMENSION, MAX_REFRESH_MHZ, PairToken};
@@ -77,16 +79,29 @@ const STATE_NOT_PAIRED: i32 = 3;
 const STATE_FAILED: i32 = 4;
 const STATE_HOST_ERROR: i32 = 5;
 const STATE_RECONNECTING: i32 = 6;
+const STATE_STALLED: i32 = 7;
 
 /// How long the session thread waits for the close packet to leave.
 const CLOSE_FLUSH: Duration = Duration::from_millis(100);
 
+/// How long `nativeStop` holds the app's main thread (normally the close packet's wait plus the
+/// codec's stop). Past it the codec or its driver hangs: the app must not hang with it.
+const STOP_WAIT: Duration = Duration::from_millis(500);
+
 /// Android `THREAD_PRIORITY_URGENT_DISPLAY`.
 const URGENT_DISPLAY: libc::c_int = -8;
 
+/// Raises the calling thread to `THREAD_PRIORITY_URGENT_DISPLAY`, best effort.
+fn urgent_display() {
+    // SAFETY: a plain syscall; `who = 0` is the calling thread on Linux.
+    unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, URGENT_DISPLAY) };
+}
+
 struct Handle {
     stop: oneshot::Sender<()>,
-    thread: JoinHandle<()>,
+    /// Disconnects when the session thread has ended and its decoder is gone.
+    ended: mpsc::Receiver<()>,
+    clock: Clock,
     /// `STATE_CONNECTING` while running, then the final state.
     state: Arc<AtomicI32>,
     stats: Arc<Stats>,
@@ -161,9 +176,12 @@ pub unsafe extern "system" fn Java_dev_vetro_app_VetroCore_nativeStart(
     let stats = Arc::new(Stats::default());
     let (stop, stop_rx) = oneshot::channel();
     let (st, ss) = (state.clone(), stats.clone());
+    let clock = cfg.clock;
+    let (running, ended) = mpsc::channel::<()>();
     let thread = std::thread::Builder::new()
         .name("vetro-session".into())
         .spawn(move || {
+            let _running = running; // dropped last, after the decoder
             let decoder = MediaCodecDecoder::new(window);
             // A panic must still end in a final state, or the app polls "connecting" forever.
             let end = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -172,9 +190,10 @@ pub unsafe extern "system" fn Java_dev_vetro_app_VetroCore_nativeStart(
             st.store(end.unwrap_or(STATE_FAILED), Ordering::Release);
         });
     match thread {
-        Ok(thread) => Box::into_raw(Box::new(Handle {
+        Ok(_) => Box::into_raw(Box::new(Handle {
             stop,
-            thread,
+            ended,
+            clock,
             state,
             stats,
         })) as jlong,
@@ -198,6 +217,7 @@ pub unsafe extern "system" fn Java_dev_vetro_app_VetroCore_nativeState(
     match h.state.load(Ordering::Acquire) {
         STATE_CONNECTING => match h.stats.snapshot() {
             s if s.reconnecting => STATE_RECONNECTING,
+            s if s.stalled(h.clock.now_us()) => STATE_STALLED,
             s if s.streaming => STATE_STREAMING,
             _ => STATE_CONNECTING,
         },
@@ -240,8 +260,10 @@ pub unsafe extern "system" fn Java_dev_vetro_app_VetroCore_nativeStop(
     let h = unsafe { Box::from_raw(handle as *mut Handle) };
     let _ = h.stop.send(());
     // The decoder (and with it the window reference) is dropped on that thread before this
-    // returns, so the app may destroy the surface afterwards.
-    let _ = h.thread.join();
+    // returns, so the app may destroy the surface afterwards. If it takes too long the thread is
+    // left to finish alone: it owns all it uses, and its window reference keeps the surface's
+    // memory valid (the codec then only gets errors from it).
+    let _ = h.ended.recv_timeout(STOP_WAIT);
 }
 
 fn session_thread(
@@ -251,8 +273,7 @@ fn session_thread(
     stats: &Stats,
     stop: oneshot::Receiver<()>,
 ) -> i32 {
-    // SAFETY: a plain syscall; `who = 0` is the calling thread on Linux. Best effort.
-    unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, URGENT_DISPLAY) };
+    urgent_display();
     let Ok(rt) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

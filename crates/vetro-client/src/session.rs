@@ -271,7 +271,7 @@ async fn run_session<D: Decoder>(
                         }
                         v.keys.flush(clock.now_us(), rtt_us(), &request);
                         video = Some(v);
-                        stats.set_streaming();
+                        stats.set_streaming(clock.now_us());
                         *configured = Some(Instant::now());
                     }
                     Some(ControlMessage::ClockSyncResponse(r)) => {
@@ -345,6 +345,7 @@ async fn run_session<D: Decoder>(
                     }
                 }
                 _ = feedback_tick.tick() => {
+                    stats.alive(clock.now_us());
                     if let Some(v) = &mut video {
                         let fb = v.meter.report(clock.now_us(), v.reassembler.lost_frames());
                         // Dropped when the queue is full; the host backs off if reports stop.

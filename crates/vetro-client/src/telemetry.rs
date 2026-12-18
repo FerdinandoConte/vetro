@@ -11,8 +11,8 @@ pub struct Stats {
     streaming: AtomicBool,
     /// Session clock at the last sign of life of the session loop.
     alive_us: AtomicU64,
-    /// Frames completed since the decoder last put one out.
-    undecoded: AtomicU64,
+    /// When the first frame since the decoder last put one out was complete; 0: none since.
+    waiting_since_us: AtomicU64,
     reconnecting: AtomicBool,
     frames_complete: AtomicU64,
     frames_decoded: AtomicU64,
@@ -36,10 +36,11 @@ pub struct StatsSnapshot {
     /// The host failed and the client is reconnecting (`session::run_reconnecting`), until the
     /// next `Configure`.
     pub reconnecting: bool,
-    /// Session clock at the last sign of life of the session loop (every 100 ms).
+    /// Session clock at the last sign of life of the session thread (every 100 ms once it is
+    /// connected); 0 before the first.
     pub alive_us: u64,
-    /// Frames completed since the decoder last put one out.
-    pub undecoded: u64,
+    /// When the first frame since the decoder last put one out was complete; 0: none since.
+    pub waiting_since_us: u64,
     /// Frames reassembled (after FEC).
     pub frames_complete: u64,
     /// Frames the decoder reported as decoded.
@@ -58,18 +59,15 @@ pub struct StatsSnapshot {
 }
 
 impl StatsSnapshot {
-    /// The session loop is stuck if it gave no sign of life for this long.
+    /// No progress for this long is a stall.
     pub const STALL_US: u64 = 2_000_000;
-    /// More frames than a decoder holds back: about half a second at 120 Hz.
-    pub const STALL_FRAMES: u64 = 64;
 
-    /// The stream is set up but makes no progress at `now_us` (session clock): the session loop
-    /// is stuck, or frames go into the decoder and none comes out. A still picture is not a
-    /// stall: the host then sends no frames.
+    /// No progress at `now_us` (session clock): the session thread is stuck, or frames go into
+    /// the decoder and none comes out. A still picture is not a stall: no frames go in then, and
+    /// a decoder that holds back the last ones put an earlier one out after it took them.
     pub fn stalled(&self, now_us: u64) -> bool {
-        self.streaming
-            && (now_us.saturating_sub(self.alive_us) > Self::STALL_US
-                || self.undecoded > Self::STALL_FRAMES)
+        let old = |since_us| since_us != 0 && now_us.saturating_sub(since_us) > Self::STALL_US;
+        old(self.alive_us) || old(self.waiting_since_us)
     }
 }
 
@@ -80,7 +78,7 @@ impl Stats {
             streaming: self.streaming.load(Relaxed),
             reconnecting: self.reconnecting.load(Relaxed),
             alive_us: self.alive_us.load(Relaxed),
-            undecoded: self.undecoded.load(Relaxed),
+            waiting_since_us: self.waiting_since_us.load(Relaxed),
             frames_complete: self.frames_complete.load(Relaxed),
             frames_decoded: self.frames_decoded.load(Relaxed),
             frames_lost: self.frames_lost.load(Relaxed),
@@ -102,7 +100,7 @@ impl Stats {
 
     pub(crate) fn set_streaming(&self, now_us: u64) {
         self.alive(now_us);
-        self.undecoded.store(0, Relaxed);
+        self.waiting_since_us.store(0, Relaxed);
         self.streaming.store(true, Relaxed);
         self.reconnecting.store(false, Relaxed);
     }
@@ -111,16 +109,19 @@ impl Stats {
         self.reconnecting.store(true, Relaxed);
     }
 
-    pub(crate) fn frame_complete(&self, fec_recovered: u16) {
+    pub(crate) fn frame_complete(&self, fec_recovered: u16, now_us: u64) {
         self.frames_complete.fetch_add(1, Relaxed);
-        self.undecoded.fetch_add(1, Relaxed);
+        // The session thread is the only writer.
+        if self.waiting_since_us.load(Relaxed) == 0 {
+            self.waiting_since_us.store(now_us, Relaxed);
+        }
         self.fec_recovered
             .fetch_add(u64::from(fec_recovered), Relaxed);
     }
 
     pub(crate) fn frame_decoded(&self) {
         self.frames_decoded.fetch_add(1, Relaxed);
-        self.undecoded.store(0, Relaxed);
+        self.waiting_since_us.store(0, Relaxed);
     }
 
     pub(crate) fn set_lost(&self, lost: u64, restarts: u64) {
@@ -198,11 +199,12 @@ impl FrameTimes {
         self.slot(frame_id).take()
     }
 
-    /// Returns the finished record.
+    /// Returns the finished record, or nothing when the decode event was dropped (full event
+    /// queue): a record without its decode time would spoil the stage times.
     pub(crate) fn rendered(&mut self, frame_id: u32, at_us: u64) -> Option<ClientFrameTimes> {
         let t = self.get(frame_id)?;
         t.rendered_us = at_us;
-        self.slot(frame_id).take()
+        self.slot(frame_id).take().filter(|t| t.decode_out_us != 0)
     }
 }
 
@@ -231,6 +233,14 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_whose_decode_event_was_dropped_is_not_reported() {
+        let mut t = FrameTimes::default();
+        t.queued(3, 10, 11, 0);
+        assert_eq!(t.rendered(3, 20), None, "its decode time is unknown");
+        assert_eq!(t.decoded(3, 15, false), None, "and the slot is free");
+    }
+
+    #[test]
     fn without_a_render_callback_the_decode_finishes_the_record() {
         let mut t = FrameTimes::default();
         t.queued(5, 1, 2, 0);
@@ -250,21 +260,34 @@ mod tests {
     fn a_stall_is_a_silent_loop_or_a_decoder_that_puts_nothing_out() {
         const T: u64 = StatsSnapshot::STALL_US;
         let s = Stats::default();
-        assert!(!s.snapshot().stalled(10 * T), "not streaming yet");
+        assert!(!s.snapshot().stalled(10 * T), "nothing started yet");
         s.set_streaming(T);
         assert!(!s.snapshot().stalled(2 * T), "idle, but recent");
         assert!(s.snapshot().stalled(2 * T + 1), "the loop is stuck");
-        s.alive(2 * T);
-        assert!(!s.snapshot().stalled(2 * T + 1));
 
-        for _ in 0..StatsSnapshot::STALL_FRAMES {
-            s.frame_complete(0);
+        s.alive(10 * T);
+        let stalled = |now_us| s.snapshot().stalled(now_us);
+        // Many frames in a short time are no stall: they may wait for a keyframe.
+        for i in 0..200 {
+            s.frame_complete(0, 8 * T + i);
         }
-        assert!(!s.snapshot().stalled(2 * T), "the decoder may hold these");
-        s.frame_complete(0);
-        assert!(s.snapshot().stalled(2 * T));
+        assert!(!stalled(9 * T), "the wait starts at the first of them");
+        assert!(stalled(9 * T + 1));
         s.frame_decoded();
-        assert!(!s.snapshot().stalled(2 * T), "it recovers");
+        assert!(!stalled(10 * T), "it recovers");
+    }
+
+    #[test]
+    fn a_decoder_holding_back_the_last_frames_of_a_still_picture_is_not_a_stall() {
+        const T: u64 = StatsSnapshot::STALL_US;
+        let s = Stats::default();
+        s.set_streaming(T);
+        // Each frame pushes out the one before it; then the picture stands still.
+        s.frame_complete(0, T);
+        s.frame_complete(0, T + 8_000);
+        s.frame_decoded();
+        s.alive(9 * T);
+        assert!(!s.snapshot().stalled(9 * T));
     }
 
     #[test]

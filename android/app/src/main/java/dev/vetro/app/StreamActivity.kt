@@ -188,7 +188,10 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
         showHud()
     }
 
-    /** Stops the session first: the Surface must outlive the Rust decoder that writes into it. */
+    /**
+     * Stops the session first, so the Rust decoder normally ends before its Surface does. That waits
+     * at most 500 ms; after that the session thread's own window reference keeps the window valid.
+     */
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         ui.removeCallbacks(poll)
         if (handle == 0L) return

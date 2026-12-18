@@ -7,7 +7,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use vetro_client::clock::Clock;
 use vetro_client::session::{self, Config, End, Error};
-use vetro_client::telemetry::Stats;
+use vetro_client::telemetry::{Stats, StatsSnapshot};
 use vetro_client::{Decoder, DecoderError, DecoderEvent, DecoderEvents};
 use vetro_protocol::Fragmenter;
 use vetro_protocol::datagram::{FrameFlags, FrameInfo};
@@ -758,15 +758,74 @@ async fn a_stream_that_does_not_start_with_a_keyframe_requests_one() {
     assert_eq!(keyframe_request(&rig, &mut h).await, 4);
 }
 
-/// Takes every access unit and never puts a frame out, like a codec that hangs (#91).
-struct SilentDecoder;
+/// A session with any decoder; its `frames` stay empty. As in the app it has a thread and a runtime
+/// of its own, so a decoder that blocks does not block the test.
+fn spawn_decoder(rig: &Rig, mut dec: impl Decoder + 'static) -> Running {
+    let (stop, stop_rx) = oneshot::channel::<()>();
+    let stats = Arc::new(Stats::default());
+    let (client, cfg, st) = (rig.client.clone(), rig.config(None), stats.clone());
+    let task = tokio::task::spawn_blocking(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let stop = async {
+                let _ = stop_rx.await;
+            };
+            session::run(&client, &cfg, &mut dec, &st, stop).await
+        })
+    });
+    Running {
+        task,
+        stop,
+        frames: mpsc::unbounded_channel().1,
+        stats,
+    }
+}
+
+async fn until(stats: &Stats, ready: impl Fn(&StatsSnapshot) -> bool) {
+    within(async {
+        while !ready(&stats.snapshot()) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+}
+
+/// Takes every access unit and never puts a frame out, like a codec that hangs (#91). When it is
+/// configured again, the codec it replaces reports a frame and an error, as a teardown may.
+struct SilentDecoder {
+    events: Option<DecoderEvents>,
+    configured: mpsc::UnboundedSender<()>,
+}
+
+impl SilentDecoder {
+    fn new() -> (Self, mpsc::UnboundedReceiver<()>) {
+        let (configured, rx) = mpsc::unbounded_channel();
+        let events = None;
+        (Self { events, configured }, rx)
+    }
+}
 
 impl Decoder for SilentDecoder {
     fn profiles(&self) -> Vec<Profile> {
         vec![Profile::HevcMain, Profile::H264High]
     }
 
-    fn configure(&mut self, _: &Configure, _: DecoderEvents) -> Result<(), DecoderError> {
+    fn configure(&mut self, _: &Configure, events: DecoderEvents) -> Result<(), DecoderError> {
+        if let Some(old) = self.events.replace(events) {
+            old.send(DecoderEvent::Decoded {
+                frame_id: 0,
+                at_us: old.now_us(),
+                render_pending: false,
+            });
+            old.send(DecoderEvent::Error(DecoderError {
+                what: "replaced codec",
+                code: -1,
+            }));
+        }
+        let _ = self.configured.send(());
         Ok(())
     }
 
@@ -778,46 +837,142 @@ impl Decoder for SilentDecoder {
 #[tokio::test]
 async fn a_decoder_that_puts_nothing_out_is_a_stall_and_an_idle_stream_is_not() {
     let rig = Rig::new(true);
-    let (stop, stop_rx) = oneshot::channel::<()>();
-    let stats = Arc::new(Stats::default());
-    let (client, cfg, st) = (rig.client.clone(), rig.config(None), stats.clone());
-    let task = tokio::spawn(async move {
-        let stop = async {
-            let _ = stop_rx.await;
-        };
-        session::run(&client, &cfg, &mut SilentDecoder, &st, stop).await
-    });
-    let run = Running {
-        task,
-        stop,
-        frames: mpsc::unbounded_channel().1,
-        stats,
-    };
+    let (dec, _) = SilentDecoder::new();
+    let run = spawn_decoder(&rig, dec);
     let h = configured(&rig, &run).await;
 
     // No frames, as with a still picture: the loop keeps giving signs of life.
     let first = run.stats.snapshot().alive_us;
-    within(async {
-        while run.stats.snapshot().alive_us == first {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await;
+    until(&run.stats, |s| s.alive_us != first).await;
     assert!(!run.stats.snapshot().stalled(rig.clock.now_us()));
 
+    // A few frames, then a still picture.
     let mut frag = Fragmenter::new();
-    within(async {
-        for id in 0.. {
-            send(&h, &mut frag, id, 0);
-            tokio::time::sleep(Duration::from_millis(1)).await;
-            if run.stats.snapshot().stalled(rig.clock.now_us()) {
-                break;
-            }
-        }
-    })
-    .await;
-    assert!(run.stats.snapshot().undecoded > 64);
+    for id in 0..30 {
+        send(&h, &mut frag, id, 0);
+    }
+    until(&run.stats, |s| s.frames_complete == 30).await;
+    assert!(!run.stats.snapshot().stalled(rig.clock.now_us()));
+    until(&run.stats, |s| s.stalled(rig.clock.now_us())).await;
+    let alive_us = run.stats.snapshot().alive_us;
+    assert!(rig.clock.now_us() - alive_us < StatsSnapshot::STALL_US);
 
     run.stop.send(()).unwrap();
     assert!(matches!(within(run.task).await.unwrap(), Ok(End::Stopped)));
+}
+
+#[tokio::test]
+async fn what_a_replaced_codec_reports_does_not_reach_the_new_stream() {
+    let rig = Rig::new(true);
+    let (dec, mut dec_configured) = SilentDecoder::new();
+    let run = spawn_decoder(&rig, dec);
+    let mut h = configured(&rig, &run).await;
+    within(dec_configured.recv()).await.unwrap();
+    configure(&mut h).await;
+    within(dec_configured.recv()).await.unwrap();
+
+    // The loop goes on, past anything the old codec left in the queue.
+    let mut frag = Fragmenter::new();
+    send(&h, &mut frag, 0, 0);
+    until(&run.stats, |s| {
+        s.frames_complete == 1 || run.task.is_finished()
+    })
+    .await;
+    let alive_us = run.stats.snapshot().alive_us;
+    until(&run.stats, |s| {
+        s.alive_us != alive_us || run.task.is_finished()
+    })
+    .await;
+    assert!(!run.task.is_finished(), "the old codec's error is ignored");
+    assert_eq!(
+        run.stats.snapshot().frames_decoded,
+        0,
+        "and so is its frame"
+    );
+}
+
+/// Blocks in `profiles` or `configure` until the gate opens, then fails to configure.
+struct BlockedDecoder {
+    in_profiles: bool,
+    gate: std::sync::mpsc::Receiver<()>,
+}
+
+impl BlockedDecoder {
+    fn new(in_profiles: bool) -> (Self, std::sync::mpsc::Sender<()>) {
+        let (open, gate) = std::sync::mpsc::channel();
+        (Self { in_profiles, gate }, open)
+    }
+
+    fn wait(&self) {
+        let _ = self.gate.recv_timeout(TIMEOUT);
+    }
+}
+
+impl Decoder for BlockedDecoder {
+    fn profiles(&self) -> Vec<Profile> {
+        if self.in_profiles {
+            self.wait();
+        }
+        vec![Profile::HevcMain, Profile::H264High]
+    }
+
+    fn configure(&mut self, _: &Configure, _: DecoderEvents) -> Result<(), DecoderError> {
+        self.wait();
+        Err(DecoderError {
+            what: "configure",
+            code: -7,
+        })
+    }
+
+    fn decode(&mut self, _: &FrameInfo, _: &[u8]) -> Result<bool, DecoderError> {
+        unreachable!("never configured")
+    }
+}
+
+/// True if the session thread stands still and reads as stalled 2 s after its last sign of life.
+async fn stuck(stats: &Stats) -> bool {
+    let a = stats.snapshot();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let b = stats.snapshot();
+    let limit = b.alive_us + StatsSnapshot::STALL_US;
+    a.alive_us == b.alive_us && !b.stalled(limit) && b.stalled(limit + 1)
+}
+
+#[tokio::test]
+async fn a_hang_in_configure_is_a_stall_and_the_pairing_counts_even_if_it_then_fails() {
+    let rig = Rig::new(true);
+    let (dec, open) = BlockedDecoder::new(false);
+    let run = spawn_decoder(&rig, dec);
+    // Returns only once `streaming` is set, which is what `nativePaired` reads.
+    let _h = configured(&rig, &run).await;
+    assert!(stuck(&run.stats).await);
+
+    open.send(()).unwrap();
+    match within(run.task).await.unwrap() {
+        Err(Error::Decoder(e)) => assert_eq!(e.code, -7),
+        other => panic!("expected a decoder error, got {other:?}"),
+    }
+    let s = run.stats.snapshot();
+    assert!(s.streaming && !s.reconnecting);
+}
+
+#[tokio::test]
+async fn a_hang_while_probing_the_codecs_is_a_stall() {
+    let rig = Rig::new(true);
+    let (dec, _open) = BlockedDecoder::new(true);
+    let run = spawn_decoder(&rig, dec);
+    // Not awaited first: the blocked thread may still have to finish the host's setup.
+    let host = async {
+        let _h = rig.host.accept().await.unwrap().establish().await;
+        std::future::pending::<()>().await
+    };
+    let probe = async {
+        until(&run.stats, |s| s.alive_us != 0).await;
+        stuck(&run.stats).await
+    };
+    tokio::select! {
+        () = host => unreachable!(),
+        stuck = probe => assert!(stuck),
+    }
+    assert!(!run.stats.snapshot().streaming);
 }

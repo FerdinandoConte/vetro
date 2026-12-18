@@ -21,9 +21,8 @@ use crate::release::{self, Output, ReleaseQueue};
 use ndk_sys as sys;
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr::{NonNull, null_mut};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, OnceLock, mpsc};
 use std::thread::JoinHandle;
 use vetro_protocol::datagram::FrameInfo;
 use vetro_protocol::messages::{Configure, Profile};
@@ -74,7 +73,7 @@ impl MediaCodecDecoder {
     }
 }
 
-/// What the codec's callback thread may touch.
+/// What the codec's callback thread and the release thread may touch.
 struct Shared {
     inputs: mpsc::SyncSender<usize>,
     outputs: ReleaseQueue,
@@ -99,12 +98,13 @@ impl Shared {
 struct Codec {
     ptr: NonNull<sys::AMediaCodec>,
     inputs: mpsc::Receiver<usize>,
-    shared: Box<Shared>,
+    shared: Arc<Shared>,
     releaser: Option<JoinHandle<()>>,
 }
 
-// SAFETY: AMediaCodec may be called from any thread. `Codec` is used by one thread at a time
-// (`&mut self`); the callback thread only reads `Shared`, which is `Sync`.
+// SAFETY: AMediaCodec may be called from any thread, also from several at once: `Codec` is used
+// by one thread at a time (`&mut self`) while the release thread releases buffers, and that
+// thread is joined before the codec is deleted. Callbacks only read `Shared`, which is `Sync`.
 unsafe impl Send for Codec {}
 
 impl Drop for Codec {
@@ -132,10 +132,11 @@ struct ReleasePtr(NonNull<sys::AMediaCodec>);
 unsafe impl Send for ReleasePtr {}
 
 impl ReleasePtr {
-    fn release(&self, out: Output) {
+    /// The codec's status, 0 when released.
+    fn release(&self, out: Output) -> i32 {
         // SAFETY: the codec is alive (see above) and `out.index` is an output buffer it handed
-        // us, released once. It fails only if the codec or the surface is already gone.
-        unsafe { sys::AMediaCodec_releaseOutputBuffer(self.0.as_ptr(), out.index, out.render) };
+        // us, released once.
+        unsafe { sys::AMediaCodec_releaseOutputBuffer(self.0.as_ptr(), out.index, out.render) }.0
     }
 }
 
@@ -211,7 +212,7 @@ impl Decoder for MediaCodecDecoder {
         let mut codec = Codec {
             ptr,
             inputs,
-            shared: Box::new(Shared {
+            shared: Arc::new(Shared {
                 inputs: tx,
                 outputs,
                 events,
@@ -220,19 +221,22 @@ impl Decoder for MediaCodecDecoder {
             }),
             releaser: None,
         };
-        let to = ReleasePtr(ptr);
+        let (to, shared) = (ReleasePtr(ptr), codec.shared.clone());
         let releaser = std::thread::Builder::new()
             .name("vetro-release".into())
             .spawn(move || {
                 super::urgent_display();
-                release::run(to_release, |out| to.release(out));
+                // A failure during teardown goes nowhere: the session then no longer reads this
+                // codec's events, nor its status.
+                let failed = |code| shared.fail("releaseOutputBuffer", code);
+                release::run(to_release, |out| to.release(out), failed);
             })
             .map_err(|_| DecoderError {
                 what: "release thread",
                 code: 0,
             })?;
         codec.releaser = Some(releaser);
-        let userdata = (&raw const *codec.shared).cast_mut().cast::<c_void>();
+        let userdata = Arc::as_ptr(&codec.shared).cast_mut().cast::<c_void>();
         let c = ptr.as_ptr();
 
         let format = Format::new()?;

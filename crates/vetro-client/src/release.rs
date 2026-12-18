@@ -42,9 +42,19 @@ impl ReleaseQueue {
 }
 
 /// Releases each buffer as soon as it is queued, in order, until [`ReleaseQueue::close`].
-pub(crate) fn run(queue: Receiver<Option<Output>>, mut release: impl FnMut(Output)) {
+/// `release` returns the codec's status. `failed` gets it when a frame meant for the display was
+/// not released: the codec already reported that frame as decoded, so the picture would freeze
+/// unnoticed.
+pub(crate) fn run(
+    queue: Receiver<Option<Output>>,
+    mut release: impl FnMut(Output) -> i32,
+    failed: impl Fn(i32),
+) {
     while let Ok(Some(out)) = queue.recv() {
-        release(out);
+        let status = release(out);
+        if status != 0 && out.render {
+            failed(status);
+        }
     }
 }
 
@@ -113,7 +123,11 @@ mod tests {
         let q = queue.clone();
         let codec = looper(rx, move |i| assert!(q.push(out(i))));
         let p = post.clone();
-        let releaser = thread::spawn(move || run(outputs, |o| call(&p, |r| Msg::Release(o, r))));
+        let release = move |o| {
+            call(&p, |r| Msg::Release(o, r));
+            0
+        };
+        let releaser = thread::spawn(move || run(outputs, release, |_| unreachable!()));
 
         for i in 0..FRAMES {
             post.send(Msg::OutputAvailable(i)).unwrap();
@@ -143,8 +157,36 @@ mod tests {
         let mut released = Vec::new();
         thread::scope(|s| {
             s.spawn(|| queue.close()); // waits for a slot
-            run(outputs, |o| released.push(o));
+            let release = |o| {
+                released.push(o);
+                0
+            };
+            run(outputs, release, |_| unreachable!());
         });
         assert_eq!(released, [out(0), out(1), config]);
+    }
+
+    #[test]
+    fn a_frame_that_could_not_be_released_is_a_failure_and_the_rest_still_go_back() {
+        let (queue, outputs) = ReleaseQueue::new(4);
+        let config = Output {
+            index: 1,
+            render: false,
+        };
+        assert!([out(0), config, out(2)].into_iter().all(|o| queue.push(o)));
+        queue.close();
+        let failures = std::cell::RefCell::new(Vec::new());
+        let mut released = Vec::new();
+        let release = |o: Output| {
+            released.push(o.index);
+            [-10, -11, 0][o.index]
+        };
+        run(outputs, release, |code| failures.borrow_mut().push(code));
+        assert_eq!(released, [0, 1, 2]);
+        assert_eq!(
+            *failures.borrow(),
+            [-10],
+            "only a frame meant for the display"
+        );
     }
 }

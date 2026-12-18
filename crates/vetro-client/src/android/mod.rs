@@ -40,7 +40,7 @@
 //! (the host closed with code 4: its encoder kept failing, and the reconnects below failed too),
 //! `6` reconnecting (after a host error the session reconnects by itself with a bounded back-off,
 //! `session::Reconnect`; it reads as streaming again once the host sends `Configure`), `7`
-//! stalled (streaming, but the session is stuck or the decoder puts no frame out,
+//! stalled (for 2 s the session was stuck or the decoder put no frame out,
 //! `telemetry::StatsSnapshot::stalled`; it reads as streaming again if frames come).
 //!
 //! `nativeStart` returns 0 for: a non-IP `host`, port 0 or out of range, a fingerprint that is
@@ -293,7 +293,8 @@ fn session_thread(
         let r = session::run_reconnecting(&client, &cfg, &mut decoder, stats, stop).await;
         // `run` closed the connection; let the close packet leave before the runtime is
         // dropped, or the host only notices after its idle timeout. Bounded, because
-        // `nativeStop` blocks the caller until this thread ends.
+        // `nativeStop` holds the app's main thread meanwhile (at most `STOP_WAIT`; after that
+        // this thread's own window reference keeps the window valid).
         let _ = tokio::time::timeout(CLOSE_FLUSH, client.wait_idle()).await;
         r
     });

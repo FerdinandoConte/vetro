@@ -194,10 +194,30 @@ function Remove-LockedFolder([string]$Dir) {
     [IO.Directory]::Delete($Dir)
 }
 
+# Where a run that was killed between two renames left the earlier folder: $Dir is missing, and one of our locked folders
+# next to it holds the earlier one. Changes nothing.
+function Find-Interrupted([string]$Dir) {
+    if (Test-Path -LiteralPath $Dir) { return }
+    $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $Dir) -Directory -Force -Filter "$(Split-Path -Leaf $Dir)-vetro-*" |
+        Where-Object { (Test-Locked $_.FullName) -and (Test-Path -LiteralPath (Join-Path $_.FullName $Earlier)) })
+    if ($left.Count -gt 1) { throw "more than one interrupted run: $($left.FullName -join ', '). Nothing changed." }
+    if ($left) { $left[0].FullName }
+}
+
+# Puts that folder back. Returns whether there was one.
+function Repair-Folder([string]$Dir) {
+    $left = Find-Interrupted $Dir
+    if (-not $left) { return $false }
+    [IO.Directory]::Move((Join-Path $left $Earlier), $Dir)
+    Remove-LockedFolder $left
+    $true
+}
+
 # Swaps $Dir for a locked folder that holds the settings plus $Wanted, and the earlier folder as it was. Every change is a
 # rename of a whole folder, which acts on a link itself and never behind it. On any error the earlier folder is put back.
 # Returns whether the settings the driver will read differ from before.
 function Protect-Folder([string]$Dir, [string[]]$Wanted) {
+    Repair-Folder $Dir | Out-Null
     $had = Test-Path -LiteralPath $Dir
     if ($had -and (Test-Link $Dir)) { throw "refusing: $Dir is a link. Nothing changed." }
     $new = New-LockedFolder $Dir
@@ -234,6 +254,7 @@ function Protect-Folder([string]$Dir, [string[]]$Wanted) {
 
 # The opposite. Returns whether the settings the driver will read differ from before.
 function Restore-Folder([string]$Dir) {
+    if (Repair-Folder $Dir) { return $true }
     if (-not (Test-Path -LiteralPath $Dir) -or -not (Test-Locked $Dir)) { throw "$Dir was not made by this script. Nothing changed." }
     $there = Test-Path -LiteralPath (Join-Path $Dir $Earlier)
     $had = $there -or (Test-Path -LiteralPath (Join-Path $Dir $Note))
@@ -471,6 +492,24 @@ function Invoke-SelfTest {
         Throws 'undo refuses when the earlier folder was deleted' { Restore-Folder $conf } '*is gone*Nothing changed*'
         Ok 'and leaves the driver its settings' ((Test-Locked $conf) -and [IO.File]::ReadAllText($inner) -ceq $m0)
         Remove-LockedFolder $conf
+        # Killed between the two renames: the folder is gone, and the earlier one is inside a locked folder.
+        $cut = {
+            New-Item -ItemType Directory -Path $conf | Out-Null
+            [IO.File]::WriteAllText($inner, $m0)
+            $half = New-LockedFolder $conf
+            [IO.Directory]::Move($conf, (Join-Path $half $Earlier))
+        }
+        & $cut
+        Ok 'undo after a kill half way puts the earlier folder back' ((Restore-Folder $conf) -and -not (Test-Locked $conf) -and [IO.File]::ReadAllText($inner) -ceq $m0)
+        Remove-Item -LiteralPath $conf -Recurse -Force
+        & $cut
+        Protect-Folder $conf @('2960x1848@60') | Out-Null
+        Ok 'so does a new run, before it starts' ((Test-Locked $conf) -and [IO.File]::ReadAllText((Join-Path $conf "$Earlier\$Settings")) -ceq $m0)
+        Restore-Folder $conf | Out-Null
+        Remove-Item -LiteralPath $conf -Recurse -Force
+        $fake = New-Item -ItemType Directory -Path "$conf-vetro-planted\$Earlier"
+        Ok 'a folder that another program planted is not one of ours' (-not (Repair-Folder $conf) -and -not (Test-Path -LiteralPath $conf))
+        Remove-Item -LiteralPath (Split-Path -Parent $fake.FullName) -Recurse -Force
         Ok 'without a folder one is made' ((Protect-Folder $conf @('2960x1848@60')) -and (Test-Locked $conf))
         Ok 'and undo removes it' ((Restore-Folder $conf) -and -not (Test-Path -LiteralPath $conf))
         New-Item -ItemType Junction -Path $conf -Target $victim | Out-Null
@@ -539,6 +578,9 @@ $wanted = @($Mode | ForEach-Object { $_ -split ',' } | Where-Object { $_ } | For
 $found = Get-Vdd
 $devices = @($found | Where-Object { Get-DriverVersion $_ })
 $broken = @($found | Where-Object { -not (Get-DriverVersion $_) })
+$half = Find-Interrupted $ConfDir
+if ($half -and $plan) { Write-Host "NOTE: an earlier run was interrupted. -Apply and -Undo first put $half\$Earlier back as $ConfDir." }
+if ($half -and -not $plan -and (Repair-Folder $ConfDir)) { Write-Host "Folder: an earlier run was interrupted; $ConfDir is back." }
 $folder = Test-Path -LiteralPath $ConfDir
 $locked = $folder -and (Test-Locked $ConfDir)
 $text = if ($folder -and (Test-Path -LiteralPath $file)) { [IO.File]::ReadAllText($file) } else { $null }

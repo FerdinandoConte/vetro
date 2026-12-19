@@ -64,21 +64,27 @@ Questo file racconta in parole semplici cosa è stato fatto, cosa manca e cosa s
 - **Prima immagine sul tuo tablet (19 dicembre):** con l'hotspot del telefono le barre di prova (`gpu-bars`, 2960×1848) sono andate per 5 minuti a 119 fotogrammi al secondo, schermo a 120 Hz, e l'uscita è immediata. Per arrivarci sono servite due correzioni, unite in `main`:
   - #85: l'app si chiudeva da sola premendo Pair;
   - #92: l'immagine si bloccava al primo fotogramma (chiude #91).
-- **Primi numeri sul dispositivo** (hotspot, tu al computer: sono rumorosi e **non** sono la base di confronto): codifica circa 5,4 ms, rete circa 5,1 ms (60,7 ms nel caso peggiore su 100), decodifica circa 7,1 ms. Il tempo di visualizzazione non si misura ancora (#93), quindi manca il totale.
+- **Primi numeri sul dispositivo** (hotspot, tu al computer: sono rumorosi e **non** sono la base di confronto): codifica di solito circa 5,4 ms, rete circa 5,1 ms (60,7 ms nel caso peggiore su 100), decodifica circa 7,1 ms. Il tempo di visualizzazione non si misura ancora (#93), quindi manca il totale.
 - **M1-6 resta aperta**, non chiusa: la prova sul tablet è passata, ma nella issue #20 mancano ancora il Gradle wrapper e l'ABI x86_64. Seguiti già aperti: #86 (immagine allungata se la finestra non è orizzontale), #87 (permesso di rete locale di Android 17), #93 (tempo di visualizzazione nella telemetria).
-- **Schermo virtuale (M1-8, PR #84 ancora in bozza):** la fase 1 è approvata da entrambi i revisori. Alla prima prova con te presente Windows aveva salvato da solo la disposizione degli schermi estesi, cosa che il progetto non prevedeva, e il progetto è stato rivisto. Il 19 dicembre, partendo da "Duplica", le prove `--validate`, `--once` e `--run` sono andate tutte bene: creare lo schermo virtuale richiede 81-141 ms, toglierlo 36-177 ms, cambiare modalità 25-64 ms, rimettere tutto come prima circa 1 s. Lo schermo duplicato è tornato esattamente com'era. Prima di unire mancano: la prova `--primary`, la prova con riavvio, il motore senza `--no-vdd`, il passo da amministratore (`-Apply`) e la tua conferma di ADR-0021. Fino ad allora il motore resta su `--no-vdd`. Seguito #88: un codice di chiusura per i problemi del PC che riprovare non risolve.
+- **Schermo virtuale (M1-8, PR #84 ancora in bozza):** la fase 1 è approvata da entrambi i revisori (versione fd76848; me l'hanno riferito, le revisioni non sono su GitHub). Alla prima prova con te presente Windows aveva salvato da solo la disposizione degli schermi estesi, cosa che il progetto non prevedeva, e il progetto è stato rivisto. Il 19 dicembre, partendo da "Duplica", tre prove sono andate tutte bene: il controllo che non cambia nulla, la creazione e rimozione dello schermo virtuale una volta, e la sequenza completa (creare, togliere, cambiare frequenza, rimettere com'era). Creare lo schermo virtuale richiede 81-141 ms, toglierlo 32-177 ms, cambiare modalità 25-64 ms, rimettere tutto come prima circa 1 s. Lo schermo duplicato è tornato esattamente com'era.
+  - **Mancano, e le chiedono i criteri di M1-8:** la prova con lo schermo virtuale come schermo principale (per vedere se Windows disegna a 120 al secondo) e il via libera del revisore, che comprende la revisione del progetto rivisto.
+  - **Elencate ma non ancora decise:** la prova con riavvio (spegnere il motore di colpo e riaccenderlo), il motore che usa davvero lo schermo virtuale con il tablet (oggi parte ancora senza), il passo da amministratore che sistema la cartella delle impostazioni del driver, e la tua conferma di ADR-0021.
+  - **ADR-0021 in una riga:** lo schermo virtuale si accende e si spegne con le impostazioni schermo di Windows, non con i comandi del driver.
+  - Fino ad allora il motore resta senza schermo virtuale. Seguito #88: un codice di chiusura per i problemi del PC che riprovare non risolve.
 - **ADR-0018 accettata (PR #70):** hai scelto l'opzione 2 il 19 dicembre. Limite fisso 40/80 ms, base di confronto da 5 prove, una ripetizione prima di dichiarare un peggioramento. Prima di misurare la base serve ancora il contatore dei dati persi nel file delle misure.
 - **#82 (ADR-0019):** approvata dai revisori, aspetta le due prove `gpu-bars` (prima e dopo) con te presente.
 
-**Da fare, senza bisogno di te:** il contatore dei dati persi e il tempo di visualizzazione (#93), il resto di M1-8 (prova `--primary`, riavvio, motore senza `--no-vdd`), M1-9 (cattura dello schermo, aspetta M1-8) e M1-16 (guida finale).
+**Da fare, senza bisogno di te:** il contatore dei dati persi e il tempo di visualizzazione (#93), la revisione del progetto rivisto di M1-8, M1-9 (cattura dello schermo, aspetta M1-8) e M1-16 (guida finale).
 
-**Da fare, servi tu o il tablet:** M1-8 (passo da amministratore `-Apply` e altri passi con lo schermo virtuale), M1-10 (tocco e penna), M1-11 (misure sul Wi-Fi di casa), M1-14 (cavo USB, forse un passo una tantum sul profilo di rete), M1-15 (pubblicare la release `ffmpeg-8.1.4-1` e la firma, issue #29).
+**Da fare più avanti:** la fase dedicata alla grafica e all'esperienza d'uso della tray e dell'app Android (issue #71).
+
+**Da fare, servi tu o il tablet:** M1-8 (la prova con lo schermo virtuale come principale, la prova con riavvio, il motore che usa davvero lo schermo virtuale e il passo da amministratore), M1-6 (controllo sul tablet di #86: l'immagine non deve essere allungata con la finestra non orizzontale), M1-10 (tocco e penna), M1-11 (misure sul Wi-Fi di casa), M1-14 (cavo USB, forse un passo una tantum sul profilo di rete), M1-15 (pubblicare la release `ffmpeg-8.1.4-1` e la firma, issue #29).
 
 ## Cosa serve da te
-La prova sul tablet e la decisione su ADR-0018 sono fatte: non servono più.
+La prova sul tablet e la decisione su ADR-0018 sono fatte: non servono più. (Resta il controllo di #86, vedi sopra.)
 
 1. **Misure sul Wi-Fi di casa** (M1-11, GUIDA §9): solo dopo #93 e il contatore dei dati persi, con te presente e il tablet collegato. Nella stessa sessione, Claude ti darà i comandi per le due prove `gpu-bars` di #82 (una su `main`, una sulla PR). #77 si misura quando sarà pronta.
-2. **Prossimi passi dello schermo virtuale** (M1-8, issue #22): Claude ti chiederà un'altra sessione con te presente e ti darà i comandi. Il passo con i permessi da amministratore (`-Apply`) lo esegui tu. Poi dovrai confermare ADR-0021.
+2. **Prossimi passi dello schermo virtuale** (M1-8, issue #22): Claude ti chiederà un'altra sessione con te presente e ti darà i comandi. Serviranno: la prova con lo schermo virtuale come schermo principale, la prova con riavvio, il motore che usa davvero lo schermo virtuale con il tablet, e il passo con i permessi da amministratore (lo esegui tu). Poi dovrai confermare ADR-0021 (lo schermo virtuale si accende e si spegne con le impostazioni schermo di Windows, non con i comandi del driver).
 3. **Pubblicare la release `ffmpeg-8.1.4-1`** seguendo GUIDA §13, dopo aver aggiornato la cartella con `main`.
 4. **Incollare in ChatGPT** il file `docs/reviews/M1-chatgpt.md` (GUIDA §11).
 5. **Firma dell'installer** (issue #29).
@@ -88,7 +94,7 @@ La prova sul tablet e la decisione su ADR-0018 sono fatte: non servono più.
    - ADR-0019 (PR #82): il numero dei fotogrammi non riparte mai dentro uno stream;
    - porta 47800 per il motore;
    - obiettivo di M1: 2960×1848 a 60 Hz.
-8. **Più avanti:** la fase dedicata alla grafica e all'esperienza d'uso della tray e dell'app Android (issue #71).
+8. **Decisione da prendere:** chiudere #20 (M1-6) adesso e spostare il Gradle wrapper e l'ABI x86_64 in una nuova issue? Consiglio: sì, così M1-6 non resta aperta per due lavori di costruzione.
 
 ## Cose imparate per lavorare bene
 - I comandi lanciati nel tuo terminale aspettano un tuo clic: vanno avviati prima che tu ti allontani.

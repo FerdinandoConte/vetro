@@ -278,12 +278,6 @@ impl Layout {
     pub fn validate(&self) -> Vec<(&'static str, Result<(), Error>)> {
         let supplied = SDC_USE_SUPPLIED_DISPLAY_CONFIG;
         let off = self.off_requests(is_vdd);
-        // The fallback of the first live run, which Windows refused with error 87: kept to find
-        // out whether the zero refresh rate was the reason.
-        let mut zeroed = off[1].1.clone();
-        for p in &mut zeroed.paths {
-            p.targetInfo.refreshRate = DISPLAYCONFIG_RATIONAL::default();
-        }
         let mut all = vec![
             ("this layout, exactly", self, supplied),
             (
@@ -293,11 +287,6 @@ impl Layout {
             ),
         ];
         all.extend(off.iter().map(|(what, l, flags)| (*what, l, *flags)));
-        all.push((
-            "test only: without it, refresh rate 0 (the old fallback)",
-            &zeroed,
-            off[1].2,
-        ));
         let mut out: Vec<_> = all
             .into_iter()
             .map(|(what, l, flags)| {

@@ -250,7 +250,7 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
             VetroCore.STATE_STREAMING -> "Streaming"
             VetroCore.STATE_ENDED -> "The session ended."
             VetroCore.STATE_NOT_PAIRED -> "Not paired: the code was wrong, used or expired. Go back and pair again."
-            VetroCore.STATE_HOST_ERROR -> "PC error: the PC could not keep encoding the video. Go back and connect again."
+            VetroCore.STATE_HOST_ERROR -> "PC error: the PC could not start or keep the stream. Open Vetro on the PC to see why, then connect again."
             VetroCore.STATE_RECONNECTING -> "PC error: reconnecting..."
             VetroCore.STATE_STALLED -> "No picture: the stream is stuck. Go back and connect again."
             else -> "Connection failed. Check the Wi-Fi, the address and that the PC engine is running."

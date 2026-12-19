@@ -70,6 +70,9 @@ jobs:
           if ($LASTEXITCODE -eq 0) { throw 'fetch-ffmpeg.ps1 -From accepted a zip that is not the pinned one' }
           "rejected as expected (a garbage zip with -From, pinned build installed)"
           $global:LASTEXITCODE = 0 # the runner's pwsh wrapper exits with the last native exit code
+      # The owner-run VDD admin script: settings parser and writer, ACL, bundle checks (temporary folders only).
+      - if: runner.os == 'Windows'
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/vdd-admin.ps1 -SelfTest
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
@@ -117,6 +120,8 @@ jobs:
       # Fetches VDD and tauri-cli (pinned, SHA-256 checked), writes the notices (closure and GPL gate on the FFmpeg DLLs),
       # checks the DLL imports, builds the engine and the installer.
       - run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/build-installer.ps1
+      # The bundle the installer ships passes the admin script's checks (hash list, catalog signature and signer).
+      - run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/vdd-admin.ps1 -VerifyBundle third_party/vdd
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: vetro-unsigned-installer

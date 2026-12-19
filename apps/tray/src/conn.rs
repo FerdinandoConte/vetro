@@ -283,6 +283,7 @@ mod tests {
             listen: "0.0.0.0:47800".into(),
             pairing,
             session: session.map(str::to_owned),
+            problem: None,
             devices: vec![Device {
                 fingerprint: FP.into(),
             }],

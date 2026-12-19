@@ -23,3 +23,4 @@ One file per decision. Format: Status · Context · Decision · Consequences · 
 | [0017](0017-vdd-bundled-not-installed.md) | The installer bundles VDD but does not install the driver (amends 0003) |
 | [0018](0018-hil-gate-rule.md) | HIL gate rule: SLO cap plus a noise-aware threshold from a five-run baseline and one confirming rerun (amends 0012) |
 | [0020](0020-own-minimal-ffmpeg-build.md) | Own minimal, reproducible LGPL FFmpeg build in CI, full linked closure in the notices (refines 0005, 0014) |
+| [0021](0021-vdd-control-through-windows.md) | Control the virtual monitor through the Windows display configuration (amends 0003, 0017) |

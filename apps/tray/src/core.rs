@@ -313,7 +313,13 @@ impl Core {
                 format!("Streaming to {}", device_label(session.unwrap_or_default())),
                 None,
             ),
-            (Link::Up, _) => ("Ready, waiting for a tablet".to_owned(), None),
+            (Link::Up, _) => (
+                "Ready, waiting for a tablet".to_owned(),
+                self.status
+                    .as_ref()
+                    .and_then(|s| s.problem.as_ref())
+                    .map(|p| format!("The last connection failed: {p}")),
+            ),
         };
         View {
             mode,
@@ -361,6 +367,7 @@ mod tests {
             listen: "0.0.0.0:47800".into(),
             pairing,
             session: session.map(str::to_owned),
+            problem: None,
             devices: [FP_A, FP_B]
                 .iter()
                 .map(|f| Device {
@@ -379,6 +386,21 @@ mod tests {
             [Request::SettingsGet]
         );
         c
+    }
+
+    #[test]
+    fn the_reason_a_session_failed_is_shown_until_one_works() {
+        let mut c = up(Instant::now());
+        assert_eq!(c.view().note, None);
+        let mut s = status(false, None);
+        s.problem = Some("no driver".into());
+        c.on_status(s);
+        assert_eq!(
+            c.view().note.as_deref(),
+            Some("The last connection failed: no driver")
+        );
+        c.on_status(status(false, Some(FP_A)));
+        assert_eq!(c.view().note, None);
     }
 
     fn started(c: &mut Core, now: Instant) {

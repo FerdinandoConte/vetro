@@ -1,10 +1,10 @@
-# Riepilogo del progetto: a che punto siamo (14 dicembre 2026)
+# Riepilogo del progetto: a che punto siamo (19 dicembre 2026)
 
 Questo file racconta in parole semplici cosa è stato fatto, cosa manca e cosa serve da te. Lo stato ufficiale resta su GitHub (issue e PR) e in `docs/milestones/`. Le righe di M0-5 e M0-7 in `docs/milestones/M0.md` si aggiornano quando viene unita la PR #33.
 
 ## In breve
 - **M0 (misure di partenza):** quasi finita. Manca una prova valida del codificatore (soak di 30 minuti) e poi la decisione finale (M0-8), che devi approvare tu.
-- **M1 (prima versione dell'app):** 8 parti su 16 sono finite, più i pezzi aggiunti dall'11 al 14 dicembre. Il PC manda un'immagine di prova codificata davvero in HEVC e ora regola la qualità in base alla rete; il tablet trova il PC da solo sul Wi-Fi. La cattura dello schermo vero arriva con M1-9. L'app Android non è ancora stata provata sul tablet.
+- **M1 (prima versione dell'app):** 9 parti su 16 sono finite, più i pezzi aggiunti dall'11 al 19 dicembre. Il PC manda un'immagine di prova codificata davvero in HEVC e regola la qualità in base alla rete; il tablet trova il PC da solo sul Wi-Fi. **Dal 19 dicembre l'app Android è stata provata sul tuo tablet**: le barre di prova si vedono a 120 Hz. La cattura dello schermo vero arriva con M1-9, dopo lo schermo virtuale (M1-8).
 
 ## M0: cosa sappiamo
 | Parte | Stato | Risultato |
@@ -33,7 +33,7 @@ Questo file racconta in parole semplici cosa è stato fatto, cosa manca e cosa s
 | M1-3 | connessione QUIC cifrata, solo dispositivi abbinati, codice monouso | #34 |
 | M1-4 | motore sul PC con immagine di prova, telemetria | #35, #42 |
 | M1-5 | cuore del client sul tablet (Rust, decodifica Android) | #36 |
-| M1-6 | app Android: abbinamento, schermata video a 120 Hz | #39 (manca la tua prova sul tablet) |
+| M1-6 | app Android: abbinamento, schermata video a 120 Hz | #39, #85, #92 (provata sul tablet il 19 dicembre; M1-6 è finita) |
 | M1-7 | codificatore vero (FFmpeg, QSV) e regolazione automatica della qualità | #41 |
 | M1-7 (seguito) | il tablet manda al PC le informazioni sulla rete, così la qualità scende e risale da sola; messaggio "PC error" sul tablet | #47 |
 | M1-12 parte A | collegamento sicuro tra la tray (l'icona vicino all'orologio) e il motore, tablet abbinati salvati, "scollega" chiude subito lo stream | #45 |
@@ -52,7 +52,7 @@ Questo file racconta in parole semplici cosa è stato fatto, cosa manca e cosa s
   - in #65 un errore al confine tra fase in movimento e fase ferma;
   - in #66 un installer costruito con il compilatore GNU che non partiva, l'elenco delle licenze FFmpeg incompleto (ora segnato sulla issue #67) e i file del driver schermo non ricontrollati.
 - **Test che fallivano a caso:** corretti (#75), anche quello del codificatore sulla scheda grafica.
-- **Aperta, non ancora unita:** #70 (bozza della regola ADR-0018 sui test di velocità, da decidere alla tua approvazione di M1).
+- **Aperta, non ancora unita:** #70 (regola ADR-0018 sui test di velocità; accettata il 19 dicembre, vedi sotto).
 
 ## Cosa è successo il 14 dicembre
 - **#79 unita:** test che mancavano (il timer di scadenza, il riavvio con fotogrammi in viaggio, il controllo della qualità sulla scheda grafica). Chiude #78.
@@ -60,26 +60,40 @@ Questo file racconta in parole semplici cosa è stato fatto, cosa manca e cosa s
 - **#82 in bozza:** il tablet non si blocca più per un numero di fotogramma sbagliato (#80). Diversi giri di revisione; i due revisori hanno approvato. Serve la misura HIL prima e dopo, con te presente. La regola nuova (ADR-0019) la confermi all'approvazione di M1.
 - **#77 aperta:** il tablet scarta fotogrammi completi dopo un blocco, il tempo limite non guarda la dimensione del fotogramma e le tabelle del recupero pacchetti si costruiscono durante lo stream. Tocca la parte più delicata; serve la HIL con te presente, quindi non è iniziata.
 
-**Da fare, senza bisogno di te:** M1-9 (cattura dello schermo, aspetta M1-8) e M1-16 (guida finale).
+## Cosa è successo dal 15 al 19 dicembre
+- **Prima immagine sul tuo tablet (19 dicembre):** con l'hotspot del telefono le barre di prova (`gpu-bars`, 2960×1848) sono andate per 5 minuti a 119 fotogrammi al secondo, schermo a 120 Hz, e l'uscita è immediata. Per arrivarci sono servite due correzioni, unite in `main`:
+  - #85: l'app si chiudeva da sola premendo Pair;
+  - #92: l'immagine si bloccava al primo fotogramma (chiude #91).
+- **Primi numeri sul dispositivo** (hotspot, tu al computer: sono rumorosi e **non** sono la base di confronto): codifica di solito circa 5,4 ms, rete circa 5,1 ms (60,7 ms nel caso peggiore su 100), decodifica circa 7,1 ms. Il tempo di visualizzazione non si misura ancora (#93), quindi manca il totale.
+- **M1-6 è finita (19 dicembre):** la prova sul tablet è passata. Hai deciso di chiudere la issue #20; il Gradle wrapper e l'ABI x86_64, che mancavano, sono passati alla nuova issue #95. Seguiti aperti: #95, #86 (immagine allungata se la finestra non è orizzontale), #87 (permesso di rete locale di Android 17), #93 (tempo di visualizzazione nella telemetria).
+- **Schermo virtuale (M1-8, PR #84 ancora in bozza):** la fase 1 è approvata da entrambi i revisori. Alla prima prova con te presente Windows aveva salvato da solo la disposizione degli schermi estesi, cosa che il progetto non prevedeva, e il progetto è stato rivisto; ora entrambi i revisori hanno approvato anche il codice rivisto (la registrazione è un commento sulla PR #84). Il 19 dicembre, partendo da "Duplica", tre prove sono andate tutte bene: il controllo che non cambia nulla, la creazione e rimozione dello schermo virtuale una volta, e la sequenza completa (creare, togliere, cambiare frequenza, rimettere com'era). Creare lo schermo virtuale richiede 81-141 ms, toglierlo 32-177 ms, cambiare modalità 25-64 ms, rimettere tutto come prima circa 1 s. Lo schermo duplicato è tornato esattamente com'era.
+  - **Mancano prima di unire, e le chiedono i criteri di M1-8:** la prova con lo schermo virtuale come schermo principale (per vedere se Windows disegna a 120 al secondo) e il motore che usa davvero lo schermo virtuale con il tablet (oggi parte ancora senza); poi un ultimo sguardo del revisore. Consigliata anche la prova con riavvio (spegnere il motore di colpo e riaccenderlo).
+  - **Elencate ma non ancora decise:** il passo da amministratore che sistema la cartella delle impostazioni del driver, e la tua conferma di ADR-0021.
+  - **ADR-0021 in una riga:** lo schermo virtuale si accende e si spegne con le impostazioni schermo di Windows, non con i comandi del driver.
+  - Fino ad allora il motore resta senza schermo virtuale. Seguito #88: un codice di chiusura per i problemi del PC che riprovare non risolve.
+- **ADR-0018 accettata (PR #70):** hai scelto l'opzione 2 il 19 dicembre. Limite fisso 40/80 ms, base di confronto da 5 prove, una ripetizione prima di dichiarare un peggioramento. Prima di misurare la base serve ancora il contatore dei dati persi nel file delle misure.
+- **#82 (ADR-0019):** approvata dai revisori, aspetta le due prove `gpu-bars` (prima e dopo) con te presente.
 
-**Da fare, servi tu o il tablet:** M1-6 (tua prova sul tablet), M1-8 (schermo virtuale, sessione con te presente), M1-10 (tocco e penna sul tablet), M1-11 (prima prova sul dispositivo con te presente, GUIDA §9, dopo la regola ADR-0018), M1-14 (cavo USB, forse un passo una tantum sul profilo di rete), M1-15 (pubblicare la release `ffmpeg-8.1.4-1`, GUIDA §13, e la firma, issue #29).
+**Da fare, senza bisogno di te:** il contatore dei dati persi e il tempo di visualizzazione (#93), M1-9 (cattura dello schermo, aspetta M1-8) e M1-16 (guida finale).
+
+**Da fare più avanti:** la fase dedicata alla grafica e all'esperienza d'uso della tray e dell'app Android (issue #71).
+
+**Da fare, servi tu o il tablet:** M1-8 (la prova con lo schermo virtuale come principale, il motore che usa davvero lo schermo virtuale con il tablet, la prova con riavvio consigliata, e il passo da amministratore se lo decidiamo), M1-6 (controllo sul tablet di #86: l'immagine non deve essere allungata con la finestra non orizzontale), M1-10 (tocco e penna), M1-11 (misure sul Wi-Fi di casa), M1-14 (cavo USB, forse un passo una tantum sul profilo di rete), M1-15 (pubblicare la release `ffmpeg-8.1.4-1` e la firma, issue #29).
 
 ## Cosa serve da te
-1. **Prova dell'app sul tablet** (M1-6): GUIDA, sezione 14 bis.
-2. **Sessione con te presente per lo schermo virtuale** (M1-8, issue #22): servono permessi da amministratore.
-3. **Prima prova di M1-11 sul dispositivo** (GUIDA §9, con `-Pattern scripted`): tu presente, tablet collegato. Nella stessa sessione, Claude ti darà i comandi per due prove `gpu-bars` per #82 (una su `main`, una sulla PR). #77 si misura quando sarà pronta.
-4. **Pubblicare la release `ffmpeg-8.1.4-1`** seguendo GUIDA §13, dopo aver aggiornato la cartella con `main`.
-5. **Incollare in ChatGPT** il file `docs/reviews/M1-chatgpt.md` (GUIDA §11).
-6. **Decisioni:**
+La prova sul tablet e la decisione su ADR-0018 sono fatte: non servono più. (Resta il controllo di #86, vedi sopra.)
+
+1. **Misure sul Wi-Fi di casa** (M1-11, GUIDA §9): solo dopo #93 e il contatore dei dati persi, con te presente e il tablet collegato. Nella stessa sessione, Claude ti darà i comandi per le due prove `gpu-bars` di #82 (una su `main`, una sulla PR). #77 si misura quando sarà pronta.
+2. **Prossimi passi dello schermo virtuale** (M1-8, issue #22): Claude ti chiederà un'altra sessione con te presente e ti darà i comandi. Servono: la prova con lo schermo virtuale come schermo principale e il motore che usa davvero lo schermo virtuale con il tablet; consigliata anche la prova con riavvio. Il passo con i permessi da amministratore (lo esegui tu) è ancora da decidere. Poi dovrai confermare ADR-0021 (lo schermo virtuale si accende e si spegne con le impostazioni schermo di Windows, non con i comandi del driver).
+3. **Pubblicare la release `ffmpeg-8.1.4-1`** seguendo GUIDA §13, dopo aver aggiornato la cartella con `main`.
+4. **Incollare in ChatGPT** il file `docs/reviews/M1-chatgpt.md` (GUIDA §11).
+5. **Firma dell'installer** (issue #29).
+6. **M0-5:** terza prova e misura valida del codificatore. Poi **approvazione di M0**.
+7. **Conferme che restano** (all'approvazione di M1):
+   - ADR-0017 (il driver è nel pacchetto ma non installato);
+   - ADR-0019 (PR #82): il numero dei fotogrammi non riparte mai dentro uno stream;
    - porta 47800 per il motore;
-   - obiettivo di M1: 2960×1848 a 60 Hz;
-   - regola dei test di velocità: ADR-0018 (PR #70, da decidere; consiglio: opzione 2);
-   - ADR-0019 (PR #82): il numero dei fotogrammi non riparte mai dentro uno stream — da confermare all'approvazione;
-   - ADR-0017 (già scritta: il driver è nel pacchetto ma non installato) — da confermare all'approvazione;
-   - chiudere #20 (M1-6) solo dopo la tua prova sul tablet, invece di aspettare altro lavoro (consiglio: sì).
-7. **Firma dell'installer** (issue #29).
-8. **M0-5:** terza prova e misura valida del codificatore.
-9. **Approvazione di M0.**
+   - obiettivo di M1: 2960×1848 a 60 Hz.
 
 ## Cose imparate per lavorare bene
 - I comandi lanciati nel tuo terminale aspettano un tuo clic: vanno avviati prima che tu ti allontani.

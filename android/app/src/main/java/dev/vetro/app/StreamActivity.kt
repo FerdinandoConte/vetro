@@ -90,7 +90,6 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
         }
         // From API 35 (our target) windows are edge-to-edge already and the call is deprecated.
         if (Build.VERSION.SDK_INT < 35) window.setDecorFitsSystemWindows(false)
-        hideSystemBars()
 
         val surfaceView = SurfaceView(this)
         surfaceView.holder.addCallback(this)
@@ -108,6 +107,7 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
                 addView(hud, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START))
             },
         )
+        hideSystemBars() // after setContentView: before it there is no decor view and the platform getter throws (issue #20)
         showHud()
     }
 
@@ -188,7 +188,10 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
         showHud()
     }
 
-    /** Stops the session first: the Surface must outlive the Rust decoder that writes into it. */
+    /**
+     * Stops the session first, so the Rust decoder normally ends before its Surface does. That waits
+     * at most 500 ms; after that the session thread's own window reference keeps the window valid.
+     */
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         ui.removeCallbacks(poll)
         if (handle == 0L) return
@@ -218,6 +221,7 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
             VetroCore.STATE_NOT_PAIRED -> "Not paired: the code was wrong, used or expired. Go back and pair again."
             VetroCore.STATE_HOST_ERROR -> "PC error: the PC could not start or keep the stream. Open Vetro on the PC to see why, then connect again."
             VetroCore.STATE_RECONNECTING -> "PC error: reconnecting..."
+            VetroCore.STATE_STALLED -> "No picture: the stream is stuck. Go back and connect again."
             else -> "Connection failed. Check the Wi-Fi, the address and that the PC engine is running."
         }
         showHud()
@@ -225,7 +229,7 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
 
     private fun showHud() {
         // Problems stay on screen even with the HUD switched off.
-        val problem = message.startsWith("Not paired") || message.startsWith("PC error") || message.startsWith("Connection failed") || message.startsWith("Invalid")
+        val problem = message.startsWith("Not paired") || message.startsWith("PC error") || message.startsWith("Connection failed") || message.startsWith("No picture") || message.startsWith("Invalid")
         hud.visibility = if (hudVisible || problem) View.VISIBLE else View.GONE
         val rate = display?.refreshRate?.roundToInt() ?: 0
         hud.text = "$message\npanel $rate Hz, vsync $vsyncFps/s"

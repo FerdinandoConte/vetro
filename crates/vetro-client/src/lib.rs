@@ -9,6 +9,7 @@
 //! - `browse`: that browse behind opaque handles and one text line per event, for the JNI
 //!   (#43); platform-neutral so x86 tests cover it.
 //! - [`telemetry`]: per-frame stage times and lock-free session counters.
+//! - `release`: the hand-off of decoded buffers to the thread that releases them.
 //! - `android` (Android only): the NDK `AMediaCodec` decoder and the JNI surface for the app.
 //!
 //! Nothing here logs. Off Android the crate has no `unsafe` code.
@@ -24,6 +25,8 @@ pub mod clock;
 mod decoder;
 pub mod discovery;
 mod feedback;
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+mod release;
 pub mod session;
 pub mod telemetry;
 

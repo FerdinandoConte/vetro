@@ -47,6 +47,8 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
     private var vsyncCount = 0
     private var vsyncFps = 0
     private var message = "Connecting..."
+    private var streamW = 0 // the size sent to the host: the panel mode, landscape; the picture keeps this ratio in any window
+    private var streamH = 0
 
     // The Rust session thread is the only writer of state; reading it here is cheap, so poll.
     private val poll = object : Runnable {
@@ -91,6 +93,11 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
         // From API 35 (our target) windows are edge-to-edge already and the call is deprecated.
         if (Build.VERSION.SDK_INT < 35) window.setDecorFitsSystemWindows(false)
 
+        val mode = display?.let { bestMode(it) }
+        if (mode != null) {
+            streamW = maxOf(mode.physicalWidth, mode.physicalHeight)
+            streamH = minOf(mode.physicalWidth, mode.physicalHeight)
+        }
         val surfaceView = SurfaceView(this)
         surfaceView.holder.addCallback(this)
         hud = TextView(this).apply {
@@ -103,8 +110,18 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
         setContentView(
             FrameLayout(this).apply {
                 setBackgroundColor(Color.BLACK)
-                addView(surfaceView, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                addView(surfaceView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER))
                 addView(hud, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START))
+                // MediaCodec scales to the whole surface, so the surface itself takes the stream's shape.
+                addOnLayoutChangeListener { v, l, t, r, b, _, _, _, _ ->
+                    val p = Letterbox.fit(r - l, b - t, streamW, streamH)
+                    val lp = surfaceView.layoutParams
+                    if (p.width > 0 && (lp.width != p.width || lp.height != p.height)) {
+                        lp.width = p.width
+                        lp.height = p.height
+                        surfaceView.layoutParams = lp
+                    }
+                }
             },
         )
         hideSystemBars() // after setContentView: before it there is no decor view and the platform getter throws (issue #20)
@@ -158,6 +175,7 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
         if (handle != 0L) return
         val d = display ?: return
         val mode = bestMode(d)
+        if (streamW == 0) return
         // Ask the compositor to hold the panel at the stream rate. API 30 has no strategy argument;
         // from API 31 CHANGE_FRAME_RATE_ALWAYS also lets it switch modes (even with a visible seam) to get there.
         if (Build.VERSION.SDK_INT >= 31) {
@@ -169,8 +187,8 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
         } else {
             holder.surface.setFrameRate(mode.refreshRate, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
         }
-        val w = maxOf(mode.physicalWidth, mode.physicalHeight)
-        val h = minOf(mode.physicalWidth, mode.physicalHeight) // the activity is landscape
+        val w = streamW
+        val h = streamH
         handle = VetroCore.nativeStart(
             holder.surface,
             host.address,

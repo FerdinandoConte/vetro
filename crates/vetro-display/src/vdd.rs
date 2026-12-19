@@ -737,10 +737,11 @@ fn take_off(active: &Layout) -> Result<(), Error> {
         return Err(Error::OnlyDisplay);
     }
     let mut result = Ok(());
-    for (_, l, flags) in &requests {
+    for (what, l, flags) in &requests {
         result = set(Some((&l.paths, &l.modes)), *flags);
-        if result.is_ok() {
-            break;
+        match &result {
+            Ok(()) => break,
+            Err(e) => eprintln!("vetro-display: removal refused ({what}): {e}"),
         }
     }
     result?;

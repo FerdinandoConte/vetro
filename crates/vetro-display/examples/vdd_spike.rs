@@ -109,6 +109,8 @@ mod spike {
         let modes = Vdd::detect()?.modes()?;
         let modes: Vec<String> = modes.iter().map(Mode::to_string).collect();
         println!("driver found, offers: {}", modes.join(" "));
+        // To compare with `left` in the engine's marker after a restart.
+        println!("layout text: {}", Vdd::detect()?.state()?.layout);
         Ok(())
     }
 

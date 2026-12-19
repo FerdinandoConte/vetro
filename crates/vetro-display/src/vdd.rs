@@ -791,13 +791,22 @@ fn put_back_on(
 ) -> Result<bool, Error> {
     let mut last = Error::Os("Windows applied another layout".into());
     // Windows notes the kind of layout (Win+P) only from a preset or a removal, not from an
-    // exact layout: set the kind first, so that it keeps the owner's after a restart.
-    let preset = found.preset_with(&is_vdd);
-    if let Ok(now) = d.active()
-        && now.preset_with(&is_vdd) != preset
-        && to_kind(d, &now, preset, &is_vdd).is_ok()
+    // exact layout: set the kind first, so that it keeps the owner's after a restart. Windows'
+    // Duplicate preset duplicates every monitor, so with more than one other it is left out.
+    let kind = match found.preset_with(&is_vdd) {
+        Preset::Duplicate if found.other_targets(&is_vdd).len() != 1 => None,
+        k => Some(k),
+    };
+    if let (Some(k), Ok(now)) = (kind, d.active())
+        && now.preset_with(&is_vdd) != k
     {
-        d.pause();
+        match to_kind(d, &now, k, &is_vdd) {
+            Ok(()) => d.pause(),
+            Err(e) => eprintln!(
+                "vetro-display: Windows refused the kind of layout {k:?} ({e}); its own record \
+                 may still say otherwise after a restart"
+            ),
+        }
     }
     for i in 0..3 {
         if i > 0 {
@@ -811,7 +820,9 @@ fn put_back_on(
     }
     // A duplicate's path may not exist while the desktop is extended. Let Windows make the same
     // kind of layout, then ask for the exact one again.
-    let close = d.active().and_then(|now| to_kind(d, &now, preset, &is_vdd));
+    let close = d
+        .active()
+        .and_then(|now| to_kind(d, &now, kind.unwrap_or(Preset::PanelOnly), &is_vdd));
     if close.is_err() {
         // The last resort, so that the owner has a screen: Win+P, "PC screen only".
         return d
@@ -1334,6 +1345,24 @@ mod tests {
         assert!(d.now.same(&dup));
         assert_eq!(put_back_on(&mut d, &dup, vdd), Ok(true));
         assert_eq!(d.presets.len(), 1, "nothing to set when the kind is right");
+    }
+
+    #[test]
+    fn with_two_other_monitors_the_duplicate_preset_is_never_used() {
+        let external = (2, 1, 1920, 0, 800, 600);
+        let found = layout(&[PANEL, external, (VDD, 0, 0, 0, 1920, 1080)]);
+        assert_eq!(found.preset_with(vdd), Preset::Duplicate);
+        let ext = layout(&[PANEL, external, (VDD, 4, 2720, 0, 2960, 1848)]);
+        let mut d = fake(&ext);
+        assert_eq!(put_back_on(&mut d, &found, vdd), Ok(true));
+        assert!(d.presets.is_empty(), "the exact layout only");
+
+        // Refused: the virtual monitor goes off, the owner's two stay as they are.
+        let mut d = fake(&ext);
+        d.refuse_apply = true;
+        assert_eq!(put_back_on(&mut d, &found, vdd), Ok(false));
+        assert!(d.presets.is_empty());
+        assert_eq!(monitors(&d.now), [PANEL, external]);
     }
 
     #[test]

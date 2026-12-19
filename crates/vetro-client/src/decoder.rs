@@ -39,7 +39,7 @@ impl std::error::Error for DecoderError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecoderEvent {
-    /// The decoder produced `frame_id` and released it for display at `at_us`.
+    /// The decoder produced `frame_id` at `at_us`; it is released for display at once.
     /// `render_pending`: a [`DecoderEvent::Rendered`] for it will follow.
     Decoded {
         frame_id: u32,

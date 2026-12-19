@@ -1,6 +1,6 @@
 # ADR-0012: Latency SLOs, per-stage telemetry and a HIL performance gate
 
-Status: Accepted · 2026-11-20
+Status: Accepted · 2026-11-20 · Gate rule amended by [ADR-0018](0018-hil-gate-rule.md): SLO cap, noise-aware threshold from a five-run baseline, one confirming rerun (the SLOs, the validity rule and the camera method stand)
 
 ## Context
 "Near-zero latency" is not testable. The owner wants performance that is excellent and measured accurately. Measurements taken while the laptop is busy (the owner studies on it, agents compile on it) are noise.

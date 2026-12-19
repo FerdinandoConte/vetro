@@ -66,19 +66,19 @@ Questo file racconta in parole semplici cosa è stato fatto, cosa manca e cosa s
   - #92: l'immagine si bloccava al primo fotogramma (chiude #91).
 - **Primi numeri sul dispositivo** (hotspot, tu al computer: sono rumorosi e **non** sono la base di confronto): codifica circa 5,4 ms, rete circa 5,1 ms (60,7 ms nel caso peggiore su 100), decodifica circa 7,1 ms. Il tempo di visualizzazione non si misura ancora (#93), quindi manca il totale.
 - **M1-6 resta aperta**, non chiusa: la prova sul tablet è passata, ma nella issue #20 mancano ancora il Gradle wrapper e l'ABI x86_64. Seguiti già aperti: #86 (immagine allungata se la finestra non è orizzontale), #87 (permesso di rete locale di Android 17), #93 (tempo di visualizzazione nella telemetria).
-- **Schermo virtuale (M1-8, PR #84 ancora in bozza):** la fase 1 è approvata da entrambi i revisori. Con te presente sono andati i primi due passi della fase 2 (controllo e creazione una volta): gli schermi sono tornati esattamente come prima, creazione 126 ms, rimozione 29 ms. Windows però ha salvato da solo la disposizione degli schermi estesi, cosa che il progetto non prevedeva: l'agente sta rivedendo il progetto. Il motore resta su `--no-vdd`. Seguito #88: un codice di chiusura per i problemi del PC che riprovare non risolve.
+- **Schermo virtuale (M1-8, PR #84 ancora in bozza):** la fase 1 è approvata da entrambi i revisori. Alla prima prova con te presente Windows aveva salvato da solo la disposizione degli schermi estesi, cosa che il progetto non prevedeva, e il progetto è stato rivisto. Il 19 dicembre, partendo da "Duplica", le prove `--validate`, `--once` e `--run` sono andate tutte bene: creare lo schermo virtuale richiede 81-141 ms, toglierlo 36-177 ms, cambiare modalità 25-64 ms, rimettere tutto come prima circa 1 s. Lo schermo duplicato è tornato esattamente com'era. Prima di unire mancano: la prova `--primary`, la prova con riavvio, il motore senza `--no-vdd`, il passo da amministratore (`-Apply`) e la tua conferma di ADR-0021. Fino ad allora il motore resta su `--no-vdd`. Seguito #88: un codice di chiusura per i problemi del PC che riprovare non risolve.
 - **ADR-0018 accettata (PR #70):** hai scelto l'opzione 2 il 19 dicembre. Limite fisso 40/80 ms, base di confronto da 5 prove, una ripetizione prima di dichiarare un peggioramento. Prima di misurare la base serve ancora il contatore dei dati persi nel file delle misure.
 - **#82 (ADR-0019):** approvata dai revisori, aspetta le due prove `gpu-bars` (prima e dopo) con te presente.
 
-**Da fare, senza bisogno di te:** il contatore dei dati persi e il tempo di visualizzazione (#93), la revisione del progetto di M1-8, M1-9 (cattura dello schermo, aspetta M1-8) e M1-16 (guida finale).
+**Da fare, senza bisogno di te:** il contatore dei dati persi e il tempo di visualizzazione (#93), il resto di M1-8 (prova `--primary`, riavvio, motore senza `--no-vdd`), M1-9 (cattura dello schermo, aspetta M1-8) e M1-16 (guida finale).
 
-**Da fare, servi tu o il tablet:** M1-8 (altri passi con lo schermo virtuale), M1-10 (tocco e penna), M1-11 (misure sul Wi-Fi di casa), M1-14 (cavo USB, forse un passo una tantum sul profilo di rete), M1-15 (pubblicare la release `ffmpeg-8.1.4-1` e la firma, issue #29).
+**Da fare, servi tu o il tablet:** M1-8 (passo da amministratore `-Apply` e altri passi con lo schermo virtuale), M1-10 (tocco e penna), M1-11 (misure sul Wi-Fi di casa), M1-14 (cavo USB, forse un passo una tantum sul profilo di rete), M1-15 (pubblicare la release `ffmpeg-8.1.4-1` e la firma, issue #29).
 
 ## Cosa serve da te
 La prova sul tablet e la decisione su ADR-0018 sono fatte: non servono più.
 
 1. **Misure sul Wi-Fi di casa** (M1-11, GUIDA §9): solo dopo #93 e il contatore dei dati persi, con te presente e il tablet collegato. Nella stessa sessione, Claude ti darà i comandi per le due prove `gpu-bars` di #82 (una su `main`, una sulla PR). #77 si misura quando sarà pronta.
-2. **Prossimi passi dello schermo virtuale** (M1-8, issue #22): quando il progetto rivisto sarà pronto, Claude ti chiederà un'altra sessione con te presente e ti darà i comandi. Il passo con i permessi da amministratore lo esegui tu.
+2. **Prossimi passi dello schermo virtuale** (M1-8, issue #22): Claude ti chiederà un'altra sessione con te presente e ti darà i comandi. Il passo con i permessi da amministratore (`-Apply`) lo esegui tu. Poi dovrai confermare ADR-0021.
 3. **Pubblicare la release `ffmpeg-8.1.4-1`** seguendo GUIDA §13, dopo aver aggiornato la cartella con `main`.
 4. **Incollare in ChatGPT** il file `docs/reviews/M1-chatgpt.md` (GUIDA §11).
 5. **Firma dell'installer** (issue #29).

@@ -1,6 +1,6 @@
 # ADR-0017: The installer bundles VDD but does not install the driver
 
-Status: Accepted · 2026-12-11 · Amends ADR-0003 (the bundling and pinning stand; "install at install time" is replaced) · Proposed amendment: [ADR-0021](0021-vdd-control-through-windows.md) (control no longer through VDD's own interface), in force once accepted
+Status: Accepted · 2026-12-11 · Amends ADR-0003 (the bundling and pinning stand; "install at install time" is replaced) · Amended by [ADR-0021](0021-vdd-control-through-windows.md) (control no longer through VDD's own interface)
 
 ## Context
 ADR-0003 has the installer install the pinned Virtual Display Driver, which needs administrator rights. The installer is per-user (Tauri NSIS `installMode: currentUser`): no UAC prompt, nothing under HKLM, so it can ship without a signed elevated component. Driver installation is a system change that the owner wants to do knowingly (CLAUDE.md, hard boundaries), and the VDD folder ACL has to be fixed in the same admin step (issue #22).

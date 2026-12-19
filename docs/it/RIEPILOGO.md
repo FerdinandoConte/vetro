@@ -4,7 +4,7 @@ Questo file racconta in parole semplici cosa è stato fatto, cosa manca e cosa s
 
 ## In breve
 - **M0 (misure di partenza):** quasi finita. Manca una prova valida del codificatore (soak di 30 minuti) e poi la decisione finale (M0-8), che devi approvare tu.
-- **M1 (prima versione dell'app):** 8 parti su 16 sono finite, più i pezzi aggiunti dall'11 al 19 dicembre. Il PC manda un'immagine di prova codificata davvero in HEVC e regola la qualità in base alla rete; il tablet trova il PC da solo sul Wi-Fi. **Dal 19 dicembre l'app Android è stata provata sul tuo tablet**: le barre di prova si vedono a 120 Hz. La cattura dello schermo vero arriva con M1-9, dopo lo schermo virtuale (M1-8).
+- **M1 (prima versione dell'app):** 9 parti su 16 sono finite, più i pezzi aggiunti dall'11 al 19 dicembre. Il PC manda un'immagine di prova codificata davvero in HEVC e regola la qualità in base alla rete; il tablet trova il PC da solo sul Wi-Fi. **Dal 19 dicembre l'app Android è stata provata sul tuo tablet**: le barre di prova si vedono a 120 Hz. La cattura dello schermo vero arriva con M1-9, dopo lo schermo virtuale (M1-8).
 
 ## M0: cosa sappiamo
 | Parte | Stato | Risultato |
@@ -33,7 +33,7 @@ Questo file racconta in parole semplici cosa è stato fatto, cosa manca e cosa s
 | M1-3 | connessione QUIC cifrata, solo dispositivi abbinati, codice monouso | #34 |
 | M1-4 | motore sul PC con immagine di prova, telemetria | #35, #42 |
 | M1-5 | cuore del client sul tablet (Rust, decodifica Android) | #36 |
-| M1-6 | app Android: abbinamento, schermata video a 120 Hz | #39, #85, #92 (provata sul tablet il 19 dicembre; M1-6 resta aperta, vedi sotto) |
+| M1-6 | app Android: abbinamento, schermata video a 120 Hz | #39, #85, #92 (provata sul tablet il 19 dicembre; M1-6 è finita) |
 | M1-7 | codificatore vero (FFmpeg, QSV) e regolazione automatica della qualità | #41 |
 | M1-7 (seguito) | il tablet manda al PC le informazioni sulla rete, così la qualità scende e risale da sola; messaggio "PC error" sul tablet | #47 |
 | M1-12 parte A | collegamento sicuro tra la tray (l'icona vicino all'orologio) e il motore, tablet abbinati salvati, "scollega" chiude subito lo stream | #45 |
@@ -65,7 +65,7 @@ Questo file racconta in parole semplici cosa è stato fatto, cosa manca e cosa s
   - #85: l'app si chiudeva da sola premendo Pair;
   - #92: l'immagine si bloccava al primo fotogramma (chiude #91).
 - **Primi numeri sul dispositivo** (hotspot, tu al computer: sono rumorosi e **non** sono la base di confronto): codifica di solito circa 5,4 ms, rete circa 5,1 ms (60,7 ms nel caso peggiore su 100), decodifica circa 7,1 ms. Il tempo di visualizzazione non si misura ancora (#93), quindi manca il totale.
-- **M1-6 resta aperta**, non chiusa: la prova sul tablet è passata, ma nella issue #20 mancano ancora il Gradle wrapper e l'ABI x86_64. Seguiti già aperti: #86 (immagine allungata se la finestra non è orizzontale), #87 (permesso di rete locale di Android 17), #93 (tempo di visualizzazione nella telemetria).
+- **M1-6 è finita (19 dicembre):** la prova sul tablet è passata. Hai deciso di chiudere la issue #20; il Gradle wrapper e l'ABI x86_64, che mancavano, sono passati alla nuova issue #95. Seguiti aperti: #95, #86 (immagine allungata se la finestra non è orizzontale), #87 (permesso di rete locale di Android 17), #93 (tempo di visualizzazione nella telemetria).
 - **Schermo virtuale (M1-8, PR #84 ancora in bozza):** la fase 1 è approvata da entrambi i revisori (versione fd76848; me l'hanno riferito, le revisioni non sono su GitHub). Alla prima prova con te presente Windows aveva salvato da solo la disposizione degli schermi estesi, cosa che il progetto non prevedeva, e il progetto è stato rivisto. Il 19 dicembre, partendo da "Duplica", tre prove sono andate tutte bene: il controllo che non cambia nulla, la creazione e rimozione dello schermo virtuale una volta, e la sequenza completa (creare, togliere, cambiare frequenza, rimettere com'era). Creare lo schermo virtuale richiede 81-141 ms, toglierlo 32-177 ms, cambiare modalità 25-64 ms, rimettere tutto come prima circa 1 s. Lo schermo duplicato è tornato esattamente com'era.
   - **Mancano, e le chiedono i criteri di M1-8:** la prova con lo schermo virtuale come schermo principale (per vedere se Windows disegna a 120 al secondo) e il via libera del revisore, che comprende la revisione del progetto rivisto.
   - **Elencate ma non ancora decise:** la prova con riavvio (spegnere il motore di colpo e riaccenderlo), il motore che usa davvero lo schermo virtuale con il tablet (oggi parte ancora senza), il passo da amministratore che sistema la cartella delle impostazioni del driver, e la tua conferma di ADR-0021.
@@ -94,7 +94,7 @@ La prova sul tablet e la decisione su ADR-0018 sono fatte: non servono più. (Re
    - ADR-0019 (PR #82): il numero dei fotogrammi non riparte mai dentro uno stream;
    - porta 47800 per il motore;
    - obiettivo di M1: 2960×1848 a 60 Hz.
-8. **Decisione da prendere:** chiudere #20 (M1-6) adesso e spostare il Gradle wrapper e l'ABI x86_64 in una nuova issue? Consiglio: sì, così M1-6 non resta aperta per due lavori di costruzione.
+8. **Decisione già presa (19 dicembre):** hai chiuso #20 (M1-6); il Gradle wrapper e l'ABI x86_64 sono nella nuova issue #95.
 
 ## Cose imparate per lavorare bene
 - I comandi lanciati nel tuo terminale aspettano un tuo clic: vanno avviati prima che tu ti allontani.

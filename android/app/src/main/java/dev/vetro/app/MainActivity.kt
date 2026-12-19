@@ -3,10 +3,13 @@ package dev.vetro.app
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.net.wifi.WifiManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -52,10 +55,29 @@ class MainActivity : ComponentActivity() {
     // The QR is read many times a second: start the stream once.
     private var starting = false
 
+    // Android 17 local-network permission: nothing touches the LAN (browse, connect, pair) unless net is Allowed.
+    private var net by mutableStateOf(LocalNetwork.Access.Allowed)
+    private var netRefused = false
+    private val askNet = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        netRefused = !granted
+        refreshNet()
+        startBrowse()
+    }
+
+    private fun refreshNet() {
+        net = LocalNetwork.access(
+            Build.VERSION.SDK_INT,
+            ContextCompat.checkSelfPermission(this, LocalNetwork.PERMISSION) == PackageManager.PERMISSION_GRANTED,
+            netRefused,
+        )
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         store = HostStore(this)
         takeLink(intent)
+        refreshNet()
+        if (net == LocalNetwork.Access.Ask) askNet.launch(LocalNetwork.PERMISSION)
         setContent {
             MaterialTheme(colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()) {
                 Surface(Modifier.fillMaxSize()) {
@@ -74,6 +96,7 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         starting = false
         hosts = store.all()
+        refreshNet() // also picks up a grant made in the app settings
         startBrowse()
     }
 
@@ -92,7 +115,7 @@ class MainActivity : ComponentActivity() {
 
     /** The lock goes first (the Wi-Fi chip drops multicast replies without it) and is released last. */
     private fun startBrowse() {
-        if (browse != null) return
+        if (browse != null || net != LocalNetwork.Access.Allowed) return
         // No Wi-Fi service (no Wi-Fi chip): no browse, the app stays usable.
         val lock = (applicationContext.getSystemService(WifiManager::class.java) ?: return)
             .createMulticastLock("vetro").apply { setReferenceCounted(false); acquire() }
@@ -137,8 +160,10 @@ class MainActivity : ComponentActivity() {
         pairing = true
     }
 
-    private fun startStream(host: String, port: Int, fingerprint: ByteArray, token: ByteArray?) {
-        if (starting) return
+    /** False (and nothing started) while the local-network permission is missing. */
+    private fun startStream(host: String, port: Int, fingerprint: ByteArray, token: ByteArray?): Boolean {
+        if (net != LocalNetwork.Access.Allowed) return false
+        if (starting) return true
         starting = true
         startActivity(
             Intent(this, StreamActivity::class.java)
@@ -147,6 +172,7 @@ class MainActivity : ComponentActivity() {
                 .putExtra(StreamActivity.EXTRA_FP, PairUri.toHex(fingerprint))
                 .apply { token?.let { putExtra(StreamActivity.EXTRA_TOKEN, PairUri.toHex(it)) } },
         )
+        return true
     }
 
     private fun pair(text: String) {
@@ -156,17 +182,42 @@ class MainActivity : ComponentActivity() {
             return
         }
         // shortcut: only the first address is tried (the engine prints one); try them in turn when it lists several.
-        startStream(uri.addresses.first(), uri.port, uri.fingerprint, uri.token)
+        if (!startStream(uri.addresses.first(), uri.port, uri.fingerprint, uri.token)) {
+            error = "Allow local network access first (see above), then tap Pair again."
+            return
+        }
         // The token is single-use: do not keep it in the field or in the intent that opened the app.
         link = ""
         pairing = false
         setIntent(Intent(intent).setData(null))
     }
 
+    /** Shown instead of a silent failure while the local-network permission is missing. */
+    @Composable
+    private fun NetworkNotice() {
+        if (net == LocalNetwork.Access.Allowed) return
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                "Vetro needs the Local network (Nearby devices) permission to find and reach your PC. " +
+                    "Without it nothing can be found or connected.",
+                color = MaterialTheme.colorScheme.error,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Button(onClick = { askNet.launch(LocalNetwork.PERMISSION) }) { Text("Allow") }
+                TextButton(onClick = {
+                    startActivity(
+                        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)),
+                    )
+                }) { Text("Open app settings") }
+            }
+        }
+    }
+
     @Composable
     private fun HomeScreen() {
         Column(Modifier.safeDrawingPadding().padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("Vetro", style = MaterialTheme.typography.headlineMedium)
+            NetworkNotice()
             if (hosts.isEmpty()) Text("No PC paired yet.")
             for (h in hosts) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -176,7 +227,10 @@ class MainActivity : ComponentActivity() {
                     }
                     Row {
                         TextButton(onClick = { store.remove(h); hosts = store.all() }) { Text("Forget") }
-                        Button(onClick = { startStream(h.address, h.port, h.fingerprint, null) }) { Text("Connect") }
+                        Button(
+                            onClick = { startStream(h.address, h.port, h.fingerprint, null) },
+                            enabled = net == LocalNetwork.Access.Allowed,
+                        ) { Text("Connect") }
                     }
                 }
             }
@@ -215,6 +269,7 @@ class MainActivity : ComponentActivity() {
         LaunchedEffect(Unit) { if (!granted) ask.launch(Manifest.permission.CAMERA) }
         Column(Modifier.safeDrawingPadding().padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("Pair a new PC", style = MaterialTheme.typography.headlineMedium)
+            NetworkNotice()
             if (granted) {
                 QrScanner(this@MainActivity, Modifier.fillMaxWidth().height(280.dp)) { text ->
                     main.post { pair(text) }

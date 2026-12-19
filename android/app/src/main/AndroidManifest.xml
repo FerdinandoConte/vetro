@@ -2,6 +2,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.CAMERA" />
+    <!-- Runtime permission from API 37 for an app targeting 37: without it the LAN (mDNS, the connection to the PC) is blocked. -->
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
     <!-- For the mDNS browse of M1-13: the Wi-Fi chip drops multicast replies unless a MulticastLock is held. -->
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
@@ -31,7 +33,7 @@
         <activity
             android:name=".StreamActivity"
             android:exported="false"
-            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|keyboardHidden|uiMode"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|keyboardHidden|keyboard|navigation|touchscreen|uiMode"
             android:screenOrientation="sensorLandscape" />
     </application>
 </manifest>

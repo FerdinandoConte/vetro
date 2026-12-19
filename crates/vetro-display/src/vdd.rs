@@ -13,6 +13,7 @@
 
 pub use crate::Preset;
 use crate::{Error, Mode, Monitor, Snapshot, VirtualDisplay};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
@@ -725,14 +726,27 @@ fn take_off(active: &Layout) -> Result<(), Error> {
     if requests[0].1.paths.is_empty() {
         return Err(Error::OnlyDisplay);
     }
+    // The refusals of the last attempt, so that a retry every 10 s does not log them again.
+    static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut refused = Vec::new();
     let mut result = Ok(());
     for (what, l, flags) in &requests {
         result = set(Some((&l.paths, &l.modes)), *flags);
         match &result {
             Ok(()) => break,
-            Err(e) => eprintln!("vetro-display: removal refused ({what}): {e}"),
+            Err(e) => refused.push(format!("removal refused ({what}): {e}")),
         }
     }
+    let mut logged = LOGGED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if *logged != refused {
+        for r in &refused {
+            eprintln!("vetro-display: {r}");
+        }
+        *logged = refused;
+    }
+    drop(logged);
     result?;
     settle(|| Ok((!Layout::active()?.has_vdd()).then_some(())))?
         .ok_or_else(|| Error::Os("Windows left the virtual monitor on".into()))

@@ -1,6 +1,6 @@
 # ADR-0018: The HIL performance gate rule
 
-Status: Proposed — decision needed (owner, at M1 approval) · 2026-12-13. On acceptance it amends ADR-0012 (the gate bullet only; the SLOs, the validity rule and the camera method stand) and ARCHITECTURE §4 and §11. ADR-0012 is not edited before then.
+Status: Accepted (owner, 2026-12-19): Option 2 · proposed 2026-12-13. Amends ADR-0012 (the gate bullet only; the SLOs, the validity rule and the camera method stand) and ARCHITECTURE §4 and §11. ADR-0012's status line now says so. ARCHITECTURE §4 and §11 change in the PR that implements the rule (see Consequences).
 
 ## Context
 
@@ -15,16 +15,20 @@ ADR-0012 says HIL runs "gate merges: a p99 regression above 10 % or 1 ms on any 
 7. **Every run needs the owner.** The app does not reconnect to a paired PC without a Pair tap, so unattended nightly runs are not possible yet (issue #25, PR #50 follow-ups). Each extra run costs an owner tap and an idle window (≥ 10 min without input). That limits how many repeat runs a rule can ask for. The baseline is per transport (`usb`, `wifi`), and USB runs also need the tethering adapter on the Private profile (M1-14) and `-Bind <ip>:47800`.
 8. **Telemetry drops can bias the tail, undetected.** The engine's telemetry writer drops records when its channel is full and counts them only in memory (issue #25, PR #65 adversarial review). The count is logged only on a clean stop (`vetro-engine` `lib.rs`, after `wait_idle`), but `run-hil.ps1` kills the engine (`Stop-Engine`), so the count never appears. Drops happen under load, which is when the tail frames happen. So p99 can read low with no sign in the JSONL or the log.
 
-What stays as it is, in every option below:
+What stays as it is, in every option below (and in the accepted one):
 - Only `gpu-bars` runs gate or write the baseline. `scripted` runs report per phase and are `OtherPattern` (PR #65). Still phases change what the stages contain.
 - A run is valid only when every idle-guard check says `bench_ok`. Otherwise it is NOISY: it is never gated and never becomes a baseline (ADR-0012).
 - `null` baseline values never gate. A stage that the baseline has and the run lacks fails.
 
 ## Options
 
+Option 2 was chosen on 2026-12-19. Options 1 and 3 are kept as rejected alternatives.
+
 The 8 stages are the ones in `analyze::STAGES`: capture, encode, send, transport, client_queue, decode, present, total. "Host-only" means capture, encode and send. "Client-only" means client_queue, decode and present. "Clock-aligned" means transport and total. Δ is run p99 − baseline p99, in ms.
 
-### Option 1 — "Whichever is larger" (the minimal fix)
+### Option 1 — "Whichever is larger" (the minimal fix) — rejected
+
+- **Why rejected:** it is a one-line fix, but it keeps the single-run noise, the vsync cliff and the Wi-Fi clock offset, and has no SLO cap. It would still fail on noise and miss sub-ms regressions.
 
 - **Rule:** a stage fails when Δ > max(10 % × baseline p99, 1 ms). The same rule applies to all 8 stages, and only p99 gates.
 - **Samples:** one valid run of 60 s (≈ 7 200 frames at 120 fps). No minimum count, and no repeat.
@@ -34,7 +38,7 @@ The 8 stages are the ones in `analyze::STAGES`: capture, encode, send, transport
 - **Misses:** a sub-ms stage can grow 10× (send 0.1 → 1.0 ms) without failing its own row. Any stage below 10 ms can grow by up to 1 ms. A 40 ms USB total p99 can grow by 4 ms, which is 10 % of the USB p99 SLO.
 - **Code:** one line in `analyze::regressed`, its test, and the gate wording in ARCHITECTURE §4/§11 and `tools/hil/README.md`.
 
-### Option 2 — SLO cap, noise-aware threshold from a five-run baseline, one confirming rerun
+### Option 2 — SLO cap, noise-aware threshold from a five-run baseline, one confirming rerun — CHOSEN (owner, 2026-12-19)
 
 A run fails when either of two checks fails.
 
@@ -111,7 +115,9 @@ A run fails when either of two checks fails.
 - T = max(10 %, F, 2 × S). Examples: `send` at 0.1 ms catches +0.25 ms (3.5×) but not +0.2 ms. A 30 ms USB total catches +3 ms, if S is small.
 - On Wi-Fi, S and F may both be large: a total spread of 5 ms gives T = 10 ms, and a 3 ms min RTT gives F ≈ 6 ms on the clock-aligned stages. A noisy link cannot gate finely. Check A still stops anything that breaks the SLO, and USB, with a small min RTT and few stalls, becomes the sharp gate after M1-14.
 
-### Option 3 — Same-session A/B with a confidence interval
+### Option 3 — Same-session A/B with a confidence interval — rejected for now
+
+- **Why rejected:** the owner's time per hot-path PR doubles (4 Pair taps and two builds) while every run still needs a tap. It becomes the natural next step once the app reconnects by itself and nightly runs need no tap. A later ADR can adopt it then.
 
 - **Rule:** no stored baseline decides the verdict. For each hot-path PR, the main build (A) and the PR build (B) run alternately, A B A B: 4 runs of 120 s in one idle window, with 4 Pair taps and two builds. Each run is cut into 5 s blocks (≈ 600 frames). A block bootstrap (10 000 resamples) estimates the 95 % confidence interval of Δp99 = p99(B) − p99(A) per stage. A stage fails when the interval's lower bound is above max(10 % × p99(A), F), with F as in Option 2. Option 2's SLO cap can be added unchanged.
 - **Samples:** Option 2's completeness ratios, per build.
@@ -121,9 +127,9 @@ A run fails when either of two checks fails.
 - **Misses:** it detects Δ above the margin once the interval is narrow. On Wi-Fi the margin F is again large.
 - **Code:** the most work. The driver needs a worktree build of main and A/B orchestration. `vetro-hil` needs multi-run input, block bootstrap and a new report. The owner's time per hot-path PR doubles, until unattended runs exist.
 
-## Recommendation (the decision, if accepted)
+## Decision
 
-**Option 2.**
+**Option 2**, accepted by the owner on 2026-12-19. Why:
 - It removes the ambiguity.
 - The SLO cap keeps any baseline, or any ratchet of baselines, from hiding a regression past the SLO.
 - Its floors come from what the system can resolve: the worst-case clock error, and sub-ms changes that no user sees against a 20 ms SLO.
@@ -137,13 +143,11 @@ Its costs:
 - Wi-Fi gates coarsely;
 - baselines cost 5 taps per transport.
 
-Option 1 is a one-line fix, but it keeps the single-run noise, the vsync cliff and the Wi-Fi clock offset, and it has no SLO cap. It would still fail on noise and miss sub-ms regressions.
-
-Option 3 is the most rigorous about drift. It is the natural next step once the app reconnects by itself and nightly runs need no tap: then A/B costs no owner time. A later ADR can adopt it then.
+Option 3 is the most rigorous about drift. Once the app reconnects by itself and nightly runs need no tap, A/B costs no owner time, and a later ADR can adopt it.
 
 ## Consequences
 
-If Option 2 is accepted:
+With Option 2 accepted:
 - **Precondition, `vetro-engine` (core-engineer, telemetry format change):** a periodic drop-counter line in the JSONL, read by `vetro-hil`. Until it exists there is no baseline and no gate (issue #25).
 - **`tools/hil/src/analyze.rs`:**
   - `regressed` takes the baseline stage (median p99, spread), the run's `Pct` and the floor.
@@ -175,7 +179,7 @@ If Option 2 is accepted:
   - ARCHITECTURE §4 (last sentence) and §11 (the Gate bullet, and the clock bound now worded as an approximation);
   - `tools/hil/README.md` (Gate, exit codes, baseline schema);
   - `docs/it/GUIDA.md` §9: five taps for a baseline, one rerun after a first failure, Wi-Fi only until M1-14;
-  - ADR-0012's status line: "Gate rule amended by ADR-0018";
+  - ADR-0012's status line: "Gate rule amended by ADR-0018" (done with the acceptance);
   - the M1 status row (by the lead).
 - **Owner cost:**
   - one five-run baseline session per gated transport per milestone: about 5 × (2 min + reconnect) after the idle wait; in M1, Wi-Fi only;
@@ -183,26 +187,25 @@ If Option 2 is accepted:
   - one extra run only after a first failure.
 - **Not changed:** the validity rule, the gpu-bars-only gate, the SLOs and the camera G2G method of ADR-0012.
 
-If Option 1 is accepted: only the `regressed` line, its test and the gate wording change. If Option 3 is accepted: the code list above, plus the A/B driver and the bootstrap, and the GUIDA explains the 4-run session for each hot-path PR.
-
 ## Open questions
 
-1. Which option (owner, at M1 approval)?
-2. The 0.25 ms floor and the 98 % completeness ratio are judgement calls. The lead proposes to check them against the first baseline. If they are clearly wrong, they are fixed in the PR that merges that baseline, with this ADR updated before acceptance.
-3. If the first Wi-Fi baseline shows a total-p99 spread above 20 %, should Wi-Fi check B be report-only, keeping only the SLO cap on Wi-Fi, with USB as the only fine gate after M1-14?
+Settled: which option. The owner chose Option 2 on 2026-12-19. Option 2 does not settle the two below, so they stay open:
+
+1. The 0.25 ms floor and the 98 % completeness ratio are judgement calls. The lead proposes to check them against the first baseline. If they are clearly wrong, they are fixed in the PR that merges that baseline, with this ADR updated in the same PR.
+2. If the first Wi-Fi baseline shows a total-p99 spread above 20 %, should Wi-Fi check B be report-only, keeping only the SLO cap on Wi-Fi, with USB as the only fine gate after M1-14?
 
 ## Alternatives
 
-Options 1 and 3 above. Also considered and dropped:
+Options 1 and 3 above (rejected, reasons in their sections). Also considered and dropped:
 - Three baseline runs at 3 × S or 4 × S: two fewer taps, but more false blocks (4.2 % and 2.4 % of runs in the table) and a coarser limit (5.1 σ and 6.8 σ, against 4.7 σ).
 - Gating on `total` only and reporting the other stages: one comparison instead of 8, but a regression in a small stage disappears inside total's noise, and the gate no longer says where the cost went.
 - Gating on p95 instead of p99: steadier, but the SLOs are p99, and a gate that does not watch the tail misses stalls.
 
 ## Per il proprietario
 
-Oggi il controllo delle prestazioni dice "fallisce se una fase peggiora più del 10 % o di 1 ms". Il programma guarda il tempo che 99 immagini su 100 non superano, e legge la regola nel modo più severo: le fasi piccolissime (0,1 ms) falliscono per 10 microsecondi di rumore. Inoltre una sola prova da un minuto è troppo ballerina: basta un piccolo blocco del Wi-Fi in più o in meno.
+Fino a oggi il controllo delle prestazioni dice "fallisce se una fase peggiora più del 10 % o di 1 ms". Il programma guarda il tempo che 99 immagini su 100 non superano, e legge la regola nel modo più severo: le fasi piccolissime (0,1 ms) falliscono per 10 microsecondi di rumore. Inoltre una sola prova da un minuto è troppo ballerina: basta un piccolo blocco del Wi-Fi in più o in meno.
 
-Le scelte sono tre:
+Le scelte erano tre:
 1. Correggere solo la frase ("vale il più grande dei due"): costa poco, ma resta rumorosa.
 2. Fissare un limite che non si supera mai (i tempi promessi: 40 ms via cavo, 80 ms via Wi-Fi). Poi misurare la base di confronto con 5 prove di fila, così il programma vede quanto "balla" ogni fase, e ripetere una volta la prova prima di dire che qualcosa è peggiorato.
 3. A ogni modifica mettere a confronto la versione vecchia e quella nuova, alternandole: 4 prove e 4 tocchi su "Pair" ogni volta.
@@ -214,4 +217,6 @@ Con la 2, secondo il calcolo, circa una prova su 22 va ripetuta (in pratica un p
 
 La 3 diventerà conveniente quando il tablet si ricollegherà da solo.
 
-**Domanda:** scegli l'opzione 2 (limite fisso 40/80 ms, base di confronto da 5 prove, una ripetizione prima di dichiarare un peggioramento)? **Risposta consigliata: sì, opzione 2.**
+**Decisione presa (19 dicembre 2026):** hai scelto l'opzione 2. D'ora in poi vale questa regola: limite fisso 40/80 ms, base di confronto da 5 prove, una ripetizione prima di dichiarare un peggioramento. Le opzioni 1 e 3 restano scritte qui sopra come alternative scartate (la 3 si potrà riprendere quando il tablet si ricollegherà da solo).
+
+**Cosa resta da fare, e non tocca a te adesso:** prima di misurare la base di confronto serve il contatore dei dati persi nel file delle misure (lo scrive un agente). Ti chiederò i 5 tocchi su "Pair" quando sarà il momento, con il Wi-Fi di casa.

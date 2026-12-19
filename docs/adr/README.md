@@ -21,5 +21,5 @@ One file per decision. Format: Status · Context · Decision · Consequences · 
 | [0015](0015-development-process.md) | Local Claude Code agents with quality gates and an ask-first autopilot |
 | [0016](0016-aoa-on-windows.md) | AOA on Windows needs a one-time driver install; M2 AOA conditional on a pre-spike (Proposed) |
 | [0017](0017-vdd-bundled-not-installed.md) | The installer bundles VDD but does not install the driver (amends 0003) |
-| [0018](0018-hil-gate-rule.md) | HIL gate rule: three options, recommended SLO cap plus a noise-aware threshold from a five-run baseline (Proposed, amends 0012 on acceptance) |
+| [0018](0018-hil-gate-rule.md) | HIL gate rule: SLO cap plus a noise-aware threshold from a five-run baseline and one confirming rerun (amends 0012) |
 | [0020](0020-own-minimal-ffmpeg-build.md) | Own minimal, reproducible LGPL FFmpeg build in CI, full linked closure in the notices (refines 0005, 0014) |

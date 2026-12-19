@@ -1,6 +1,6 @@
 # ADR-0018: The HIL performance gate rule
 
-Status: Accepted (owner, 2026-12-19): Option 2 · proposed 2026-12-13. Amends ADR-0012 (the gate bullet only; the SLOs, the validity rule and the camera method stand) and ARCHITECTURE §4 and §11. ADR-0012's status line now says so. ARCHITECTURE §4 and §11 change in the PR that implements the rule (see Consequences).
+Status: Accepted · 2026-12-19 (owner: Option 2; proposed 2026-12-13) · Amends ADR-0012 (the gate bullet only; the SLOs, the validity rule and the camera method stand) and ARCHITECTURE §4 and §11. ADR-0012's status line says so. ARCHITECTURE §4 and §11 change in the PR that implements the rule (see Consequences).
 
 ## Context
 
@@ -145,6 +145,8 @@ Its costs:
 
 Option 3 is the most rigorous about drift. Once the app reconnects by itself and nightly runs need no tap, A/B costs no owner time, and a later ADR can adopt it.
 
+**Provisional values.** The 0.25 ms floor and the 98 % completeness ratio are judgement calls and stay provisional until the first baseline exists. They can be recalibrated once, in the PR that merges that first baseline: the recalibration is recorded as an amendment line in this ADR's Status, with the owner's sign-off in that PR. Any other change to the rule, or a second change to these two values, needs an amending ADR.
+
 ## Consequences
 
 With Option 2 accepted:
@@ -189,10 +191,9 @@ With Option 2 accepted:
 
 ## Open questions
 
-Settled: which option. The owner chose Option 2 on 2026-12-19. Option 2 does not settle the two below, so they stay open:
+Settled: which option (the owner chose Option 2 on 2026-12-19), and the handling of the 0.25 ms floor and the 98 % ratio (provisional, see Decision). One question stays open:
 
-1. The 0.25 ms floor and the 98 % completeness ratio are judgement calls. The lead proposes to check them against the first baseline. If they are clearly wrong, they are fixed in the PR that merges that baseline, with this ADR updated in the same PR.
-2. If the first Wi-Fi baseline shows a total-p99 spread above 20 %, should Wi-Fi check B be report-only, keeping only the SLO cap on Wi-Fi, with USB as the only fine gate after M1-14?
+1. If the first Wi-Fi baseline shows a total-p99 spread above 20 %, should Wi-Fi check B be report-only, keeping only the SLO cap on Wi-Fi, with USB as the only fine gate after M1-14? The owner decides this, through an amending ADR. Consequence to weigh: USB does not gate until M1-14, so if Wi-Fi check B became report-only during M1, M1 would have no relative gate at all, only the SLO cap.
 
 ## Alternatives
 
@@ -217,6 +218,6 @@ Con la 2, secondo il calcolo, circa una prova su 22 va ripetuta (in pratica un p
 
 La 3 diventerà conveniente quando il tablet si ricollegherà da solo.
 
-**Decisione presa (19 dicembre 2026):** hai scelto l'opzione 2. D'ora in poi vale questa regola: limite fisso 40/80 ms, base di confronto da 5 prove, una ripetizione prima di dichiarare un peggioramento. Le opzioni 1 e 3 restano scritte qui sopra come alternative scartate (la 3 si potrà riprendere quando il tablet si ricollegherà da solo).
+**Decisione presa (19 dicembre 2026):** hai scelto l'opzione 2. Questa regola varrà quando sarà pronta nel programma (oggi il programma usa ancora la regola vecchia). La regola: limiti fissi sul totale, 40/80 ms nel caso peggiore su 100 e 20/30 ms nel valore mediano (via cavo/via Wi-Fi), base di confronto da 5 prove, una ripetizione prima di dichiarare un peggioramento. Le opzioni 1 e 3 restano scritte qui sopra come alternative scartate (la 3 si potrà riprendere quando il tablet si ricollegherà da solo).
 
 **Cosa resta da fare, e non tocca a te adesso:** prima di misurare la base di confronto serve il contatore dei dati persi nel file delle misure (lo scrive un agente). Ti chiederò i 5 tocchi su "Pair" quando sarà il momento, con il Wi-Fi di casa.

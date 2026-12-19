@@ -1,6 +1,7 @@
 package dev.vetro.app
 
 import android.app.Activity
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.os.Build
@@ -20,6 +21,7 @@ import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.TextView
+import android.widget.Toast
 import kotlin.math.roundToInt
 
 /**
@@ -75,6 +77,12 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Restored from Recents after the permission was revoked: MainActivity's gate was not passed.
+        if (LocalNetwork.access(Build.VERSION.SDK_INT, checkSelfPermission(LocalNetwork.PERMISSION) == PackageManager.PERMISSION_GRANTED, false) != LocalNetwork.Access.Allowed) {
+            Toast.makeText(this, "Allow local network access in the Vetro app, then connect again.", Toast.LENGTH_LONG).show()
+            finish()
+            return
+        }
         val fp = PairUri.hex(intent.getStringExtra(EXTRA_FP), 32)
         val addr = intent.getStringExtra(EXTRA_HOST)
         val port = intent.getIntExtra(EXTRA_PORT, 0)

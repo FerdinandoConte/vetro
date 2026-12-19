@@ -11,6 +11,7 @@ object VetroCore {
     const val STATE_FAILED = 4
     const val STATE_HOST_ERROR = 5
     const val STATE_RECONNECTING = 6
+    const val STATE_STALLED = 7
 
     init {
         System.loadLibrary("vetro_client")
@@ -35,7 +36,7 @@ object VetroCore {
 
     @JvmStatic external fun nativePaired(handle: Long): Boolean
 
-    /** Once per handle, before the surface is destroyed. */
+    /** Once per handle, before the surface is destroyed. Returns within about 500 ms. */
     @JvmStatic external fun nativeStop(handle: Long)
 
     // mDNS browse (ARCHITECTURE section 6.2, JNI browse). Hold the WifiManager.MulticastLock

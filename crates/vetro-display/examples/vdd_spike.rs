@@ -145,13 +145,7 @@ mod spike {
     fn validate() -> Res<()> {
         let _lock = lock()?;
         status()?;
-        println!("would Windows accept (nothing is changed):");
-        for (what, r) in Layout::active()?.validate() {
-            println!(
-                "  {what}: {}",
-                r.map_or_else(|e| e.to_string(), |()| "yes".into())
-            );
-        }
+        print_validate(&Layout::active()?);
         Ok(())
     }
 
@@ -324,28 +318,39 @@ mod spike {
 
     /// Microsoft does not say whether a change that is not saved alters what Windows would go
     /// back to after a restart: report it after each kind of change.
-    fn report_saved(after: &str, saved: &Layout) -> Res<bool> {
+    fn report_saved(after: &str, saved: &Layout) -> Res<()> {
         let now = Layout::saved()?;
-        let same = now.same(saved);
-        if same {
+        if now.same(saved) {
             println!("saved by Windows after {after}: unchanged");
         } else {
-            print(&format!("SAVED BY WINDOWS AFTER {after}: CHANGED"), &now);
+            print(&format!("saved by Windows after {after}: changed"), &now);
         }
-        Ok(same)
+        Ok(())
     }
 
     /// What the engine's recovery after a kill relies on: the layout it notes right after a create
-    /// is the one the next start reads, and Windows does not save it as the owner's.
-    fn engine_checks(noted: &str, later: &str, saved_kept: bool) -> Result<(), &'static str> {
-        if noted == later && saved_kept {
+    /// is the one the next start reads. That Windows notes the extended layout while the monitor
+    /// is on is expected (ADR-0021); that it notes the starting one again at the end is checked by
+    /// the main process.
+    fn engine_checks(noted: &str, later: &str) -> Result<(), &'static str> {
+        if noted == later {
             return Ok(());
         }
         Err(
             "DO NOT RUN THE ENGINE WITH THE VIRTUAL MONITOR YET (use --no-vdd): after a kill it \
-             could not put the screens back. Reason: the layout text or the layout saved by \
-             Windows changed after the create, see above",
+             could not put the screens back. Reason: the layout text changed after the create, \
+             see above",
         )
+    }
+
+    fn print_validate(layout: &Layout) {
+        println!("would Windows accept (nothing is changed):");
+        for (what, r) in layout.validate() {
+            println!(
+                "  {what}: {}",
+                r.map_or_else(|e| e.to_string(), |()| "yes".into())
+            );
+        }
     }
 
     fn once(start: &Layout) -> Res<()> {
@@ -360,10 +365,13 @@ mod spike {
         let later = Vdd::detect()?.state()?;
         println!("layout text right after the create: {}", noted.layout);
         println!("layout text 5 s later:              {}", later.layout);
-        print("with the virtual monitor", &Layout::active()?);
-        let saved_kept = report_saved("create", &saved)?;
+        let on = Layout::active()?;
+        print("with the virtual monitor", &on);
+        // What the removal below will ask for, while there is something to remove.
+        print_validate(&on);
+        report_saved("create", &saved)?;
         // Said now, in case a later step fails; returned only after the restore.
-        let checks = engine_checks(&noted.layout, &later.layout, saved_kept);
+        let checks = engine_checks(&noted.layout, &later.layout);
         println!("{}", checks.err().unwrap_or("engine checks passed"));
         take_off()?;
         print("without it", &Layout::active()?);
@@ -432,6 +440,11 @@ mod spike {
         print("layout while measuring", &Layout::active()?);
         frame_rate("@120, the laptop panel is primary", &m)?;
         let m = timed("switch 120 -> 60", || vdd.create(mode(60)))?;
+        // Only an exact layout, no preset: does Windows note that too (ADR-0021)?
+        print(
+            "saved by Windows after the switch to 60 Hz (was 120 Hz)",
+            &Layout::saved()?,
+        );
         frame_rate("@60, the laptop panel is primary", &m)?;
         let last = modes_from(start)?;
         if last != first {
@@ -628,12 +641,10 @@ mod spike {
         use std::path::Path;
 
         #[test]
-        fn either_engine_check_stops_the_engine() {
-            assert_eq!(engine_checks("a", "a", true), Ok(()));
-            for (later, saved_kept) in [("b", true), ("a", false)] {
-                let e = engine_checks("a", later, saved_kept).unwrap_err();
-                assert!(e.starts_with("DO NOT RUN THE ENGINE"));
-            }
+        fn a_layout_text_that_changes_stops_the_engine() {
+            assert_eq!(engine_checks("a", "a"), Ok(()));
+            let e = engine_checks("a", "b").unwrap_err();
+            assert!(e.starts_with("DO NOT RUN THE ENGINE"));
         }
 
         const NAME: &str = "spike::tests::a_killed_parent_leaves_a_child_that_cleans_up";

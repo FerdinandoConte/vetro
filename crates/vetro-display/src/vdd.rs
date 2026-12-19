@@ -6,9 +6,10 @@
 //! host process. So the monitor stays plugged in, and "create" and "remove" put it on the
 //! desktop and take it off, as Win+P does. No administrator rights, pipe or settings file.
 //!
-//! Nothing here uses `SDC_SAVE_TO_DATABASE`: Windows remembers a mode per monitor for each
-//! combination of screens, and those belong to the owner. A layout saved while the virtual
-//! monitor duplicates the panel would make the duplicate's mode the panel's own.
+//! Nothing here uses `SDC_SAVE_TO_DATABASE`: the modes Windows keeps for the owner's monitors are
+//! theirs, and a layout saved while the virtual monitor duplicates the panel would make the
+//! duplicate's mode the panel's own. Windows still notes the kind of layout (Win+P) by itself
+//! (ADR-0021), so going back sets the kind first and then the exact layout.
 
 pub use crate::Preset;
 use crate::{Error, Mode, Monitor, Snapshot, VirtualDisplay};
@@ -259,7 +260,7 @@ impl Layout {
         Err(Error::Os("the display layout keeps changing".into()))
     }
 
-    /// Makes this the active layout. Windows does not remember it (module docs).
+    /// Makes this the active layout, without asking Windows to save it (module docs).
     pub fn apply(&self) -> Result<(), Error> {
         set(
             Some((&self.paths, &self.modes)),
@@ -275,32 +276,45 @@ impl Layout {
     /// Asks Windows whether it would take this layout and the other changes Vetro makes from
     /// here. Changes nothing.
     pub fn validate(&self) -> Vec<(&'static str, Result<(), Error>)> {
-        let all = Some((&self.paths[..], &self.modes[..]));
-        let [(others, remembered), (others_reset, chosen)] = self.off_requests(is_vdd);
         let supplied = SDC_USE_SUPPLIED_DISPLAY_CONFIG;
-        [
-            ("this layout, exactly", all, supplied),
+        let off = self.off_requests(is_vdd);
+        // The fallback of the first live run, which Windows refused with error 87: kept to find
+        // out whether the zero refresh rate was the reason.
+        let mut zeroed = off[1].1.clone();
+        for p in &mut zeroed.paths {
+            p.targetInfo.refreshRate = DISPLAYCONFIG_RATIONAL::default();
+        }
+        let mut all = vec![
+            ("this layout, exactly", self, supplied),
             (
                 "this layout, changes allowed",
-                all,
+                self,
                 supplied | SDC_ALLOW_CHANGES,
             ),
-            (
-                "without the virtual monitor",
-                Some((&others[..], &[][..])),
-                remembered,
-            ),
-            (
-                "without it, modes chosen by Windows",
-                Some((&others_reset[..], &[][..])),
-                chosen,
-            ),
-            ("extend", None, Preset::Extend.flag()),
-            ("duplicate", None, Preset::Duplicate.flag()),
-            ("PC screen only", None, Preset::PanelOnly.flag()),
-        ]
-        .map(|(what, layout, flags)| (what, config(layout, SDC_VALIDATE | flags)))
-        .into()
+        ];
+        all.extend(off.iter().map(|(what, l, flags)| (*what, l, *flags)));
+        all.push((
+            "test only: without it, refresh rate 0 (the old fallback)",
+            &zeroed,
+            off[1].2,
+        ));
+        let mut out: Vec<_> = all
+            .into_iter()
+            .map(|(what, l, flags)| {
+                (
+                    what,
+                    config(Some((&l.paths, &l.modes)), SDC_VALIDATE | flags),
+                )
+            })
+            .collect();
+        for (what, p) in [
+            ("extend", Preset::Extend),
+            ("duplicate", Preset::Duplicate),
+            ("PC screen only", Preset::PanelOnly),
+        ] {
+            out.push((what, config(None, SDC_VALIDATE | p.flag())));
+        }
+        out
     }
 
     /// The Win+P choice closest to this layout.
@@ -441,24 +455,31 @@ impl Layout {
         paths
     }
 
-    /// The two ways to take the virtual monitor off, in the order to try them: the modes Windows
-    /// remembers for the other monitors, or, if it has never shown them on their own, the best
-    /// modes it finds.
+    /// The ways to take the virtual monitor off, in the order to try them. Only
+    /// `SDC_TOPOLOGY_SUPPLIED` takes the modes Windows keeps for the other monitors, and it fails
+    /// if Windows has never shown them on their own. Then, as Microsoft's documentation advises,
+    /// the same paths with `SDC_USE_SUPPLIED_DISPLAY_CONFIG`, for which Windows picks the best
+    /// modes; last, the other monitors as they are now.
     fn off_requests(
         &self,
         is_vdd: impl Fn(&DISPLAYCONFIG_PATH_INFO) -> bool,
-    ) -> [(Vec<DISPLAYCONFIG_PATH_INFO>, SET_DISPLAY_CONFIG_FLAGS); 2] {
-        let remembered = self.others_unset(is_vdd);
-        let mut chosen = remembered.clone();
-        for p in &mut chosen {
-            p.targetInfo.refreshRate = DISPLAYCONFIG_RATIONAL::default();
-        }
+    ) -> [(&'static str, Self, SET_DISPLAY_CONFIG_FLAGS); 3] {
+        let paths = self.others_unset(&is_vdd);
+        let modes = Vec::new();
+        let unset = Self { paths, modes };
+        let supplied = SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES;
         [
             (
-                remembered,
+                "without the virtual monitor, modes Windows keeps",
+                unset.clone(),
                 SDC_TOPOLOGY_SUPPLIED | SDC_ALLOW_PATH_ORDER_CHANGES,
             ),
-            (chosen, SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES),
+            ("without it, modes Windows picks", unset, supplied),
+            (
+                "without it, the others' modes now",
+                self.keep(|p| !is_vdd(p)),
+                supplied,
+            ),
         ]
     }
 
@@ -711,13 +732,18 @@ fn attach(before: &Layout, device: &Device, mode: Mode) -> Result<(), Error> {
 
 /// Takes the virtual monitor off the desktop; the others get the modes Windows remembers.
 fn take_off(active: &Layout) -> Result<(), Error> {
-    let [(remembered, flags), (chosen, chosen_flags)] = active.off_requests(is_vdd);
-    if remembered.is_empty() {
+    let requests = active.off_requests(is_vdd);
+    if requests[0].1.paths.is_empty() {
         return Err(Error::OnlyDisplay);
     }
-    if set(Some((&remembered, &[])), flags).is_err() {
-        set(Some((&chosen, &[])), chosen_flags)?;
+    let mut result = Ok(());
+    for (_, l, flags) in &requests {
+        result = set(Some((&l.paths, &l.modes)), *flags);
+        if result.is_ok() {
+            break;
+        }
     }
+    result?;
     settle(|| Ok((!Layout::active()?.has_vdd()).then_some(())))?
         .ok_or_else(|| Error::Os("Windows left the virtual monitor on".into()))
 }
@@ -763,6 +789,15 @@ fn put_back_on(
     is_vdd: impl Fn(&DISPLAYCONFIG_PATH_INFO) -> bool,
 ) -> Result<bool, Error> {
     let mut last = Error::Os("Windows applied another layout".into());
+    // Windows notes the kind of layout (Win+P) only from a preset or a removal, not from an
+    // exact layout: set the kind first, so that it keeps the owner's after a restart.
+    let preset = found.preset_with(&is_vdd);
+    if let Ok(now) = d.active()
+        && now.preset_with(&is_vdd) != preset
+        && to_kind(d, &now, preset, &is_vdd).is_ok()
+    {
+        d.pause();
+    }
     for i in 0..3 {
         if i > 0 {
             d.pause();
@@ -775,14 +810,7 @@ fn put_back_on(
     }
     // A duplicate's path may not exist while the desktop is extended. Let Windows make the same
     // kind of layout, then ask for the exact one again.
-    let preset = found.preset_with(&is_vdd);
-    let close = match preset {
-        Preset::PanelOnly => d.active().and_then(|now| match now.find(&is_vdd) {
-            Some(_) => d.take_off(&now),
-            None => Ok(()),
-        }),
-        p => d.preset(p),
-    };
+    let close = d.active().and_then(|now| to_kind(d, &now, preset, &is_vdd));
     if close.is_err() {
         // The last resort, so that the owner has a screen: Win+P, "PC screen only".
         return d
@@ -842,6 +870,21 @@ fn duplicate(d: &mut impl Desktop, is_vdd: impl Fn(&DISPLAYCONFIG_PATH_INFO) -> 
     d.pause();
     d.active()
         .is_ok_and(|now| now.preset_with(is_vdd) == Preset::Duplicate)
+}
+
+/// Makes the desktop `preset`'s kind of layout; "PC screen only" as a removal of the virtual
+/// monitor, because the Win+P preset could also drop a screen of the owner's.
+fn to_kind(
+    d: &mut impl Desktop,
+    now: &Layout,
+    preset: Preset,
+    is_vdd: impl Fn(&DISPLAYCONFIG_PATH_INFO) -> bool,
+) -> Result<(), Error> {
+    match preset {
+        Preset::PanelOnly if now.find(is_vdd).is_some() => d.take_off(now),
+        Preset::PanelOnly => Ok(()),
+        p => d.preset(p),
+    }
 }
 
 /// Logs what a change did to the owner's monitors; nothing when they are as before.
@@ -989,6 +1032,24 @@ mod tests {
     }
 
     const PANEL: (u32, u32, i32, i32, u32, u32) = (1, 0, 0, 0, 1920, 1080);
+
+    #[test]
+    fn the_removal_is_tried_three_ways_without_the_virtual_monitor() {
+        let mut ext = layout(&[PANEL, (VDD, 4, 1920, 0, 2960, 1848)]);
+        let hz = DISPLAYCONFIG_RATIONAL {
+            Numerator: 59_990,
+            Denominator: 1000,
+        };
+        ext.paths[0].targetInfo.refreshRate = hz;
+        let [(_, first, _), (_, second, _), (_, third, _)] = ext.off_requests(vdd);
+        for l in [&first, &second] {
+            assert_eq!(l.paths.len(), 1);
+            assert!(l.modes.is_empty() && source_idx(&l.paths[0]) == NO_MODE);
+            let r = l.paths[0].targetInfo.refreshRate;
+            assert_eq!((r.Numerator, r.Denominator), (59_990, 1000), "never 0/0");
+        }
+        assert_eq!(monitors(&third), [PANEL], "the panel as it is now");
+    }
 
     #[test]
     fn removing_an_extended_monitor_keeps_the_others_as_they_were() {
@@ -1175,7 +1236,8 @@ mod tests {
         // In the process that saw it: exactly.
         let mut d = fake(&ext);
         remove(&mut d, &known(&dup)).unwrap();
-        assert!(d.now.same(&dup) && d.presets.is_empty());
+        assert!(d.now.same(&dup));
+        assert_eq!(d.presets, [Preset::Duplicate], "the kind first");
 
         // In the next one: the same kind of layout.
         let crashed = |p| Snapshot::new(p, "");
@@ -1252,10 +1314,25 @@ mod tests {
         d.refuse_apply = true;
         d.refuse = vec![Preset::Duplicate];
         assert_eq!(put_back_on(&mut d, &dup, vdd), Ok(false));
-        assert_eq!(d.presets, [Preset::Duplicate, Preset::PanelOnly]);
+        assert_eq!(
+            d.presets,
+            [Preset::Duplicate, Preset::Duplicate, Preset::PanelOnly]
+        );
 
         d.refuse.push(Preset::PanelOnly);
         assert!(put_back_on(&mut d, &dup, vdd).is_err(), "nothing worked");
+    }
+
+    #[test]
+    fn putting_back_sets_the_kind_of_layout_first() {
+        let dup = layout(&[PANEL, (VDD, 0, 0, 0, 1920, 1080)]);
+        let ext = layout(&[PANEL, (VDD, 4, 1920, 0, 2960, 1848)]);
+        let mut d = fake(&ext);
+        assert_eq!(put_back_on(&mut d, &dup, vdd), Ok(true));
+        assert_eq!(d.presets, [Preset::Duplicate], "then the exact layout");
+        assert!(d.now.same(&dup));
+        assert_eq!(put_back_on(&mut d, &dup, vdd), Ok(true));
+        assert_eq!(d.presets.len(), 1, "nothing to set when the kind is right");
     }
 
     #[test]

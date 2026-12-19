@@ -6,7 +6,7 @@ package dev.vetro.app
  * permission already covers the LAN, so nothing is asked.
  */
 object LocalNetwork {
-    /** A string, not `Manifest.permission.ACCESS_LOCAL_NETWORK`: the app's minSdk is 30. */
+    /** Same value as `Manifest.permission.ACCESS_LOCAL_NETWORK` (compileSdk 37 inlines it; the literal keeps this file free of Android types). */
     const val PERMISSION = "android.permission.ACCESS_LOCAL_NETWORK"
     private const val FIRST_API = 37
 
@@ -21,4 +21,10 @@ object LocalNetwork {
         refused -> Access.Denied
         else -> Access.Ask
     }
+
+    /**
+     * Ask when the screen first opens, not when it is recreated (rotation): a recreated screen would
+     * ask again after a refusal, or turn a dialog still open into an empty, fake refusal.
+     */
+    fun askAtStart(access: Access, restored: Boolean) = access == Access.Ask && !restored
 }

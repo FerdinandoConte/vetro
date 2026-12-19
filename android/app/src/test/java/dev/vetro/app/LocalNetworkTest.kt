@@ -15,6 +15,13 @@ class LocalNetworkTest {
         assertEquals(Access.Denied, LocalNetwork.access(37, granted = false, refused = true))
     }
 
+    @Test fun asksOnlyOnAFreshStart() {
+        assertEquals(true, LocalNetwork.askAtStart(Access.Ask, restored = false))
+        assertEquals(false, LocalNetwork.askAtStart(Access.Ask, restored = true))
+        assertEquals(false, LocalNetwork.askAtStart(Access.Denied, restored = false))
+        assertEquals(false, LocalNetwork.askAtStart(Access.Allowed, restored = false))
+    }
+
     @Test fun grantedWinsEvenAfterARefusal() {
         // Granted later in the app settings.
         assertEquals(Access.Allowed, LocalNetwork.access(37, granted = true, refused = true))

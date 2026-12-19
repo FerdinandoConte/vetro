@@ -38,11 +38,18 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 
 /** Home (paired PCs) and the pairing screen (QR scan, or the pairing link typed or pasted). */
 class MainActivity : ComponentActivity() {
+    private companion object {
+        const val STATE_NET_REFUSED = "net_refused"
+    }
+
     private val main = Handler(Looper.getMainLooper())
     private lateinit var store: HostStore
     private var hosts by mutableStateOf(emptyList<PairedHost>())
@@ -58,10 +65,10 @@ class MainActivity : ComponentActivity() {
     // Android 17 local-network permission: nothing touches the LAN (browse, connect, pair) unless net is Allowed.
     private var net by mutableStateOf(LocalNetwork.Access.Allowed)
     private var netRefused = false
+    private var netCanAsk by mutableStateOf(true) // false after a permanent refusal: only the app settings can grant
     private val askNet = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         netRefused = !granted
-        refreshNet()
-        startBrowse()
+        refreshNet() // onResume follows and starts the browse: starting it here, possibly paused, could leak its lock and thread
     }
 
     private fun refreshNet() {
@@ -70,14 +77,21 @@ class MainActivity : ComponentActivity() {
             ContextCompat.checkSelfPermission(this, LocalNetwork.PERMISSION) == PackageManager.PERMISSION_GRANTED,
             netRefused,
         )
+        netCanAsk = !netRefused || shouldShowRequestPermissionRationale(LocalNetwork.PERMISSION)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(STATE_NET_REFUSED, netRefused)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         store = HostStore(this)
         takeLink(intent)
+        netRefused = savedInstanceState?.getBoolean(STATE_NET_REFUSED) ?: false
         refreshNet()
-        if (net == LocalNetwork.Access.Ask) askNet.launch(LocalNetwork.PERMISSION)
+        if (LocalNetwork.askAtStart(net, restored = savedInstanceState != null)) askNet.launch(LocalNetwork.PERMISSION)
         setContent {
             MaterialTheme(colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()) {
                 Surface(Modifier.fillMaxSize()) {
@@ -196,14 +210,15 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun NetworkNotice() {
         if (net == LocalNetwork.Access.Allowed) return
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(Modifier.semantics { liveRegion = LiveRegionMode.Polite }, verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(
                 "Vetro needs the Local network (Nearby devices) permission to find and reach your PC. " +
-                    "Without it nothing can be found or connected.",
+                    "Without it nothing can be found or connected." +
+                    if (netCanAsk) "" else " Android will not ask again: turn it on in the app settings.",
                 color = MaterialTheme.colorScheme.error,
             )
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Button(onClick = { askNet.launch(LocalNetwork.PERMISSION) }) { Text("Allow") }
+                if (netCanAsk) Button(onClick = { askNet.launch(LocalNetwork.PERMISSION) }) { Text("Allow local network") }
                 TextButton(onClick = {
                     startActivity(
                         Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)),
@@ -250,7 +265,10 @@ class MainActivity : ComponentActivity() {
                         )
                     }
                     if (known != null) {
-                        Button(onClick = { startStream(known.address, known.port, known.fingerprint, null) }) { Text("Connect") }
+                        Button(
+                            onClick = { startStream(known.address, known.port, known.fingerprint, null) },
+                            enabled = net == LocalNetwork.Access.Allowed,
+                        ) { Text("Connect") }
                     }
                 }
             }
@@ -266,7 +284,8 @@ class MainActivity : ComponentActivity() {
             )
         }
         val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted = it }
-        LaunchedEffect(Unit) { if (!granted) ask.launch(Manifest.permission.CAMERA) }
+        // One system dialog at a time: the camera waits for the local-network question.
+        LaunchedEffect(net) { if (!granted && net != LocalNetwork.Access.Ask) ask.launch(Manifest.permission.CAMERA) }
         Column(Modifier.safeDrawingPadding().padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("Pair a new PC", style = MaterialTheme.typography.headlineMedium)
             NetworkNotice()

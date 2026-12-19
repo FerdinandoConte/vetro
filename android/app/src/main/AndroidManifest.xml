@@ -31,7 +31,7 @@
         <activity
             android:name=".StreamActivity"
             android:exported="false"
-            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|keyboardHidden|uiMode"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|keyboardHidden|keyboard|navigation|touchscreen|uiMode"
             android:screenOrientation="sensorLandscape" />
     </application>
 </manifest>

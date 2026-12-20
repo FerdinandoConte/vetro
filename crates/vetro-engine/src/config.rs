@@ -25,9 +25,11 @@ usage: vetro-engine [--no-vdd] [--test-pattern moving-bars|gpu-bars|scripted]
                     [--pipe <name>]
 
   --no-vdd                  no virtual monitor. Without it each session gets one in the tablet's
-                            mode (Windows, needs the Virtual Display Driver); until screen
-                            capture (M1-9) the tablet shows the test pattern either way
-  --test-pattern <name>     moving-bars (default): opaque frames, no codec
+                            mode (Windows, needs the Virtual Display Driver) and, with no
+                            --test-pattern, the tablet shows that monitor's desktop (needs
+                            FFmpeg); with --no-vdd the default pattern is moving-bars
+  --test-pattern <name>     a test pattern instead of the desktop:
+                            moving-bars: opaque frames, no codec
                             gpu-bars: bars drawn on the GPU and encoded by the GPU's
                             hardware encoder through FFmpeg (Windows, needs FFmpeg)
                             scripted: gpu-bars moving for 10 s, then a still screen (no
@@ -49,6 +51,9 @@ pub enum TestPattern {
     GpuBars,
     /// `GpuBars` with still phases (`source::Scripted`), for the HIL run (ARCHITECTURE section 11).
     Scripted,
+    /// Not a test pattern: the virtual monitor's desktop (`source::Desktop`, M1-9). The command
+    /// line's default when there is a virtual monitor (Windows).
+    Desktop,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +66,8 @@ pub struct Config {
     /// What the next engine needs to undo this one's change of the desktop if this one is killed
     /// (`marker.rs`). `None` (tests): nothing is undone then.
     pub vdd_marker: Option<PathBuf>,
+    /// The library default is `MovingBars`; [`parse`] makes `Desktop` the default with a
+    /// virtual monitor.
     pub pattern: TestPattern,
     pub telemetry_out: Option<PathBuf>,
     pub pair: bool,
@@ -91,6 +98,7 @@ impl Default for Config {
 /// Parses the arguments after the program name. `Ok(None)` means `--help`.
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Config>, String> {
     let mut cfg = Config::default();
+    let mut pattern = None;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let flag = arg
@@ -102,7 +110,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Config>,
             "--no-vdd" => cfg.vdd = false,
             "--pair" => cfg.pair = true,
             "--test-pattern" => {
-                cfg.pattern = match value(flag)?.to_str() {
+                pattern = Some(match value(flag)?.to_str() {
                     Some("moving-bars") => TestPattern::MovingBars,
                     Some("gpu-bars") if cfg!(windows) => TestPattern::GpuBars,
                     Some("scripted") if cfg!(windows) => TestPattern::Scripted,
@@ -114,7 +122,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Config>,
                                     gpu-bars, scripted)"
                             .into());
                     }
-                }
+                })
             }
             "--bind" => {
                 let v = value(flag)?;
@@ -138,6 +146,11 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Config>,
     if cfg.vdd && !cfg!(windows) {
         return Err("the virtual monitor needs Windows; pass --no-vdd".into());
     }
+    cfg.pattern = pattern.unwrap_or(if cfg.vdd {
+        TestPattern::Desktop
+    } else {
+        TestPattern::MovingBars
+    });
     Ok(Some(cfg))
 }
 
@@ -243,6 +256,22 @@ mod tests {
         } else {
             assert!(p.unwrap_err().contains("needs Windows"));
         }
+    }
+
+    #[test]
+    fn the_desktop_is_the_default_with_a_virtual_monitor() {
+        let p = parse(args("--pair"));
+        if cfg!(windows) {
+            assert_eq!(p.unwrap().unwrap().pattern, TestPattern::Desktop);
+        } else {
+            assert!(p.unwrap_err().contains("needs Windows"));
+        }
+        let no_vdd = parse(args("--no-vdd")).unwrap().unwrap();
+        assert_eq!(
+            no_vdd.pattern,
+            TestPattern::MovingBars,
+            "nothing to capture"
+        );
     }
 
     #[test]

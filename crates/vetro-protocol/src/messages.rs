@@ -116,6 +116,8 @@ pub enum ControlMessage {
     CursorShape(CursorShape),
     /// Tag 7. Either side: orderly close.
     Bye(Bye),
+    /// Tag 8, minor 2. Host → client: whether the PC's desktop can be captured right now.
+    CaptureState(CaptureState),
 }
 
 impl sealed::Sealed for ControlMessage {}
@@ -129,7 +131,8 @@ impl StreamMessage for ControlMessage {
             | Self::KeyframeRequest(_)
             | Self::ClockSyncRequest(_)
             | Self::ClockSyncResponse(_)
-            | Self::Bye(_) => Ok(()),
+            | Self::Bye(_)
+            | Self::CaptureState(_) => Ok(()),
             Self::Capabilities(c) => c.validate(),
             Self::Configure(c) => c.validate(),
             Self::CursorShape(c) => c.validate(),
@@ -319,6 +322,18 @@ impl CursorShape {
         }
         Ok(())
     }
+}
+
+/// Host → client (minor 2): sent when capture stops or starts again. Until the first one the
+/// desktop counts as [`CaptureState::Live`]. Append-only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(proptest_derive::Arbitrary))]
+pub enum CaptureState {
+    /// Tag 0. Frames come whenever the desktop changes.
+    Live,
+    /// Tag 1. Windows shows the secure desktop (a UAC prompt, the PIN or password prompt; the
+    /// Win+L lock screen itself is captured), which an unprivileged process cannot capture: the client keeps the last frame and shows a banner.
+    SecureDesktop,
 }
 
 /// Orderly close.
@@ -591,6 +606,7 @@ mod tests {
             ControlMessage::Bye(Bye {
                 reason: ByeReason::Normal,
             }),
+            ControlMessage::CaptureState(CaptureState::Live),
         ];
         for (tag, msg) in control.iter().enumerate() {
             assert_eq!(
@@ -650,6 +666,12 @@ mod tests {
         ];
         for (tag, p) in profiles.iter().enumerate() {
             assert_eq!(postcard::to_allocvec(p).unwrap(), [tag as u8]);
+        }
+        for (tag, c) in [CaptureState::Live, CaptureState::SecureDesktop]
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(postcard::to_allocvec(c).unwrap(), [tag as u8]);
         }
     }
 

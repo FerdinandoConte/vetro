@@ -14,9 +14,11 @@
 //!   synchronous call (`createAMediaCodec` gives `MediaCodec` and `CodecHandler` one `ALooper`),
 //!   so `AMediaCodec_releaseOutputBuffer` in a callback waits for itself forever (#91).
 //! - Render times come from `AMediaCodec_setOnFrameRenderedCallback` (API 33), looked up at run
-//!   time because `minSdk` is 30; below API 33 `rendered_us` stays 0 (unknown).
+//!   time because `minSdk` is 30; below API 33 `rendered_us` stays 0 (unknown). A buffer to show
+//!   is released with an explicit render time (now): without one the platform reports the
+//!   presentation time, here the frame id, as the render time (#93).
 
-use crate::decoder::{Decoder, DecoderError, DecoderEvent, DecoderEvents};
+use crate::decoder::{Decoder, DecoderError, DecoderEvent, DecoderEvents, render_time_us};
 use crate::release::{self, Output, ReleaseQueue};
 use ndk_sys as sys;
 use std::ffi::{CStr, c_char, c_void};
@@ -134,9 +136,17 @@ unsafe impl Send for ReleasePtr {}
 impl ReleasePtr {
     /// The codec's status, 0 when released.
     fn release(&self, out: Output) -> i32 {
+        let c = self.0.as_ptr();
         // SAFETY: the codec is alive (see above) and `out.index` is an output buffer it handed
-        // us, released once.
-        unsafe { sys::AMediaCodec_releaseOutputBuffer(self.0.as_ptr(), out.index, out.render) }.0
+        // us, released once. A render time of now (not in the past) still shows it at once.
+        unsafe {
+            if out.render {
+                sys::AMediaCodec_releaseOutputBufferAtTime(c, out.index, monotonic_ns())
+            } else {
+                sys::AMediaCodec_releaseOutputBuffer(c, out.index, false)
+            }
+        }
+        .0
     }
 }
 
@@ -460,11 +470,11 @@ unsafe extern "C" fn on_rendered(
 ) {
     // SAFETY: called by the codec with the userdata registered in `configure`.
     let s = unsafe { shared(userdata) };
-    // `system_nano` is CLOCK_MONOTONIC; render callbacks may come in batches, so convert by age.
-    let age_us = u64::try_from(monotonic_ns().saturating_sub(system_nano) / 1000).unwrap_or(0);
+    // `system_nano` is CLOCK_MONOTONIC: the time the frame was shown or, on platforms without
+    // render tracking, the render time it was released with.
     s.events.send(DecoderEvent::Rendered {
         frame_id: media_time_us as u32,
-        at_us: s.events.now_us().saturating_sub(age_us),
+        at_us: render_time_us(s.events.now_us(), monotonic_ns(), system_nano),
     });
 }
 

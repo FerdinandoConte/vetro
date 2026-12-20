@@ -80,7 +80,7 @@ on its telemetry stream (per-frame times, clock samples, link reports):
 | `transport` | every datagram queued → frame complete on the tablet | host + aligned client |
 | `client_queue` | frame complete → decoder input (the client's tokio hot path) | client |
 | `decode` | decoder input → output buffer | client |
-| `present` | output buffer → rendered (`OnFrameRendered`, API 33+) | client |
+| `present` | output buffer → rendered (`OnFrameRendered`, API 33+; on the SM-X906B that is the release to the display surface, without the vsync wait: ARCHITECTURE §6.2 *Render time*) | client |
 | `total` | capture → rendered, without the display itself (not glass-to-glass) | host + aligned client |
 
 Client times are put on the host clock offline: a line through the low-RTT clock samples, so drift

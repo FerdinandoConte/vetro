@@ -22,6 +22,22 @@ object LocalNetwork {
         else -> Access.Ask
     }
 
+    /** [Dismissed] is also "never asked": Android reports neither as a refusal. */
+    enum class Reply(val refused: Boolean) { Granted(false), Dismissed(false), Refused(true), Permanent(true) }
+
+    /**
+     * Reads the result of a request. A closed dialog and a permanent refusal both come back as "not granted,
+     * no rationale"; they differ only by [refusedBefore] (a persisted flag: an earlier answer was a refusal
+     * that still showed the rationale). The first refusal shows the rationale ([rationale] true), so the next
+     * "no rationale" after it is the system's "do not ask again", also on a later run of the app.
+     */
+    fun reply(granted: Boolean, rationale: Boolean, refusedBefore: Boolean) = when {
+        granted -> Reply.Granted
+        rationale -> Reply.Refused
+        refusedBefore -> Reply.Permanent
+        else -> Reply.Dismissed
+    }
+
     /**
      * Ask when the screen first opens, not when it is recreated (rotation): a recreated screen would
      * ask again after a refusal, or turn a dialog still open into an empty, fake refusal.

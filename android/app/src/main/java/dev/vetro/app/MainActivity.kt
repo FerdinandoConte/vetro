@@ -47,7 +47,8 @@ import androidx.core.content.ContextCompat
 /** Home (paired PCs) and the pairing screen (QR scan, or the pairing link typed or pasted). */
 class MainActivity : ComponentActivity() {
     private companion object {
-        const val STATE_NET_REFUSED = "net_refused"
+        const val STATE_NET_REPLY = "net_reply"
+        const val PREF_NET_REFUSED = "net_refused" // an earlier request was refused with the rationale shown
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -64,32 +65,32 @@ class MainActivity : ComponentActivity() {
 
     // Android 17 local-network permission: nothing touches the LAN (browse, connect, pair) unless net is Allowed.
     private var net by mutableStateOf(LocalNetwork.Access.Allowed)
-    private var netRefused = false
+    private var netReply = LocalNetwork.Reply.Dismissed
     private var netCanAsk by mutableStateOf(true) // false after a permanent refusal: only the app settings can grant
     private val askNet = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        netRefused = !granted
+        val prefs = getPreferences(MODE_PRIVATE)
+        netReply = LocalNetwork.reply(granted, shouldShowRequestPermissionRationale(LocalNetwork.PERMISSION), prefs.getBoolean(PREF_NET_REFUSED, false))
+        if (netReply == LocalNetwork.Reply.Refused) prefs.edit().putBoolean(PREF_NET_REFUSED, true).apply()
         refreshNet() // onResume follows and starts the browse: starting it here, possibly paused, could leak its lock and thread
     }
 
     private fun refreshNet() {
-        net = LocalNetwork.access(
-            Build.VERSION.SDK_INT,
-            ContextCompat.checkSelfPermission(this, LocalNetwork.PERMISSION) == PackageManager.PERMISSION_GRANTED,
-            netRefused,
-        )
-        netCanAsk = !netRefused || shouldShowRequestPermissionRationale(LocalNetwork.PERMISSION)
+        val granted = ContextCompat.checkSelfPermission(this, LocalNetwork.PERMISSION) == PackageManager.PERMISSION_GRANTED
+        if (granted) getPreferences(MODE_PRIVATE).edit().remove(PREF_NET_REFUSED).apply() // a later revoke starts over
+        net = LocalNetwork.access(Build.VERSION.SDK_INT, granted, netReply.refused)
+        netCanAsk = netReply != LocalNetwork.Reply.Permanent
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        outState.putBoolean(STATE_NET_REFUSED, netRefused)
+        outState.putString(STATE_NET_REPLY, netReply.name)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         store = HostStore(this)
         takeLink(intent)
-        netRefused = savedInstanceState?.getBoolean(STATE_NET_REFUSED) ?: false
+        netReply = savedInstanceState?.getString(STATE_NET_REPLY)?.let(LocalNetwork.Reply::valueOf) ?: LocalNetwork.Reply.Dismissed
         refreshNet()
         if (LocalNetwork.askAtStart(net, restored = savedInstanceState != null)) askNet.launch(LocalNetwork.PERMISSION)
         setContent {

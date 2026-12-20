@@ -331,8 +331,8 @@ impl CursorShape {
 pub enum CaptureState {
     /// Tag 0. Frames come whenever the desktop changes.
     Live,
-    /// Tag 1. Windows shows the secure desktop (a UAC prompt, the lock screen), which an
-    /// unprivileged process cannot capture: the client keeps the last frame and shows a banner.
+    /// Tag 1. Windows shows the secure desktop (a UAC prompt, the PIN or password prompt; the
+    /// Win+L lock screen itself is captured), which an unprivileged process cannot capture: the client keeps the last frame and shows a banner.
     SecureDesktop,
 }
 

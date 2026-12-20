@@ -129,7 +129,7 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
             visibility = View.GONE
         }
         banner = TextView(this).apply {
-            text = "The PC shows a lock screen or a Windows permission prompt, which Vetro cannot show. The picture comes back when it closes."
+            text = "The PC shows its sign-in prompt or a Windows permission prompt, which Vetro cannot show. The picture comes back when it closes."
             setTextColor(Color.WHITE)
             setBackgroundColor(0xCC202020.toInt())
             textSize = 16f

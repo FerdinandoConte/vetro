@@ -8,7 +8,8 @@
 //! input view is made once per duplicated texture, which DXGI reuses.
 //!
 //! A still screen gives no picture at all: a wait that only saw the pointer move, or no dirty
-//! region, is [`Tick::Idle`]. The secure desktop (UAC, the lock screen) takes the duplication
+//! region, is [`Tick::Idle`]. The secure desktop (UAC, the PIN or password prompt; the Win+L
+//! lock screen before it is on the normal desktop and captured) takes the duplication
 //! away (`DXGI_ERROR_ACCESS_LOST`) and refuses a new one (`E_ACCESSDENIED`) until it goes:
 //! that is [`Tick::Unavailable`], retried every [`RETRY`].
 

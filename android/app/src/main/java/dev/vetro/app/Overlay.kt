@@ -12,7 +12,7 @@ data class OverlayState(
     val visible: Boolean,
     /** A position has arrived. */
     val known: Boolean,
-    /** The PC shows a lock screen or a Windows permission prompt, which Vetro cannot capture. */
+    /** The PC shows its PIN/password prompt or a Windows permission (UAC) prompt, which Vetro cannot capture. */
     val secureDesktop: Boolean,
     /** Changes whenever a new pointer shape arrived; 0 before the first. */
     val shapeGeneration: Int,

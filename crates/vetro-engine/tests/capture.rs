@@ -93,6 +93,23 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
 }
 
 /// A black window over the whole monitor and a white square on it that slides while `moving`.
+/// Stops the cover window and the mouse thread and puts the pointer back where it was, also
+/// when an assertion fails halfway.
+struct Restore {
+    stop: Arc<AtomicBool>,
+    home: POINT,
+}
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        // The mouse thread's last move (it sleeps 8 ms between moves) lands before this one.
+        std::thread::sleep(Duration::from_millis(30));
+        // SAFETY: a plain call; the place is where the pointer was before the test.
+        let _ = unsafe { SetCursorPos(self.home.x, self.home.y) };
+    }
+}
+
 fn cover(
     (x, y, w, h): (i32, i32, i32, i32),
     moving: Arc<AtomicBool>,
@@ -284,6 +301,10 @@ async fn live_desktop_capture_is_damage_driven() {
     let mut home = POINT::default();
     // SAFETY: an out-pointer to a local.
     unsafe { GetCursorPos(&mut home) }.unwrap();
+    let restore = Restore {
+        stop: stop_cover.clone(),
+        home,
+    };
     let (mouse_on, angle) = (
         Arc::new(AtomicBool::new(false)),
         Arc::new(AtomicI32::new(0)),
@@ -393,11 +414,9 @@ async fn live_desktop_capture_is_damage_driven() {
     let _tail = phase("tail", 1).await;
     let still2 = phase("still", 3).await;
 
-    stop_cover.store(true, Ordering::Relaxed);
+    drop(restore);
     cover_thread.join().unwrap();
     mouse.join().unwrap();
-    // SAFETY: puts the pointer back where it was.
-    let _ = unsafe { SetCursorPos(home.x, home.y) };
     stop.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(30), run)
         .await

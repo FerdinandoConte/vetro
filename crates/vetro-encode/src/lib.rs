@@ -83,8 +83,9 @@ pub enum Tick {
     Idle,
     /// The picture changed: [`Capture::fill`] draws the new one.
     Frame,
-    /// Windows shows the secure desktop (a UAC prompt, the lock screen), which this process may
-    /// not capture: no pictures until it goes. Capture keeps trying by itself.
+    /// Windows shows the secure desktop (a UAC prompt, the PIN or password prompt; not the Win+L
+    /// lock screen, which is captured), which this process may not capture: no pictures until
+    /// it goes. Capture keeps trying by itself.
     Unavailable,
 }
 

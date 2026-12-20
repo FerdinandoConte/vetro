@@ -11,7 +11,7 @@
 //! - bits 40–63: shape generation, 0 until the first shape, +1 per shape (wraps past 0).
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use vetro_protocol::messages::CursorShape;
 
 #[derive(Debug, Default)]
@@ -20,7 +20,8 @@ pub struct Overlay {
     cursor: AtomicU64,
     secure: AtomicBool,
     shape_gen: AtomicU32,
-    shape: Mutex<Option<CursorShape>>,
+    /// Behind an `Arc`, so the UI thread's lock only clones a pointer, never up to 256 KiB.
+    shape: Mutex<Option<Arc<CursorShape>>>,
 }
 
 /// Bits 0–33 of the word.
@@ -37,6 +38,7 @@ impl Overlay {
     }
 
     pub(crate) fn set_shape(&self, shape: CursorShape) {
+        let shape = Arc::new(shape);
         *self.shape.lock().unwrap_or_else(PoisonError::into_inner) = Some(shape);
         let next = (self.shape_gen.load(Relaxed) + 1) & 0xff_ffff;
         self.shape_gen.store(next.max(1), Relaxed);
@@ -54,7 +56,7 @@ impl Overlay {
     }
 
     /// The newest shape, if any.
-    pub fn shape(&self) -> Option<CursorShape> {
+    pub fn shape(&self) -> Option<Arc<CursorShape>> {
         self.shape
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -104,7 +106,7 @@ mod tests {
         };
         o.set_shape(shape.clone());
         assert_eq!(o.word() >> 40, 1);
-        assert_eq!(o.shape(), Some(shape));
+        assert_eq!(o.shape().as_deref(), Some(&shape));
     }
 
     #[test]

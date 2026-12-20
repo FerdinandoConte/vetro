@@ -1021,7 +1021,7 @@ async fn cursor_and_secure_desktop_reach_the_overlay() {
         }
     })
     .await;
-    assert_eq!(run.stats.overlay.shape(), Some(shape));
+    assert_eq!(run.stats.overlay.shape().as_deref(), Some(&shape));
     h.control_tx
         .send(&ControlMessage::CaptureState(CaptureState::Live))
         .await

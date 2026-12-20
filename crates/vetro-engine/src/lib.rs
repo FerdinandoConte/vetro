@@ -52,8 +52,8 @@ use vetro_ipc::{Device, PairingStarted, Settings, Status};
 use vetro_protocol::Fragmenter;
 use vetro_protocol::datagram::CursorPosition;
 use vetro_protocol::messages::{
-    Capabilities, ClockSyncResponse, Configure, ControlMessage, LINK_FEEDBACK_INTERVAL_US,
-    PairToken, Profile, TelemetryMessage,
+    Capabilities, CaptureState, ClockSyncResponse, Configure, ControlMessage,
+    LINK_FEEDBACK_INTERVAL_US, PairToken, Profile, TelemetryMessage,
 };
 use vetro_transport::{
     Error, Fingerprint, Host, HostSession, Identity, MsgReceiver, PAIR_TOKEN_TTL, PeerStream,
@@ -449,7 +449,8 @@ impl Engine {
                     if let Some(st) = &mut stream
                         && let Err(e) = send_changes(&mut s, st, changes).await
                     {
-                        break (End::Closed, close_code::NORMAL, e.to_string());
+                        // As for a failed control reply (`on_control`).
+                        break (End::Closed, close_code::PROTOCOL_ERROR, e.to_string());
                     }
                 }
                 frame = next_frame(stream.as_ref().map(|st| &st.pump)) => {
@@ -905,13 +906,16 @@ async fn send_changes(s: &mut HostSession, st: &mut Stream, c: Changes) -> Resul
     if let Some(shape) = c.shape {
         send_control(s, &ControlMessage::CursorShape(shape)).await?;
     }
-    // Minor 2: an older client would close the control stream on it.
-    if let Some(state) = c.state
-        && s.version.minor >= 2
-    {
+    if let Some(state) = for_minor(c.state, s.version.minor) {
         send_control(s, &ControlMessage::CaptureState(state)).await?;
     }
     Ok(())
+}
+
+/// `state` if the session's protocol minor has `CaptureState` (2): an older client would close
+/// the control stream on it.
+fn for_minor(state: Option<CaptureState>, minor: u16) -> Option<CaptureState> {
+    state.filter(|_| minor >= 2)
 }
 
 /// The next frame; `None` when the source failed for good.
@@ -1100,6 +1104,18 @@ fn gpu_bars(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn capture_state_goes_only_to_minor_2_clients() {
+        use vetro_protocol::messages::CaptureState::SecureDesktop;
+        assert_eq!(super::for_minor(Some(SecureDesktop), 1), None);
+        assert_eq!(super::for_minor(Some(SecureDesktop), 0), None);
+        assert_eq!(
+            super::for_minor(Some(SecureDesktop), 2),
+            Some(SecureDesktop)
+        );
+        assert_eq!(super::for_minor(None, 2), None);
+    }
+
     use super::*;
     use vetro_protocol::messages::LinkFeedback;
     use vetro_transport::Client;

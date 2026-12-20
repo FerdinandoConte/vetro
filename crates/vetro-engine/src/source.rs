@@ -373,10 +373,16 @@ impl<E: Encoder + 'static> VideoSource for Encoded<E> {
     }
 }
 
+/// How long after the last frame, or the last pointer move, the source repeats it once
+/// (ARCHITECTURE section 5.2): if the last datagram of a burst was lost, nothing newer would
+/// ever reveal it, and the client would keep a wrong picture or pointer on a still screen.
+pub const TRAIL_US: u64 = 100_000;
+
 /// The virtual monitor, encoded only when its picture changes (ARCHITECTURE section 5.2,
-/// ADR-0004): a still desktop makes no frame at all, and the pointer travels apart, through
-/// [`Overlay`]. A keyframe asked for on a still screen re-encodes the last picture. There is no
-/// pacer: Windows composes the monitor at its refresh rate, which is the client's.
+/// ADR-0004): a still desktop makes no frame, except one repeat of the last picture
+/// [`TRAIL_US`] after it, and the pointer travels apart, through [`Overlay`]. A keyframe asked
+/// for on a still screen re-encodes the last picture. There is no pacer: Windows composes the
+/// monitor at its refresh rate, which is the client's.
 ///
 /// Times: `capture_us` when the wait for a picture returned, `encode_start_us` once the picture is
 /// in the encoder's surface (the capture stage of section 4), `encode_end_us` with the bitstream.
@@ -390,6 +396,10 @@ pub struct Desktop<C: Capture, E: Encoder<Surface = C::Surface>> {
     state: CaptureState,
     /// Capture failed for good.
     broken: bool,
+    /// When to repeat the last frame, if nothing else came by then.
+    trail_at: Option<u64>,
+    /// When to repeat the last pointer position, if it did not move by then.
+    pointer_trail_at: Option<u64>,
 }
 
 impl<C: Capture, E: Encoder<Surface = C::Surface>> Desktop<C, E> {
@@ -405,13 +415,20 @@ impl<C: Capture, E: Encoder<Surface = C::Surface>> Desktop<C, E> {
             have_picture: false,
             state: CaptureState::Live,
             broken: false,
+            trail_at: None,
+            pointer_trail_at: None,
         }
     }
 
     /// Hands the pointer and state changes of the last wait to the session.
-    fn report(&mut self, tick: Tick) {
+    fn report(&mut self, tick: Tick, now_us: u64) {
         let p = &mut self.pointer;
-        let position = std::mem::take(&mut p.moved).then_some((p.x, p.y, p.visible));
+        let moved = std::mem::take(&mut p.moved);
+        let repeat = !moved && self.pointer_trail_at.is_some_and(|t| now_us >= t);
+        if moved || repeat {
+            self.pointer_trail_at = moved.then_some(now_us + TRAIL_US);
+        }
+        let position = (moved || repeat).then_some((p.x, p.y, p.visible));
         let shape = std::mem::take(&mut p.shape_changed).then_some(&p.shape);
         let state = match tick {
             Tick::Unavailable => CaptureState::SecureDesktop,
@@ -446,9 +463,11 @@ where
             }
         };
         let capture_us = clock.now_us();
-        self.report(tick);
+        self.report(tick, capture_us);
         self.have_picture |= tick == Tick::Frame;
-        if tick != Tick::Frame && !(force_keyframe && self.have_picture) {
+        let trail = self.trail_at.is_some_and(|t| capture_us >= t);
+        let repeat = tick != Tick::Frame && !force_keyframe;
+        if (repeat && !trail) || !self.have_picture {
             return None;
         }
         let (capture, filled_us, failed) =
@@ -466,9 +485,12 @@ where
             self.broken = true;
             return None;
         }
-        meta.map(|m| FrameMeta {
+        let meta = meta?;
+        // Every frame but the repeat itself is repeated once, if it stays the last one.
+        self.trail_at = (!repeat).then_some(capture_us + TRAIL_US);
+        Some(FrameMeta {
             encode_start_us: filled_us.get(),
-            ..m
+            ..meta
         })
     }
 
@@ -757,6 +779,8 @@ mod tests {
         script: std::collections::VecDeque<Result<Tick, Error>>,
         pictures: u32,
         fill_fails: bool,
+        /// How many more waits move the pointer.
+        moves: u32,
     }
 
     impl Capture for Screen {
@@ -767,9 +791,12 @@ mod tests {
             if tick == Tick::Frame {
                 self.pictures += 1;
             }
-            // Every wait moves the pointer one pixel; the first one also brings a shape.
-            p.x += 1;
-            p.moved = true;
+            // Each wait moves the pointer one pixel (`moves` of them); the first brings a shape.
+            if self.moves > 0 {
+                self.moves -= 1;
+                p.x += 1;
+                p.moved = true;
+            }
             if p.shape.width == 0 {
                 p.shape.width = 1;
                 p.shape.height = 1;
@@ -793,6 +820,7 @@ mod tests {
             script: script.into(),
             pictures: 0,
             fill_fails: false,
+            moves: u32::MAX,
         };
         let fake = Fake {
             kbps: 5_000,
@@ -865,6 +893,63 @@ mod tests {
         assert_eq!(overlay.changes().await.state, Some(CaptureState::Live));
         assert!(d.next_frame(false, &clock, &mut buf).is_none());
         assert_eq!(overlay.changes().await.state, None);
+    }
+
+    /// Waits until the trailing repeats are due.
+    fn after_trail() {
+        std::thread::sleep(Duration::from_micros(TRAIL_US + 5_000));
+    }
+
+    #[test]
+    fn the_last_picture_is_sent_once_more_after_a_pause_then_nothing() {
+        use Tick::Frame;
+        let clock = Clock::new();
+        let mut buf = Vec::new();
+        let mut d = desktop(vec![Ok(Frame), Ok(Frame)]);
+        assert!(d.next_frame(false, &clock, &mut buf).is_some());
+        assert!(d.next_frame(false, &clock, &mut buf).is_some());
+        // Within the pause: nothing.
+        assert!(d.next_frame(false, &clock, &mut buf).is_none());
+        after_trail();
+        let m = d.next_frame(false, &clock, &mut buf).unwrap();
+        assert!(!m.keyframe, "an ordinary P-frame");
+        assert_eq!(buf, 2u32.to_le_bytes(), "of the last picture");
+        // A still desktop stays still after that one frame.
+        after_trail();
+        for _ in 0..3 {
+            assert!(d.next_frame(false, &clock, &mut buf).is_none());
+        }
+        // A keyframe asked for on the still screen gets its own trailing frame.
+        assert!(d.next_frame(true, &clock, &mut buf).unwrap().keyframe);
+        assert!(d.next_frame(false, &clock, &mut buf).is_none());
+        after_trail();
+        assert!(!d.next_frame(false, &clock, &mut buf).unwrap().keyframe);
+        after_trail();
+        assert!(d.next_frame(false, &clock, &mut buf).is_none());
+        assert_eq!(d.coder.encoder.forced, [false, false, false, true, false]);
+    }
+
+    #[tokio::test]
+    async fn the_last_pointer_position_is_sent_once_more_after_a_pause() {
+        let clock = Clock::new();
+        let mut buf = Vec::new();
+        let mut d = desktop(vec![]);
+        d.capture.moves = 2;
+        let overlay = d.overlay().unwrap();
+        assert!(d.next_frame(false, &clock, &mut buf).is_none());
+        assert!(d.next_frame(false, &clock, &mut buf).is_none());
+        assert_eq!(overlay.changes().await.position, Some((2, 0, false)));
+        // It stopped: nothing new until the pause is over, then the same place once.
+        assert!(d.next_frame(false, &clock, &mut buf).is_none());
+        let none = tokio::time::timeout(Duration::from_millis(1), overlay.changes()).await;
+        assert!(none.is_err(), "no change within the pause");
+        after_trail();
+        assert!(d.next_frame(false, &clock, &mut buf).is_none());
+        assert_eq!(overlay.changes().await.position, Some((2, 0, false)));
+        after_trail();
+        assert!(d.next_frame(false, &clock, &mut buf).is_none());
+        let none = tokio::time::timeout(Duration::from_millis(1), overlay.changes()).await;
+        assert!(none.is_err(), "only once");
     }
 
     #[test]

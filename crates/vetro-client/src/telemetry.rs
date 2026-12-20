@@ -2,6 +2,7 @@
 //! `ClientFrameTimes`, and session counters the HUD reads without locks.
 
 use crate::clock::ClockEstimate;
+use crate::overlay::Overlay;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed};
 use vetro_protocol::messages::ClientFrameTimes;
 
@@ -25,6 +26,8 @@ pub struct Stats {
     clock_offset_us: AtomicI64,
     /// 0 until the first clock sample, then the sample's RTT + 1.
     clock_rtt_plus_one_us: AtomicU64,
+    /// The pointer and the secure-desktop state, for the app.
+    pub overlay: Overlay,
 }
 
 /// A copy of [`Stats`] at one moment.
@@ -103,6 +106,8 @@ impl Stats {
         self.waiting_since_us.store(0, Relaxed);
         self.streaming.store(true, Relaxed);
         self.reconnecting.store(false, Relaxed);
+        // A new stream starts live (protocol section 7.1, `CaptureState`).
+        self.overlay.set_secure(false);
     }
 
     pub(crate) fn set_reconnecting(&self) {

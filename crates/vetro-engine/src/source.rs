@@ -1,13 +1,18 @@
 //! The seam between "something that makes encoded frames" and the session that sends them.
 //!
-//! The real pipeline (DDA capture, M1-9, feeding the FFmpeg encoder, M1-7) implements
-//! [`VideoSource`] with capture and encode inside it: [`Encoded`] drives any
-//! [`vetro_encode::Encoder`] with a painter that fills its GPU surface (capture, or the GPU test
-//! pattern of `--test-pattern gpu-bars`). The synthetic [`MovingBars`] implements it directly,
-//! with no codec. The engine runs the source on its own thread (`pump`), so a source may block.
+//! The real pipeline implements [`VideoSource`] with capture and encode inside it: [`Desktop`]
+//! (M1-9) encodes the virtual monitor whenever its picture changes, through any
+//! [`vetro_encode::Capture`] and [`vetro_encode::Encoder`] (Windows: DDA and FFmpeg on one GPU,
+//! zero-copy). [`Encoded`] drives the encoder with a painter instead (the GPU test pattern of
+//! `--test-pattern gpu-bars`). The synthetic [`MovingBars`] implements it directly, with no
+//! codec. The engine runs the source on its own thread (`pump`), so a source may block.
 
+use crate::overlay::Overlay;
+use std::cell::Cell;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
-use vetro_encode::Encoder;
+use vetro_encode::{Capture, Encoder, Pointer, Tick};
+use vetro_protocol::messages::CaptureState;
 
 /// The host clock: microseconds since engine start, monotonic (QPC on Windows). Every host
 /// timestamp (frame headers, telemetry, clock-sync answers) comes from one `Clock`.
@@ -66,6 +71,11 @@ pub trait VideoSource: Send + 'static {
     /// a host error, and reconnecting may succeed.
     fn fatal(&self) -> bool {
         false
+    }
+
+    /// Where the source reports the pointer and the capture state, if it captures a screen.
+    fn overlay(&self) -> Option<Arc<Overlay>> {
+        None
     }
 }
 
@@ -247,47 +257,28 @@ impl VideoSource for Scripted {
     }
 }
 
-/// Fills an encoder surface with frame `seq` (on the GPU).
-pub type Painter<S> = Box<dyn FnMut(&S, u32) + Send>;
-
-/// A real encoder fed by a painter, paced at the refresh rate. Encode time in [`FrameMeta`] is
-/// the encoder call (fill, submit, bitstream out), the stage of ARCHITECTURE section 4.
-pub struct Encoded<E: Encoder> {
+/// One encoder call per frame, with the bookkeeping every encoded source shares: a failed frame
+/// makes the next one a keyframe, and [`MAX_ENCODE_FAILURES`] in a row are fatal.
+struct Coder<E: Encoder> {
     encoder: E,
-    paint: Painter<E::Surface>,
-    pacer: Pacer,
-    seq: u32,
     /// Consecutive failed encodes.
     failures: u32,
 }
 
-impl<E: Encoder + 'static> Encoded<E> {
-    pub fn new(encoder: E, paint: Painter<E::Surface>, refresh_mhz: u32) -> Self {
-        Self {
-            encoder,
-            paint,
-            pacer: Pacer::new(refresh_mhz),
-            seq: 0,
-            failures: 0,
-        }
-    }
-}
-
-impl<E: Encoder + 'static> VideoSource for Encoded<E> {
-    fn next_frame(
+impl<E: Encoder> Coder<E> {
+    /// Encodes what `fill` draws. Encode time in [`FrameMeta`] is the encoder call (fill, submit,
+    /// bitstream out), the stage of ARCHITECTURE section 4.
+    fn encode(
         &mut self,
+        fill: &mut dyn FnMut(&E::Surface),
         force_keyframe: bool,
+        capture_us: u64,
         clock: &Clock,
         out: &mut Vec<u8>,
     ) -> Option<FrameMeta> {
-        if !self.pacer.wait() {
-            return None;
-        }
-        let capture_us = clock.now_us();
-        let (paint, seq) = (&mut self.paint, self.seq);
         // After a failure the next frame must restart the decoder.
         let force = force_keyframe || self.failures > 0;
-        let res = match self.encoder.encode(&mut |s| paint(s, seq), force, out) {
+        let res = match self.encoder.encode(fill, force, out) {
             // An empty access unit is no frame.
             Ok(_) if out.is_empty() => Err(vetro_encode::Error("empty access unit".into())),
             r => r,
@@ -295,7 +286,6 @@ impl<E: Encoder + 'static> VideoSource for Encoded<E> {
         match res {
             Ok(keyframe) => {
                 self.failures = 0;
-                self.seq = self.seq.wrapping_add(1);
                 Some(FrameMeta {
                     keyframe,
                     capture_us,
@@ -323,6 +313,175 @@ impl<E: Encoder + 'static> VideoSource for Encoded<E> {
 
     fn fatal(&self) -> bool {
         self.failures >= MAX_ENCODE_FAILURES
+    }
+}
+
+/// Fills an encoder surface with frame `seq` (on the GPU).
+pub type Painter<S> = Box<dyn FnMut(&S, u32) + Send>;
+
+/// A real encoder fed by a painter, paced at the refresh rate.
+pub struct Encoded<E: Encoder> {
+    coder: Coder<E>,
+    paint: Painter<E::Surface>,
+    pacer: Pacer,
+    seq: u32,
+}
+
+impl<E: Encoder + 'static> Encoded<E> {
+    pub fn new(encoder: E, paint: Painter<E::Surface>, refresh_mhz: u32) -> Self {
+        Self {
+            coder: Coder {
+                encoder,
+                failures: 0,
+            },
+            paint,
+            pacer: Pacer::new(refresh_mhz),
+            seq: 0,
+        }
+    }
+}
+
+impl<E: Encoder + 'static> VideoSource for Encoded<E> {
+    fn next_frame(
+        &mut self,
+        force_keyframe: bool,
+        clock: &Clock,
+        out: &mut Vec<u8>,
+    ) -> Option<FrameMeta> {
+        if !self.pacer.wait() {
+            return None;
+        }
+        let capture_us = clock.now_us();
+        let (paint, seq) = (&mut self.paint, self.seq);
+        let meta = self.coder.encode(
+            &mut |s| paint(s, seq),
+            force_keyframe,
+            capture_us,
+            clock,
+            out,
+        )?;
+        self.seq = self.seq.wrapping_add(1);
+        Some(meta)
+    }
+
+    fn set_bitrate(&mut self, kbps: u32) {
+        self.coder.set_bitrate(kbps);
+    }
+
+    fn fatal(&self) -> bool {
+        self.coder.fatal()
+    }
+}
+
+/// The virtual monitor, encoded only when its picture changes (ARCHITECTURE section 5.2,
+/// ADR-0004): a still desktop makes no frame at all, and the pointer travels apart, through
+/// [`Overlay`]. A keyframe asked for on a still screen re-encodes the last picture. There is no
+/// pacer: Windows composes the monitor at its refresh rate, which is the client's.
+///
+/// Times: `capture_us` when the wait for a picture returned, `encode_start_us` once the picture is
+/// in the encoder's surface (the capture stage of section 4), `encode_end_us` with the bitstream.
+pub struct Desktop<C: Capture, E: Encoder<Surface = C::Surface>> {
+    capture: C,
+    coder: Coder<E>,
+    pointer: Pointer,
+    overlay: Arc<Overlay>,
+    /// A picture was captured, so a keyframe can be made from it.
+    have_picture: bool,
+    state: CaptureState,
+    /// Capture failed for good.
+    broken: bool,
+}
+
+impl<C: Capture, E: Encoder<Surface = C::Surface>> Desktop<C, E> {
+    pub fn new(capture: C, encoder: E) -> Self {
+        Self {
+            capture,
+            coder: Coder {
+                encoder,
+                failures: 0,
+            },
+            pointer: Pointer::default(),
+            overlay: Arc::default(),
+            have_picture: false,
+            state: CaptureState::Live,
+            broken: false,
+        }
+    }
+
+    /// Hands the pointer and state changes of the last wait to the session.
+    fn report(&mut self, tick: Tick) {
+        let p = &mut self.pointer;
+        let position = std::mem::take(&mut p.moved).then_some((p.x, p.y, p.visible));
+        let shape = std::mem::take(&mut p.shape_changed).then_some(&p.shape);
+        let state = match tick {
+            Tick::Unavailable => CaptureState::SecureDesktop,
+            Tick::Frame | Tick::Idle => CaptureState::Live,
+        };
+        let changed = (state != self.state).then_some(state);
+        self.state = state;
+        self.overlay.set(position, shape, changed);
+    }
+}
+
+impl<C, E> VideoSource for Desktop<C, E>
+where
+    C: Capture + 'static,
+    E: Encoder<Surface = C::Surface> + 'static,
+{
+    fn next_frame(
+        &mut self,
+        force_keyframe: bool,
+        clock: &Clock,
+        out: &mut Vec<u8>,
+    ) -> Option<FrameMeta> {
+        let tick = match self.capture.next(MAX_BLOCK, &mut self.pointer) {
+            Ok(t) => t,
+            Err(e) => {
+                // Cold: once, then the session ends.
+                if !self.broken {
+                    eprintln!("vetro-engine: capture failed: {e}");
+                }
+                self.broken = true;
+                return None;
+            }
+        };
+        let capture_us = clock.now_us();
+        self.report(tick);
+        self.have_picture |= tick == Tick::Frame;
+        if tick != Tick::Frame && !(force_keyframe && self.have_picture) {
+            return None;
+        }
+        let (capture, filled_us, failed) =
+            (&mut self.capture, Cell::new(capture_us), Cell::new(false));
+        let mut fill = |s: &C::Surface| {
+            failed.set(capture.fill(s).is_err());
+            filled_us.set(clock.now_us());
+        };
+        let meta = self
+            .coder
+            .encode(&mut fill, force_keyframe, capture_us, clock, out);
+        if failed.get() {
+            // The GPU refused the conversion (a reset): what was encoded is not the desktop.
+            eprintln!("vetro-engine: capture conversion failed");
+            self.broken = true;
+            return None;
+        }
+        meta.map(|m| FrameMeta {
+            encode_start_us: filled_us.get(),
+            ..m
+        })
+    }
+
+    fn set_bitrate(&mut self, kbps: u32) {
+        self.coder.set_bitrate(kbps);
+    }
+
+    fn fatal(&self) -> bool {
+        self.broken || self.coder.fatal()
+    }
+
+    fn overlay(&self) -> Option<Arc<Overlay>> {
+        Some(self.overlay.clone())
     }
 }
 
@@ -538,12 +697,12 @@ mod tests {
         assert_eq!(buf, 1u32.to_le_bytes());
         assert!(m.encode_end_us >= m.encode_start_us && m.encode_start_us >= m.capture_us);
         // A failed frame yields nothing, and the next one restarts the decoder.
-        src.encoder.fail_next = true;
+        src.coder.encoder.fail_next = true;
         assert!(src.next_frame(false, &clock, &mut buf).is_none());
         let m = src.next_frame(false, &clock, &mut buf).unwrap();
         assert!(m.keyframe);
         assert_eq!(buf, 2u32.to_le_bytes());
-        assert_eq!(src.encoder.forced, [true, false, true]);
+        assert_eq!(src.coder.encoder.forced, [true, false, true]);
         assert!(!src.fatal());
     }
 
@@ -591,5 +750,136 @@ mod tests {
             }
             assert!(src.fatal());
         }
+    }
+
+    /// A screen that plays a script of waits; its "picture" is the number of frames seen.
+    struct Screen {
+        script: std::collections::VecDeque<Result<Tick, Error>>,
+        pictures: u32,
+        fill_fails: bool,
+    }
+
+    impl Capture for Screen {
+        type Surface = std::cell::Cell<u32>;
+
+        fn next(&mut self, _: Duration, p: &mut Pointer) -> Result<Tick, Error> {
+            let tick = self.script.pop_front().unwrap_or(Ok(Tick::Idle))?;
+            if tick == Tick::Frame {
+                self.pictures += 1;
+            }
+            // Every wait moves the pointer one pixel; the first one also brings a shape.
+            p.x += 1;
+            p.moved = true;
+            if p.shape.width == 0 {
+                p.shape.width = 1;
+                p.shape.height = 1;
+                p.shape.rgba = vec![1, 2, 3, 4];
+                p.shape_changed = true;
+            }
+            Ok(tick)
+        }
+
+        fn fill(&mut self, s: &Self::Surface) -> Result<(), Error> {
+            if self.fill_fails {
+                return Err(Error("GPU reset".into()));
+            }
+            s.set(self.pictures);
+            Ok(())
+        }
+    }
+
+    fn desktop(script: Vec<Result<Tick, Error>>) -> Desktop<Screen, Fake> {
+        let screen = Screen {
+            script: script.into(),
+            pictures: 0,
+            fill_fails: false,
+        };
+        let fake = Fake {
+            kbps: 5_000,
+            fail_next: false,
+            forced: Vec::new(),
+        };
+        Desktop::new(screen, fake)
+    }
+
+    #[tokio::test]
+    async fn a_still_desktop_makes_no_frames_and_the_pointer_travels_apart() {
+        use Tick::{Frame, Idle};
+        let clock = Clock::new();
+        let mut d = desktop(vec![Ok(Idle), Ok(Frame), Ok(Idle), Ok(Idle), Ok(Frame)]);
+        let overlay = d.overlay().unwrap();
+        let mut buf = Vec::new();
+        // No picture yet: neither a still screen nor a keyframe request makes a frame.
+        assert!(d.next_frame(true, &clock, &mut buf).is_none());
+        let c = overlay.changes().await;
+        assert_eq!(c.position, Some((1, 0, false)));
+        assert_eq!(
+            c.shape.unwrap().rgba,
+            [1, 2, 3, 4],
+            "the first shape is sent"
+        );
+        assert_eq!(c.state, None, "live from the start: nothing to say");
+
+        let m = d.next_frame(false, &clock, &mut buf).unwrap();
+        assert_eq!(buf, 1u32.to_le_bytes(), "the new picture is encoded");
+        assert!(m.capture_us <= m.encode_start_us && m.encode_start_us <= m.encode_end_us);
+        // Still: nothing, though the pointer moved; a keyframe request re-encodes the picture.
+        assert!(d.next_frame(false, &clock, &mut buf).is_none());
+        let c = overlay.changes().await;
+        assert_eq!((c.position, c.shape.is_none()), (Some((3, 0, false)), true));
+        let m = d.next_frame(true, &clock, &mut buf).unwrap();
+        assert!(m.keyframe);
+        assert_eq!(buf, 1u32.to_le_bytes());
+        let m = d.next_frame(false, &clock, &mut buf).unwrap();
+        assert!(!m.keyframe);
+        assert_eq!(buf, 2u32.to_le_bytes());
+        assert_eq!(d.coder.encoder.forced, [false, true, false]);
+        assert!(!d.fatal());
+    }
+
+    #[tokio::test]
+    async fn the_secure_desktop_is_reported_once_each_way() {
+        use Tick::{Frame, Idle, Unavailable};
+        let clock = Clock::new();
+        let script = vec![
+            Ok(Frame),
+            Ok(Unavailable),
+            Ok(Unavailable),
+            Ok(Idle),
+            Ok(Idle),
+        ];
+        let mut d = desktop(script);
+        let overlay = d.overlay().unwrap();
+        let mut buf = Vec::new();
+        assert!(d.next_frame(false, &clock, &mut buf).is_some());
+        let _ = overlay.changes().await;
+        assert!(d.next_frame(false, &clock, &mut buf).is_none());
+        assert_eq!(
+            overlay.changes().await.state,
+            Some(CaptureState::SecureDesktop)
+        );
+        // Still behind the secure desktop: a keyframe comes from the last picture.
+        assert!(d.next_frame(true, &clock, &mut buf).unwrap().keyframe);
+        assert_eq!(overlay.changes().await.state, None);
+        assert!(d.next_frame(false, &clock, &mut buf).is_none());
+        assert_eq!(overlay.changes().await.state, Some(CaptureState::Live));
+        assert!(d.next_frame(false, &clock, &mut buf).is_none());
+        assert_eq!(overlay.changes().await.state, None);
+    }
+
+    #[test]
+    fn capture_failures_are_fatal() {
+        let clock = Clock::new();
+        let mut buf = Vec::new();
+        let mut d = desktop(vec![Err(Error("monitor gone".into()))]);
+        assert!(d.next_frame(false, &clock, &mut buf).is_none());
+        assert!(d.fatal());
+        let mut d = desktop(vec![Ok(Tick::Frame)]);
+        d.capture.fill_fails = true;
+        assert!(d.next_frame(false, &clock, &mut buf).is_none());
+        assert!(
+            d.fatal(),
+            "a picture that cannot be converted ends the session"
+        );
     }
 }

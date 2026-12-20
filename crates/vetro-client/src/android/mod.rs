@@ -31,6 +31,15 @@
 //!     /** Stops the session and frees the handle. Call exactly once per handle, before the
 //!      *  surface is destroyed. Waits for the session thread to end, at most 500 ms. */
 //!     @JvmStatic external fun nativeStop(handle: Long)
+//!
+//!     /** The PC's pointer and the secure-desktop flag in one word (`overlay` module docs);
+//!      *  cheap, poll it once per vsync. 0 for handle 0. */
+//!     @JvmStatic external fun nativeOverlay(handle: Long): Long
+//!
+//!     /** The newest pointer shape: width, height, hotspot x, hotspot y, then width × height
+//!      *  ARGB colours row by row; null before the first. Call it when the word's shape
+//!      *  generation changes. */
+//!     @JvmStatic external fun nativeCursorShape(handle: Long): IntArray?
 //! }
 //! ```
 //!
@@ -58,7 +67,8 @@ use crate::session::{self, Config, Error};
 use crate::telemetry::Stats;
 use codec::{MediaCodecDecoder, Window};
 use jni_sys::{
-    JNI_FALSE, JNI_TRUE, JNIEnv, jboolean, jbyte, jbyteArray, jclass, jint, jlong, jobject, jstring,
+    JNI_FALSE, JNI_TRUE, JNIEnv, jboolean, jbyte, jbyteArray, jclass, jint, jintArray, jlong,
+    jobject, jstring,
 };
 use std::ffi::CStr;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -264,6 +274,57 @@ pub unsafe extern "system" fn Java_dev_vetro_app_VetroCore_nativeStop(
     // left to finish alone: it owns all it uses, and its window reference keeps the surface's
     // memory valid (the codec then only gets errors from it).
     let _ = h.ended.recv_timeout(STOP_WAIT);
+}
+
+/// # Safety
+/// `handle` is 0 or a value from `nativeStart` not yet passed to `nativeStop`.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_dev_vetro_app_VetroCore_nativeOverlay(
+    _env: *mut JNIEnv,
+    _class: jclass,
+    handle: jlong,
+) -> jlong {
+    if handle == 0 {
+        return 0;
+    }
+    // SAFETY: guaranteed by the caller: a live `Handle` from `nativeStart`.
+    let h = unsafe { &*(handle as *const Handle) };
+    // The same 64 bits; Kotlin reads them back from its signed Long.
+    h.stats.overlay.word() as jlong
+}
+
+/// # Safety
+/// Called by the JVM: `env` is valid for this thread; `handle` is 0 or a value from
+/// `nativeStart` not yet passed to `nativeStop`.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_dev_vetro_app_VetroCore_nativeCursorShape(
+    env: *mut JNIEnv,
+    _class: jclass,
+    handle: jlong,
+) -> jintArray {
+    if handle == 0 {
+        return null_mut();
+    }
+    // SAFETY: guaranteed by the caller: a live `Handle` from `nativeStart`.
+    let h = unsafe { &*(handle as *const Handle) };
+    let Some(shape) = h.stats.overlay.shape() else {
+        return null_mut();
+    };
+    let ints = crate::overlay::shape_ints(&shape);
+    // At most 4 + 256 × 256 entries (`MAX_CURSOR_SIDE`).
+    let len = ints.len() as jint;
+    // SAFETY: `env` is valid; every JNI version has these table entries.
+    let iface = unsafe { &**env };
+    let (Some(new), Some(set)) = (iface.NewIntArray, iface.SetIntArrayRegion) else {
+        return null_mut();
+    };
+    // SAFETY: valid env; null means an OutOfMemoryError is pending, which the caller sees.
+    let array = unsafe { new(env, len) };
+    if !array.is_null() {
+        // SAFETY: the array has `len` entries and `ints` holds as many.
+        unsafe { set(env, array, 0, len, ints.as_ptr()) };
+    }
+    array
 }
 
 fn session_thread(

@@ -230,3 +230,80 @@ fn qsv_encodes_a_gpu_texture_without_readback() {
         std::thread::sleep(Duration::from_millis(5));
     }
 }
+
+/// Desktop Duplication of this PC's first monitor, converted on the GPU into the encoder's
+/// surface and encoded: a keyframe that decodes, then a keyframe of the same picture again
+/// without a new capture (what a still screen does). The picture stays in this process.
+#[test]
+fn dda_feeds_the_encoder_on_the_gpu() {
+    use crate::dda::Dda;
+    use crate::{Capture, Pointer, Tick};
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+    use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
+    use windows::core::PCWSTR;
+
+    let Some(lib) = lib() else { return };
+    let Ok(dev) = Device::open(None) else {
+        eprintln!("skipped: no hardware adapter");
+        return;
+    };
+    if Backend::for_vendor(dev.vendor_id) != Backend::Qsv {
+        eprintln!("skipped: {} is not an Intel GPU", dev.adapter);
+        return;
+    }
+    // SAFETY: plain DXGI enumeration of the device's adapter.
+    let (name, w, h) = unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().unwrap();
+        let adapter = (0..)
+            .map_while(|i| factory.EnumAdapters1(i).ok())
+            .find(|a| a.GetDesc1().unwrap().AdapterLuid == dev.luid)
+            .unwrap();
+        let Ok(out) = adapter.EnumOutputs(0) else {
+            eprintln!("skipped: no monitor on {}", dev.adapter);
+            return;
+        };
+        let d = out.GetDesc().unwrap();
+        // The mode in physical pixels: desktop coordinates are scaled for this DPI-unaware test.
+        let mut mode = DEVMODEW {
+            dmSize: size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        assert!(
+            EnumDisplaySettingsW(
+                PCWSTR(d.DeviceName.as_ptr()),
+                ENUM_CURRENT_SETTINGS,
+                &mut mode
+            )
+            .as_bool()
+        );
+        let name = String::from_utf16_lossy(&d.DeviceName);
+        let name = name.trim_end_matches('\0').to_owned();
+        (name, mode.dmPelsWidth, mode.dmPelsHeight)
+    };
+    eprintln!("capturing {name} at {w}x{h}");
+    let mut cap = Dda::open(&dev, &name, w, h).unwrap();
+    let settings = Settings {
+        profile: Profile::HevcMain,
+        width: w,
+        height: h,
+        refresh_mhz: 60_000,
+        bitrate_kbps: 20_000,
+    };
+    let mut enc = FfmpegEncoder::open(&dev, &settings).unwrap();
+    let mut pointer = Pointer::default();
+    // A new duplication starts with the whole desktop as one picture.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while cap.next(Duration::from_millis(20), &mut pointer).unwrap() != Tick::Frame {
+        assert!(Instant::now() < deadline, "no first picture from {name}");
+    }
+    let mut dec = Decoder::hevc(lib);
+    let mut au = Vec::new();
+    for _ in 0..2 {
+        let key = enc
+            .encode(&mut |s| cap.fill(s).unwrap(), true, &mut au)
+            .unwrap();
+        assert!(key && !au.is_empty());
+        let row = dec.decode(&mut au, h as usize / 2);
+        assert_eq!(row.map(|r| r.len()), Some(w as usize));
+    }
+}

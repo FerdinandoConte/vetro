@@ -4,11 +4,15 @@
 //! - [`backend`]: which FFmpeg encoder runs per GPU vendor, its mandatory low-latency options,
 //!   and codec negotiation. Pure data, tested everywhere.
 //! - [`rate`]: delay-based rate control from the client's `LinkFeedback` (sections 7 and 9).
-//! - Windows: [`ffmpeg::FfmpegEncoder`] (FFmpeg loaded at run time, D3D11 zero-copy input) and
-//!   [`d3d11`] (device by adapter LUID, GPU test pattern).
+//! - [`Capture`]: the screen side of the same seam (section 5.2), and [`cursor`]: pointer shapes
+//!   turned into the protocol's cursor.
+//! - Windows: [`ffmpeg::FfmpegEncoder`] (FFmpeg loaded at run time, D3D11 zero-copy input),
+//!   [`d3d11`] (device by adapter LUID, GPU test pattern) and [`dda`] (Desktop Duplication on
+//!   that device, converted on the GPU into the encoder's surface).
 #![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
 
 pub mod backend;
+pub mod cursor;
 pub mod rate;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod retry;
@@ -16,12 +20,17 @@ mod retry;
 #[cfg(windows)]
 pub mod d3d11;
 #[cfg(windows)]
+pub mod dda;
+#[cfg(windows)]
 mod ffi;
 #[cfg(windows)]
 pub mod ffmpeg;
 
 pub use backend::Backend;
 pub use vetro_protocol::messages::Profile;
+
+use std::time::Duration;
+use vetro_protocol::messages::CursorShape;
 
 /// What the encoder is opened for: the negotiated profile and the client's display mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +74,64 @@ pub trait Encoder: Send {
     fn set_bitrate(&mut self, kbps: u32) -> Result<(), Error>;
 
     fn bitrate_kbps(&self) -> u32;
+}
+
+/// What one wait on the screen gave (ARCHITECTURE section 5.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tick {
+    /// The picture did not change (the pointer may have: see [`Pointer::moved`]).
+    Idle,
+    /// The picture changed: [`Capture::fill`] draws the new one.
+    Frame,
+    /// Windows shows the secure desktop (a UAC prompt, the lock screen), which this process may
+    /// not capture: no pictures until it goes. Capture keeps trying by itself.
+    Unavailable,
+}
+
+/// The pointer as capture last saw it. Capture sets the `*_changed` flags; the caller clears them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pointer {
+    /// Hotspot position in the captured monitor's pixels (may be off it).
+    pub x: i32,
+    pub y: i32,
+    pub visible: bool,
+    pub moved: bool,
+    /// The newest shape; `width == 0` until the first.
+    pub shape: CursorShape,
+    pub shape_changed: bool,
+}
+
+impl Default for Pointer {
+    fn default() -> Self {
+        Self {
+            x: 0,
+            y: 0,
+            visible: false,
+            moved: false,
+            shape: CursorShape {
+                width: 0,
+                height: 0,
+                hotspot_x: 0,
+                hotspot_y: 0,
+                rgba: Vec::new(),
+            },
+            shape_changed: false,
+        }
+    }
+}
+
+/// A monitor's picture and pointer (ARCHITECTURE section 12: one implementation per platform).
+pub trait Capture: Send {
+    /// What [`Capture::fill`] draws into: the encoder's input surface.
+    type Surface;
+
+    /// Waits up to `timeout` for the screen to change and updates `pointer`. `Err`: capture cannot
+    /// go on (the GPU was reset, the monitor changed size or went away).
+    fn next(&mut self, timeout: Duration, pointer: &mut Pointer) -> Result<Tick, Error>;
+
+    /// Draws the newest picture into `surface`, on the GPU. Valid after the first
+    /// [`Tick::Frame`], and again for the same picture (a keyframe on a still screen).
+    fn fill(&mut self, surface: &Self::Surface) -> Result<(), Error>;
 }
 
 #[cfg(all(test, windows))]

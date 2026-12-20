@@ -71,8 +71,20 @@ impl Backend {
     /// ends (IDR only on demand, through `forced_idr` and an I picture type), ultra-low-latency
     /// tuning. Intra refresh stays off: the client recovers with an IDR (section 7, "Loss
     /// recovery"), and it cannot yet tell when a refresh cycle has healed the picture.
+    ///
+    /// Colour: BT.709 at limited range, what capture's BGRA→NV12 conversion writes (and the GPU
+    /// test pattern's 16–226 luma), signalled in the bitstream so the decoder does not guess.
     pub fn options(self, profile: Profile) -> Vec<(&'static str, String)> {
         let mut o: Vec<(&'static str, String)> = vec![("bf", "0".into())];
+        o.extend(
+            [
+                ("color_primaries", "bt709"),
+                ("color_trc", "bt709"),
+                ("colorspace", "bt709"),
+                ("color_range", "tv"),
+            ]
+            .map(|(k, v)| (k, v.to_owned())),
+        );
         let p = |s: &str| s.to_owned();
         match self {
             Self::Qsv => {
@@ -299,6 +311,12 @@ mod tests {
             for p in PREFERENCE {
                 let o = b.options(p);
                 assert_eq!(opt(&o, "bf"), Some("0"), "{b:?} {p:?}: no B-frames");
+                assert_eq!(
+                    opt(&o, "colorspace"),
+                    Some("bt709"),
+                    "{b:?}: what capture writes"
+                );
+                assert_eq!(opt(&o, "color_range"), Some("tv"), "{b:?}: limited range");
                 let g: i64 = opt(&o, "g").unwrap().parse().unwrap();
                 assert!(g >= 65_535, "{b:?}: a GOP that does not end");
                 let names: Vec<_> = o.iter().map(|(n, _)| *n).collect();

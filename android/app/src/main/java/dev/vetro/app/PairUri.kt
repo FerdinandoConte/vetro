@@ -17,7 +17,7 @@ class PairUri(
      * is skipped. With no match (a routed LAN) the first address.
      */
     fun dialAddress(local: List<Pair<String, Int>>): String =
-        addresses.firstOrNull { a -> local.any { (l, p) -> sameNet(a, l, p) } } ?: addresses.first()
+        addresses.firstOrNull { onLink(it, local) } ?: addresses.first()
 
     companion object {
         private const val PREFIX = "vetro://pair?"
@@ -51,6 +51,9 @@ class PairUri(
 
         private fun v4(s: String): Long? =
             if (IPV4.matches(s)) s.split('.').fold(0L) { n, o -> n * 256 + o.toInt() } else null
+
+        /** Whether [a] is in one of the tablet's IPv4 networks [local] (address, prefix length). */
+        fun onLink(a: String, local: List<Pair<String, Int>>) = local.any { (l, p) -> sameNet(a, l, p) }
 
         /** Whether IPv4 [a] is in the network of [local]/[prefix]; IPv6 never is. */
         private fun sameNet(a: String, local: String, prefix: Int): Boolean {

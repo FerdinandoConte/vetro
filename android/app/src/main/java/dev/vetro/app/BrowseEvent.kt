@@ -16,15 +16,25 @@ sealed interface BrowseEvent {
     ) : BrowseEvent {
         /**
          * The stored host this advertisement belongs to, with the address and port it is seen
-         * at now (the stored address is kept while it is still advertised); null when no stored
-         * pin matches. Connect to the result: its fingerprint is the stored pin, which the TLS
+         * at now; null when no stored pin matches. The stored address is kept while it is
+         * advertised and on one of the tablet's own networks ([local], see
+         * [PairUri.dialAddress]); otherwise the first advertised address that is, so an unplugged
+         * cable or a new tethering subnet (Android 11+ picks one each time) falls back to a live
+         * link. When no advertised address is on-link (a routed LAN) the stored one is kept while
+         * advertised, else the first. Connect to the result: its fingerprint is the stored pin, which the TLS
          * handshake checks. Save it only once [VetroCore.nativePaired] is true for that session:
          * the address comes from an unauthenticated record, and a forged one must cost one failed
          * attempt, never the stored address.
          */
-        fun refresh(paired: List<PairedHost>): PairedHost? {
+        fun refresh(paired: List<PairedHost>, local: List<Pair<String, Int>>): PairedHost? {
             val p = paired.firstOrNull { it.fingerprint.contentEquals(fingerprint) } ?: return null
-            val address = if (p.address in addresses) p.address else addresses.first()
+            val onLink = addresses.filter { PairUri.onLink(it, local) }
+            val address = when {
+                p.address in onLink -> p.address
+                onLink.isNotEmpty() -> onLink.first()
+                p.address in addresses -> p.address
+                else -> addresses.first()
+            }
             return PairedHost(p.fingerprint, address, port)
         }
     }

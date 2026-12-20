@@ -291,14 +291,20 @@ Con il cavo il tablet si collega al PC come una piccola rete via USB: il **Tethe
 **Una volta sola, con il Tethering USB acceso** (serve l'amministratore, quindi lo fai tu):
 1. Collega il tablet con il cavo e accendi il **Tethering USB**. Aspetta una decina di secondi.
 2. Apri PowerShell **come amministratore** (tasto Start, scrivi `PowerShell`, tasto destro, **Esegui come amministratore**; a "Consentire a questa app di apportare modifiche?" premi **Sì**) e incolla questa riga:
-   `Get-NetAdapter | Where-Object InterfaceDescription -Match 'Remote NDIS|RNDIS|UsbNcm' | ForEach-Object { Set-NetConnectionProfile -InterfaceIndex $_.ifIndex -NetworkCategory Private; Set-NetIPInterface -InterfaceIndex $_.ifIndex -InterfaceMetric 500 }`
-3. Se non compare niente di rosso, è fatto. Chiudi quella finestra.
+   `Get-NetAdapter | Where-Object InterfaceDescription -Match 'Remote NDIS|RNDIS|UsbNcm' | ForEach-Object { Set-NetConnectionProfile -InterfaceIndex $_.ifIndex -NetworkCategory Private -ErrorAction Stop; Set-NetIPInterface -InterfaceIndex $_.ifIndex -InterfaceMetric 500 -ErrorAction Stop; "Fatto: $($_.Name), numero $($_.ifIndex)" }`
+3. Deve comparire una riga come `Fatto: Ethernet 3, numero 21` (il nome e il numero cambiano da PC a PC). Segnati il **numero**: serve solo se un giorno vuoi annullare. Poi chiudi quella finestra.
+   - **Non compare niente:** la riga non ha trovato il cavo, cioè il Tethering USB è spento o non è ancora pronto. Accendilo, aspetta dieci secondi e rifai il punto 2.
+   - **Compare una scritta rossa e niente `Fatto`:** di solito Windows sta ancora riconoscendo la rete del cavo. Aspetta mezzo minuto e rifai il punto 2. Se succede ancora, copia la scritta rossa a Claude.
 
 **Cosa fa, in parole semplici:**
 - **Rete Privata:** Windows segna la rete del cavo come *Pubblica*, e il firewall di Vetro vale solo per le reti private (sezione 13): così il tablet verrebbe bloccato. La riga la segna come **Privata**, come il Wi-Fi di casa.
 - **Internet resta sul Wi-Fi:** senza questo passo Windows può decidere di andare su Internet **attraverso il tablet**, passando dal cavo (il PC "ruba" la connessione del tablet). Il video ne soffre e, se il tablet usa i dati del telefono, li consuma. La riga dice a Windows di usare il cavo solo per Vetro e il Wi-Fi per Internet.
 
-Se la riga non trova il cavo (Tethering USB spento), non fa niente e non dà errori: accendilo e rifalla. Windows di solito se lo ricorda; se una prova via cavo ti dice di nuovo "Pubblica", oppure il motore scrive `carries this PC's default route`, rifai il punto 2.
+Windows di solito se lo ricorda; se una prova via cavo ti dice di nuovo "Pubblica", oppure il motore scrive `carries this PC's default route`, rifai il punto 2.
+
+**Per annullare** (di solito non serve): in PowerShell come amministratore, con il Tethering USB acceso, scrivi questa riga mettendo al posto di `N` il numero che hai segnato al punto 3 (se non l'hai segnato, rifai la riga del punto 2: lo riscrive):
+`Set-NetIPInterface -InterfaceIndex N -AutomaticMetric Enabled`
+Così Windows torna a decidere da solo quale rete usare per Internet. La rete del cavo resta Privata; se vuoi rimetterla Pubblica: `Set-NetConnectionProfile -InterfaceIndex N -NetworkCategory Public` (poi però Vetro non passa più dal cavo).
 
 Per una prova **via Wi-Fi** spegni il Tethering USB: altrimenti il tablet userebbe il cavo. La prova di velocità con `-Transport wifi` si ferma e te lo dice.
 

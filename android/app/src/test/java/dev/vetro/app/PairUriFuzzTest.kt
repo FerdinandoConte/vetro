@@ -17,6 +17,7 @@ class PairUriFuzzTest {
         assertEquals(s, 16, u.token.size)
         assertTrue(s, u.addresses.isNotEmpty() && u.addresses.none { it.isEmpty() })
         assertTrue(s, u.port in 1..65535)
+        assertTrue(s, u.dialAddress(listOf("10.0.0.1" to rnd.nextInt(40) - 4)) in u.addresses)
     }
 
     @Test fun randomStringsNeverThrow() {

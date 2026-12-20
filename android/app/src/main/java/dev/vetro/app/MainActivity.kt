@@ -280,9 +280,10 @@ class MainActivity : ComponentActivity() {
             if (Discovery.showNoHostsHint(timedOut, discovered)) {
                 Text("No PC found. Check that the tablet and the PC are on the same Wi-Fi and that the PC network is set to Private.")
             }
+            val local = if (discovered.isEmpty()) emptyList() else localNetworks() // read when the list changes
             for (f in discovered) {
                 // A stored pin seen at its current address: connect with the pin. Unknown hosts are for information only.
-                val known = f.refresh(hosts)
+                val known = f.refresh(hosts, local)
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     Column {
                         Text(f.name)

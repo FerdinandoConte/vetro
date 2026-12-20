@@ -438,6 +438,13 @@ mod tests {
         Display::new(Box::new(fake.clone()), GRACE, Some(marker.into()))
     }
 
+    /// The owner changes the desktop between two of the timer's tries, never in the middle of
+    /// one: a try reads the fake more than once, and a change in between would mix two desktops.
+    fn change(fake: &Fake, d: &Display, preset: Preset, layout: &str) {
+        let _between_tries = d.lock();
+        fake.set(preset, layout);
+    }
+
     #[test]
     fn the_marker_is_there_exactly_while_the_monitor_is_not_as_it_was() {
         let (fake, d, marker) = marked("marker");
@@ -522,7 +529,7 @@ mod tests {
                     *fake.stuck.lock().unwrap() = u32::MAX;
                     d.recover();
                 }
-                fake.set(preset, layout);
+                change(&fake, &d, preset, layout);
                 if trying {
                     eventually(|| !marker.exists());
                     *fake.stuck.lock().unwrap() = 0;
@@ -554,7 +561,7 @@ mod tests {
             d.recover();
             std::thread::sleep(GRACE * 2);
             assert_eq!(Marker::load(&marker).unwrap(), Some(noted), "untouched");
-            fake.set(Preset::Extend, opened);
+            change(&fake, &d, Preset::Extend, opened);
             eventually(|| !marker.exists());
             assert_eq!(fake.now().0, end);
         }

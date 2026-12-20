@@ -39,6 +39,12 @@ object VetroCore {
     /** Once per handle, before the surface is destroyed. Returns within about 500 ms. */
     @JvmStatic external fun nativeStop(handle: Long)
 
+    /**
+     * Queues [count] touch/pen records of [InputMapper.RECORD] longs from [events] (built by
+     * [InputMapper]); [nowNanos] is System.nanoTime() read just before. UI thread only; never blocks.
+     */
+    @JvmStatic external fun nativeInput(handle: Long, nowNanos: Long, events: LongArray, count: Int)
+
     // mDNS browse (ARCHITECTURE section 6.2, JNI browse). Hold the WifiManager.MulticastLock
     // from before nativeBrowseStart until after nativeBrowseStop, or nothing is found.
 

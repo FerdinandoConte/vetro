@@ -8,6 +8,7 @@
 //! - [`discovery`]: mDNS browse for hosts on the LAN (M1-13).
 //! - `browse`: that browse behind opaque handles and one text line per event, for the JNI
 //!   (#43); platform-neutral so x86 tests cover it.
+//! - [`input`]: touch and pen from the app to the host's input stream (M1-10).
 //! - [`telemetry`]: per-frame stage times and lock-free session counters.
 //! - `release`: the hand-off of decoded buffers to the thread that releases them.
 //! - `android` (Android only): the NDK `AMediaCodec` decoder and the JNI surface for the app.
@@ -25,6 +26,7 @@ pub mod clock;
 mod decoder;
 pub mod discovery;
 mod feedback;
+pub mod input;
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 mod release;
 pub mod session;

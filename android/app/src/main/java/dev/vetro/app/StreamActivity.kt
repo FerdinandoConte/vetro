@@ -3,6 +3,7 @@ package dev.vetro.app
 import android.app.Activity
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.os.Build
 import android.os.Bundle
@@ -10,6 +11,7 @@ import android.os.Handler
 import android.os.Looper
 import android.view.Choreographer
 import android.view.Gravity
+import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.SurfaceHolder
@@ -27,8 +29,9 @@ import kotlin.math.roundToInt
 /**
  * Full-screen stream: an immersive SurfaceView the Rust client decodes into, held at the panel's
  * highest refresh rate, screen kept on, with a small HUD (state and the vsync rate this window
- * really gets; per-stage latency arrives with the telemetry JNI of M1-11). A three-finger tap
- * shows or hides the HUD (ARCHITECTURE section 6.1).
+ * really gets; per-stage latency arrives with the telemetry JNI of M1-11). Touch and pen on the
+ * picture go to the PC ([InputMapper], unbuffered: every sample as the panel reports it); a
+ * three-finger tap also shows or hides the HUD (ARCHITECTURE section 6.1).
  */
 class StreamActivity : Activity(), SurfaceHolder.Callback {
     companion object {
@@ -52,6 +55,9 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
     private var streamW = 0 // the size sent to the host: the panel mode, landscape; the picture keeps this ratio in any window
     private var streamH = 0
     private lateinit var root: FrameLayout
+    private val input = InputMapper { records, count ->
+        if (handle != 0L) VetroCore.nativeInput(handle, System.nanoTime(), records, count)
+    }
 
     // The Rust session thread is the only writer of state; reading it here is cheap, so poll.
     private val poll = object : Runnable {
@@ -120,6 +126,9 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
             // MediaCodec scales to the whole surface, so the surface itself takes the stream's shape.
             addOnLayoutChangeListener { _, l, t, r, b, _, _, _, _ ->
                 val p = Letterbox.fit(r - l, b - t, streamW, streamH)
+                input.picture = p // the same rectangle the picture is drawn in
+                // Edge swipes over the picture are input, not system gestures (Android caps how much it honours).
+                systemGestureExclusionRects = listOf(Rect(p.left, p.top, p.left + p.width, p.top + p.height))
                 val lp = surfaceView.layoutParams
                 if (p.width > 0 && (lp.width != p.width || lp.height != p.height)) {
                     lp.width = p.width
@@ -128,6 +137,10 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
                 }
             }
         }
+        // Touches start on the SurfaceView, which does not take them, so they come back to root.
+        root.setOnTouchListener { _, ev -> onPointer(ev) }
+        root.setOnHoverListener { _, ev -> input.onMotion(ev) }
+        root.requestUnbufferedDispatch(InputDevice.SOURCE_CLASS_POINTER)
         setContentView(root)
         hideSystemBars() // after setContentView: before it there is no decor view and the platform getter throws (issue #20)
         showHud()
@@ -151,7 +164,8 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
         super.onPause()
     }
 
-    override fun onTouchEvent(event: MotionEvent): Boolean {
+    private fun onPointer(event: MotionEvent): Boolean {
+        input.onMotion(event)
         if (event.actionMasked == MotionEvent.ACTION_POINTER_DOWN && event.pointerCount == 3) {
             hudVisible = !hudVisible
             showHud()
@@ -214,6 +228,7 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
             (mode.refreshRate * 1000).roundToInt(),
             resources.displayMetrics.densityDpi,
         )
+        input.reset() // the new session's host has no pointers
         message = if (handle == 0L) "Invalid connection settings." else "Connecting to ${host.address}:${host.port}..."
         if (handle != 0L) ui.post(poll)
         showHud()

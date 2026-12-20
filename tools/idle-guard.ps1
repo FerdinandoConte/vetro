@@ -11,6 +11,11 @@
     idle (>= 10 min):                        priority normal, all logical CPUs, pause while free RAM < 1 GB.
     bench_ok: idle, on AC power and CPU load < 20 %. Otherwise a benchmark run is marked noisy.
 
+.PARAMETER CpuSeconds
+  CPU load is the mean of this many consecutive one-second readings (default 1: one reading, as
+  before, for the build checks). The HIL harness passes 5 at both of its validity checks so a
+  short spike (the run's own teardown) does not decide bench_ok (#115). Only CPU load depends on it.
+
 .PARAMETER SelfTest
   Checks the policy logic against the expected table and exits (0 = pass, non-zero = fail). Reads no sensors.
 
@@ -21,7 +26,10 @@
   powershell -NoProfile -ExecutionPolicy Bypass -File tools\idle-guard.ps1 -SelfTest
 #>
 [CmdletBinding()]
-param([switch]$SelfTest)
+param(
+    [ValidateRange(1, 60)][int]$CpuSeconds = 1,
+    [switch]$SelfTest
+)
 
 $ErrorActionPreference = 'Stop'
 
@@ -59,7 +67,7 @@ function Get-IdlePolicy {
         [double]$IdleMinutes,
         [bool]$OnAc,
         [double]$FreeRamGb,
-        [double]$CpuLoadPct,
+        [Nullable[double]]$CpuLoadPct,
         [int]$LogicalCpus
     )
     $active = $IdleMinutes -lt $IdleThresholdMinutes
@@ -74,7 +82,8 @@ function Get-IdlePolicy {
         $priority = 'normal'
         $pause    = $FreeRamGb -lt $RamPauseIdleGb
     }
-    $benchOk = (-not $active) -and $OnAc -and ($CpuLoadPct -lt $BenchMaxCpuPct)
+    # An unknown CPU load cannot show it is under the limit.
+    $benchOk = (-not $active) -and $OnAc -and ($null -ne $CpuLoadPct) -and ($CpuLoadPct -lt $BenchMaxCpuPct)
     [pscustomobject]@{
         mode     = $mode
         max_jobs = [int]$maxJobs
@@ -84,11 +93,25 @@ function Get-IdlePolicy {
     }
 }
 
+# Mean of the per-second CPU readings; a missing reading ($null, some VMs report none) is skipped.
+function Get-CpuAverage([object[]]$Samples) {
+    $vals = @($Samples | Where-Object { $null -ne $_ })
+    # No reading at all: $null (CPU unknown), so callers such as Wait-BuildSlot still get their JSON.
+    if ($vals.Count -eq 0) { return $null }
+    ($vals | Measure-Object -Average).Average
+}
+
 function Assert-Policy {
     param($Name, $Policy, $Mode, $MaxJobs, $Priority, $Pause, $BenchOk)
     $ok = ($Policy.mode -eq $Mode) -and ($Policy.max_jobs -eq $MaxJobs) -and ($Policy.priority -eq $Priority) `
           -and ($Policy.pause -eq $Pause) -and ($Policy.bench_ok -eq $BenchOk)
     if (-not $ok) { throw "SelfTest FAILED: $Name -> $($Policy | ConvertTo-Json -Compress)" }
+    Write-Host "ok   $Name"
+    $script:Passed++
+}
+
+function Assert-Cpu($Name, $Actual, $Expected) {
+    if ([Math]::Abs($Actual - $Expected) -gt 1e-9) { throw "SelfTest FAILED: $Name -> $Actual (expected $Expected)" }
     Write-Host "ok   $Name"
     $script:Passed++
 }
@@ -128,6 +151,17 @@ function Invoke-SelfTest {
     # Raw values are compared, not rounded ones: 9.96 min rounds to 10.0 but is still owner-active.
     Assert-Policy 'active 9.96 min (rounds to 10.0) is owner-active' `
         (Get-IdlePolicy 9.96 $true 10 5 16) 'owner-active' 8 'below-normal' $false $false
+
+    # CPU averaging (#115): one teardown spike no longer decides; nothing is subtracted.
+    Assert-Cpu 'one sample is itself' (Get-CpuAverage @(57)) 57
+    Assert-Cpu 'run 31 shape: a 57 % spike among quiet seconds averages under 20 %' (Get-CpuAverage @(57, 5, 4, 6, 5)) 15.4
+    Assert-Cpu 'a sustained load stays over 20 %' (Get-CpuAverage @(35, 30, 28, 33, 31)) 31.4
+    Assert-Cpu 'a missing reading is skipped, not counted as 0' (Get-CpuAverage @(10, $null, 20)) 15
+    if ($null -ne (Get-CpuAverage @($null))) { throw 'SelfTest FAILED: no readings must give $null (CPU unknown)' }
+    Write-Host 'ok   no readings at all: CPU unknown ($null), no throw'
+    $script:Passed++
+    Assert-Policy 'idle 30 min, AC, CPU unknown -> bench not ok' `
+        (Get-IdlePolicy 30 $true 10 $null 16) 'idle' 16 'normal' $false $false
     Write-Host "SelfTest passed ($script:Passed cases)."
 }
 
@@ -150,10 +184,19 @@ $sps = New-Object VetroNative.SYSTEM_POWER_STATUS
 if (-not [VetroNative.Win]::GetSystemPowerStatus([ref]$sps)) { throw 'GetSystemPowerStatus failed' }
 $onAc = ($sps.ACLineStatus -ne 0)
 
-# Free physical RAM (Win32_OperatingSystem reports KB); CPU load: average over all processors (%).
+# Free physical RAM (Win32_OperatingSystem reports KB).
 $os         = Get-CimInstance -ClassName Win32_OperatingSystem
 $freeGbRaw  = $os.FreePhysicalMemory / 1MB
-$cpuLoadRaw = (Get-CimInstance -ClassName Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average
+# CPU load (%, mean over all processors). Each Win32_Processor query takes about 1 s because the
+# provider measures LoadPercentage over that second (measured: 1.03-1.05 s per query), so
+# back-to-back queries cover -CpuSeconds consecutive seconds, all after this script's own start.
+# Averaging rather than waiting for a quiet moment (#115): both HIL checks then mean the same thing
+# and the guard needs no knowledge of the caller's processes; a short teardown spike is diluted,
+# a load that lasts the window still fails. Nothing is subtracted: the rule stays "CPU < 20 %".
+$cpuSamples = for ($i = 0; $i -lt $CpuSeconds; $i++) {
+    (Get-CimInstance -ClassName Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average
+}
+$cpuLoadRaw = Get-CpuAverage @($cpuSamples)
 $idleMinutesRaw = $idleMs / 60000
 
 # The policy uses the raw values; rounding is applied only to the printed JSON.
@@ -164,6 +207,7 @@ $policy = Get-IdlePolicy -IdleMinutes $idleMinutesRaw -OnAc $onAc -FreeRamGb $fr
     idle_minutes = [Math]::Round($idleMinutesRaw, 1)
     on_ac       = $onAc
     free_ram_gb = [Math]::Round($freeGbRaw, 2)
-    cpu_load_pct = [int][Math]::Round($cpuLoadRaw)
+    # -1 = no CPU reading: vetro-hil parses a number here, and bench_ok is false then.
+    cpu_load_pct = if ($null -eq $cpuLoadRaw) { -1 } else { [int][Math]::Round($cpuLoadRaw) }
     policy      = $policy
 } | ConvertTo-Json -Depth 4

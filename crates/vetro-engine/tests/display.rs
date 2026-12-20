@@ -1,6 +1,6 @@
 //! The virtual monitor through real sessions, with a fake display: created in the client's
 //! mode, kept for the grace period, switched on a new mode, removed at start and stop, and a
-//! host error when it cannot be created. Nothing here touches the PC's screens.
+//! host error (code 5 or 4) when it cannot be created. Nothing here touches the PC's screens.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -24,7 +24,8 @@ struct Fake(Arc<Mutex<Inner>>);
 struct Inner {
     /// The monitor's mode while it is on the desktop.
     on: Option<Mode>,
-    driver_missing: bool,
+    /// What `create` fails with, if anything.
+    fail: Option<DisplayError>,
     calls: Vec<String>,
 }
 
@@ -38,8 +39,8 @@ impl VirtualDisplay for Fake {
 
     fn create(&mut self, mode: Mode) -> Result<Monitor, DisplayError> {
         let mut s = self.0.lock().unwrap();
-        if s.driver_missing {
-            return Err(DisplayError::DriverMissing);
+        if let Some(e) = s.fail.clone() {
+            return Err(e);
         }
         s.calls.push(format!("create {mode}"));
         s.on = Some(mode);
@@ -231,10 +232,10 @@ async fn the_monitor_follows_the_sessions() {
     assert!(!marker.exists());
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_monitor_that_cannot_be_created_is_a_host_error() {
+/// The session `create` fails in, with `fail`: how the host closed it, and the tray's reason.
+async fn refused(fail: DisplayError) -> Error {
     let fake = Fake::default();
-    fake.0.lock().unwrap().driver_missing = true;
+    fake.0.lock().unwrap().fail = Some(fail.clone());
     let e = start(&fake);
     let t = tablet();
     let mut a = t
@@ -242,16 +243,41 @@ async fn a_monitor_that_cannot_be_created_is_a_host_error() {
         .await
         .unwrap();
     assert_eq!(stream(&mut a, 60_000, Profile::HevcMain).await, None);
-    assert!(matches!(closed_with(&a).await, Error::HostError));
+    let closed = closed_with(&a).await;
     let reason = || e.control.status().problem;
-    assert_eq!(reason(), Some(DisplayError::DriverMissing.to_string()));
+    assert_eq!(reason(), Some(fail.to_string()));
 
-    // Back again (the driver was re-enabled): the next connection works.
-    fake.0.lock().unwrap().driver_missing = false;
+    // Back again (the PC was fixed): the next connection works.
+    fake.0.lock().unwrap().fail = None;
     let mut b = t.connect(e.addr, e.fp, None).await.unwrap();
     assert!(stream(&mut b, 60_000, Profile::HevcMain).await.is_some());
     assert_eq!(reason(), None, "gone once a stream starts");
     e.stop().await;
+    closed
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_driver_is_a_host_setup_error() {
+    // Code 5: the tablet does not retry what only the owner can fix (#88).
+    let closed = refused(DisplayError::DriverMissing).await;
+    assert!(matches!(closed, Error::HostSetup), "{closed:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mode_the_driver_does_not_offer_is_a_host_setup_error() {
+    let fail = DisplayError::ModeNotOffered {
+        wanted: Mode::from_mhz(2960, 1848, 60_000),
+        offered: vec![Mode::from_mhz(1920, 1080, 60_000)],
+    };
+    let closed = refused(fail).await;
+    assert!(matches!(closed, Error::HostSetup), "{closed:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn any_other_display_failure_stays_a_host_error() {
+    // Windows refusing a display change can pass: code 4, which the tablet retries.
+    let closed = refused(DisplayError::Os("SetDisplayConfig failed".into())).await;
+    assert!(matches!(closed, Error::HostError), "{closed:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

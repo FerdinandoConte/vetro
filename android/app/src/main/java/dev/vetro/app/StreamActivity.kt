@@ -298,6 +298,7 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
             VetroCore.STATE_HOST_ERROR -> "PC error: the PC could not start or keep the stream. Open Vetro on the PC to see why, then connect again."
             VetroCore.STATE_RECONNECTING -> "PC error: reconnecting..."
             VetroCore.STATE_STALLED -> "No picture: the stream is stuck. Go back and connect again."
+            VetroCore.STATE_HOST_SETUP -> "The PC is not ready for this tablet: its virtual monitor is missing or does not offer this screen mode. Look at Vetro on the PC to fix it, then connect again."
             else -> "Connection failed. Check the Wi-Fi, the address and that the PC engine is running."
         }
         showHud()

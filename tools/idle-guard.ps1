@@ -67,7 +67,7 @@ function Get-IdlePolicy {
         [double]$IdleMinutes,
         [bool]$OnAc,
         [double]$FreeRamGb,
-        [double]$CpuLoadPct,
+        [Nullable[double]]$CpuLoadPct,
         [int]$LogicalCpus
     )
     $active = $IdleMinutes -lt $IdleThresholdMinutes
@@ -82,7 +82,8 @@ function Get-IdlePolicy {
         $priority = 'normal'
         $pause    = $FreeRamGb -lt $RamPauseIdleGb
     }
-    $benchOk = (-not $active) -and $OnAc -and ($CpuLoadPct -lt $BenchMaxCpuPct)
+    # An unknown CPU load cannot show it is under the limit.
+    $benchOk = (-not $active) -and $OnAc -and ($null -ne $CpuLoadPct) -and ($CpuLoadPct -lt $BenchMaxCpuPct)
     [pscustomobject]@{
         mode     = $mode
         max_jobs = [int]$maxJobs
@@ -95,7 +96,8 @@ function Get-IdlePolicy {
 # Mean of the per-second CPU readings; a missing reading ($null, some VMs report none) is skipped.
 function Get-CpuAverage([object[]]$Samples) {
     $vals = @($Samples | Where-Object { $null -ne $_ })
-    if ($vals.Count -eq 0) { throw 'no CPU reading (Win32_Processor.LoadPercentage was empty)' }
+    # No reading at all: $null (CPU unknown), so callers such as Wait-BuildSlot still get their JSON.
+    if ($vals.Count -eq 0) { return $null }
     ($vals | Measure-Object -Average).Average
 }
 
@@ -155,11 +157,11 @@ function Invoke-SelfTest {
     Assert-Cpu 'run 31 shape: a 57 % spike among quiet seconds averages under 20 %' (Get-CpuAverage @(57, 5, 4, 6, 5)) 15.4
     Assert-Cpu 'a sustained load stays over 20 %' (Get-CpuAverage @(35, 30, 28, 33, 31)) 31.4
     Assert-Cpu 'a missing reading is skipped, not counted as 0' (Get-CpuAverage @(10, $null, 20)) 15
-    $msg = ''
-    try { Get-CpuAverage @($null) | Out-Null } catch { $msg = "$_" }
-    if ($msg -notlike '*no CPU reading*') { throw "SelfTest FAILED: no readings must throw, got '$msg'" }
-    Write-Host 'ok   no readings at all throws'
+    if ($null -ne (Get-CpuAverage @($null))) { throw 'SelfTest FAILED: no readings must give $null (CPU unknown)' }
+    Write-Host 'ok   no readings at all: CPU unknown ($null), no throw'
     $script:Passed++
+    Assert-Policy 'idle 30 min, AC, CPU unknown -> bench not ok' `
+        (Get-IdlePolicy 30 $true 10 $null 16) 'idle' 16 'normal' $false $false
     Write-Host "SelfTest passed ($script:Passed cases)."
 }
 
@@ -205,6 +207,7 @@ $policy = Get-IdlePolicy -IdleMinutes $idleMinutesRaw -OnAc $onAc -FreeRamGb $fr
     idle_minutes = [Math]::Round($idleMinutesRaw, 1)
     on_ac       = $onAc
     free_ram_gb = [Math]::Round($freeGbRaw, 2)
-    cpu_load_pct = [int][Math]::Round($cpuLoadRaw)
+    # -1 = no CPU reading: vetro-hil parses a number here, and bench_ok is false then.
+    cpu_load_pct = if ($null -eq $cpuLoadRaw) { -1 } else { [int][Math]::Round($cpuLoadRaw) }
     policy      = $policy
 } | ConvertTo-Json -Depth 4

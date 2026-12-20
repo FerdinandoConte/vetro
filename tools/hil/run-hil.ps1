@@ -442,8 +442,9 @@ $ended = Read-Engine ($Seconds + $WarmupSec) '(ended|EXITED)'
 Stop-Engine
 if ($ended) { Stop-Run 3 'La sessione si e'' chiusa durante la misura: guarda engine.log e scrivi a Claude.' }
 
-# Stop-Engine waited for the engine to exit; the 5 s average dilutes what is left of its teardown
-# and of the guard's own start, which one instant reading took for load (#115, runs 31 and 33).
+# Stop-Engine waited for the engine to exit; settle 5 s so its teardown (one reading of 57 % in
+# run 31) falls outside the 5 s mean that follows (#115).
+Start-Sleep -Seconds 5
 $guardEnd = Join-Path $runDir 'guard-end.json'
 (Get-Guard $GuardCpuSec).Text | Out-File -Encoding utf8 $guardEnd
 

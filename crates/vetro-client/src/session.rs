@@ -17,8 +17,8 @@ use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
 use vetro_protocol::datagram::{Datagram, FragmentHeader, FrameFlags, FrameInfo, decode_datagram};
 use vetro_protocol::messages::{
-    ByeReason, Capabilities, ClockSample, CodecSupport, Configure, ControlMessage, Display,
-    KeyframeRequest, MAX_CODECS, PairToken, Profile, StreamMessage, TelemetryMessage,
+    ByeReason, Capabilities, CaptureState, ClockSample, CodecSupport, Configure, ControlMessage,
+    Display, KeyframeRequest, MAX_CODECS, PairToken, Profile, StreamMessage, TelemetryMessage,
 };
 use vetro_protocol::{PushOutcome, Reassembler, ReassemblerConfig};
 use vetro_transport::{Client, ClientLink, MsgSender, close_code};
@@ -250,6 +250,8 @@ async fn run_session<D: Decoder>(
         // A video fragment that came before `Configure` (not expected: the host configures
         // first, but datagrams can overtake the control stream). It may have been the keyframe.
         let mut early: Option<u32> = None;
+        // `seq` of the newest cursor position: older ones arriving late are dropped.
+        let mut cursor_seq: Option<u32> = None;
         let mut sync_tick = tokio::time::interval(CLOCK_SYNC_INTERVAL);
         sync_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         // Replaced by one frame interval on `Configure`.
@@ -300,13 +302,17 @@ async fn run_session<D: Decoder>(
                         }
                     }
                     Some(ControlMessage::Bye(b)) => return Ok(End::Bye(b.reason)),
-                    // Host capabilities are informational; cursor shapes arrive with M1-9.
+                    Some(ControlMessage::CursorShape(c)) => stats.overlay.set_shape(c),
+                    Some(ControlMessage::CaptureState(c)) => {
+                        stats.overlay.set_secure(c == CaptureState::SecureDesktop);
+                    }
+                    // Host capabilities are informational.
                     Some(_) => {}
                     None => return Err(Error::Protocol("host ended the control stream")),
                 },
                 dgram = link.read_datagram() => {
                     let dgram = dgram?;
-                    if let Some((header, payload)) = video_fragment(&dgram, stats) {
+                    if let Some((header, payload)) = video_fragment(&dgram, stats, &mut cursor_seq) {
                         match &mut video {
                             None => early = Some(header.frame_id),
                             Some(v) => {
@@ -402,12 +408,24 @@ fn capabilities(d: &Display, profiles: Vec<Profile>) -> ControlMessage {
     })
 }
 
-/// The video fragment in `dgram`, if it is one. Cursor positions (M1-9) are skipped; anything
-/// that does not decode is a host bug, counted and discarded.
-fn video_fragment<'a>(dgram: &'a [u8], stats: &Stats) -> Option<(FragmentHeader, &'a [u8])> {
+/// The video fragment in `dgram`, if it is one. A cursor position newer than `cursor_seq` goes
+/// to the overlay (latest wins, section 7.1); anything that does not decode is a host bug,
+/// counted and discarded.
+fn video_fragment<'a>(
+    dgram: &'a [u8],
+    stats: &Stats,
+    cursor_seq: &mut Option<u32>,
+) -> Option<(FragmentHeader, &'a [u8])> {
     match decode_datagram(dgram) {
         Ok(Datagram::Video { header, payload }) => Some((header, payload)),
-        Ok(Datagram::Cursor(_)) => None,
+        Ok(Datagram::Cursor(p)) => {
+            // Wrapping comparison: a newer `seq` is less than half the range ahead.
+            if cursor_seq.is_none_or(|last| p.seq.wrapping_sub(last).cast_signed() > 0) {
+                *cursor_seq = Some(p.seq);
+                stats.overlay.set_position(p.x, p.y, p.visible);
+            }
+            None
+        }
         Err(_) => {
             stats.bad_datagram();
             None
@@ -666,22 +684,37 @@ mod tests {
     }
 
     #[test]
-    fn undecodable_datagrams_are_counted_and_cursor_positions_skipped() {
+    fn undecodable_datagrams_are_counted_and_cursor_positions_kept_newest_first() {
         let stats = Stats::default();
-        assert!(video_fragment(&[], &stats).is_none());
-        assert!(video_fragment(&[9, 1, 2], &stats).is_none());
-        let mut cursor = Vec::new();
-        vetro_protocol::datagram::encode_cursor(
-            &vetro_protocol::datagram::CursorPosition {
-                seq: 1,
-                x: 0,
-                y: 0,
-                visible: true,
-            },
-            &mut cursor,
-        );
-        assert!(video_fragment(&cursor, &stats).is_none());
+        let mut seq = None;
+        assert!(video_fragment(&[], &stats, &mut seq).is_none());
+        assert!(video_fragment(&[9, 1, 2], &stats, &mut seq).is_none());
         assert_eq!(stats.snapshot().bad_datagrams, 2);
+        let at = |seq: u32, x: i32| {
+            let mut d = Vec::new();
+            vetro_protocol::datagram::encode_cursor(
+                &vetro_protocol::datagram::CursorPosition {
+                    seq,
+                    x,
+                    y: 7,
+                    visible: true,
+                },
+                &mut d,
+            );
+            d
+        };
+        let x = |s: &Stats| (s.overlay.word() & 0xffff) as i16;
+        assert!(video_fragment(&at(u32::MAX, 5), &stats, &mut seq).is_none());
+        assert_eq!(x(&stats), 5);
+        // Newer across the wrap, then an older one that arrived late: dropped.
+        assert!(video_fragment(&at(1, 6), &stats, &mut seq).is_none());
+        assert!(video_fragment(&at(u32::MAX - 1, 9), &stats, &mut seq).is_none());
+        assert_eq!((x(&stats), seq), (6, Some(1)));
+        assert_eq!(
+            stats.snapshot().bad_datagrams,
+            2,
+            "positions are not bad datagrams"
+        );
     }
 
     #[test]

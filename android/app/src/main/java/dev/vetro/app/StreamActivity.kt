@@ -2,6 +2,7 @@ package dev.vetro.app
 
 import android.app.Activity
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Rect
 import android.graphics.Typeface
@@ -22,6 +23,7 @@ import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.TextView
 import android.widget.Toast
 import kotlin.math.roundToInt
@@ -31,7 +33,9 @@ import kotlin.math.roundToInt
  * highest refresh rate, screen kept on, with a small HUD (state and the vsync rate this window
  * really gets; per-stage latency arrives with the telemetry JNI of M1-11). Touch and pen on the
  * picture go to the PC ([InputMapper], unbuffered: every sample as the panel reports it); a
- * three-finger tap also shows or hides the HUD (ARCHITECTURE section 6.1).
+ * three-finger tap also shows or hides the HUD (ARCHITECTURE section 6.1). The PC's pointer is drawn
+ * over the picture (it travels apart from the video), and a banner says when the PC shows its secure
+ * desktop (M1-9).
  */
 class StreamActivity : Activity(), SurfaceHolder.Callback {
     companion object {
@@ -58,6 +62,11 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
     private val input = InputMapper { records, count ->
         if (handle != 0L) VetroCore.nativeInput(handle, System.nanoTime(), records, count)
     }
+    private lateinit var cursor: ImageView
+    private lateinit var banner: TextView
+    private var shapeGeneration = 0
+    private var hotspotX = 0
+    private var hotspotY = 0
 
     // The Rust session thread is the only writer of state; reading it here is cheap, so poll.
     private val poll = object : Runnable {
@@ -69,6 +78,7 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
     private val vsync = object : Choreographer.FrameCallback {
         override fun doFrame(frameTimeNanos: Long) {
             vsyncCount++
+            drawOverlay()
             Choreographer.getInstance().postFrameCallback(this)
         }
     }
@@ -119,9 +129,26 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
             textSize = 14f
             setPadding(24, 12, 24, 12)
         }
+        cursor = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_XY
+            pivotX = 0f
+            pivotY = 0f
+            visibility = View.GONE
+        }
+        banner = TextView(this).apply {
+            text = "The PC shows its sign-in prompt or a Windows permission prompt, which Vetro cannot show. The picture comes back when it closes."
+            setTextColor(Color.WHITE)
+            setBackgroundColor(0xCC202020.toInt())
+            textSize = 16f
+            gravity = Gravity.CENTER
+            setPadding(32, 20, 32, 20)
+            visibility = View.GONE
+        }
         root = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
             addView(surfaceView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER))
+            addView(cursor, FrameLayout.LayoutParams(0, 0, Gravity.TOP or Gravity.START))
+            addView(banner, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
             addView(hud, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START))
             // MediaCodec scales to the whole surface, so the surface itself takes the stream's shape.
             addOnLayoutChangeListener { _, l, t, r, b, _, _, _, _ ->
@@ -140,8 +167,8 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
         // Touches start on the SurfaceView, which does not take them, so they come back to root.
         root.setOnTouchListener { _, ev -> onPointer(ev) }
         root.setOnHoverListener { _, ev -> input.onMotion(ev) }
-        root.requestUnbufferedDispatch(InputDevice.SOURCE_CLASS_POINTER)
         setContentView(root)
+        root.requestUnbufferedDispatch(InputDevice.SOURCE_CLASS_POINTER) // once attached to the window
         hideSystemBars() // after setContentView: before it there is no decor view and the platform getter throws (issue #20)
         showHud()
     }
@@ -241,6 +268,9 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         ui.removeCallbacks(poll)
         if (handle == 0L) return
+        cursor.visibility = View.GONE
+        banner.visibility = View.GONE
+        shapeGeneration = 0 // the next session sends its own shape
         savePairing()
         VetroCore.nativeStop(handle)
         handle = 0L
@@ -271,6 +301,32 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
             else -> "Connection failed. Check the Wi-Fi, the address and that the PC engine is running."
         }
         showHud()
+    }
+
+    /** Once per vsync: the PC's pointer over the picture, and the secure-desktop banner. */
+    private fun drawOverlay() {
+        if (handle == 0L) return
+        val o = OverlayState.parse(VetroCore.nativeOverlay(handle))
+        banner.visibility = if (o.secureDesktop) View.VISIBLE else View.GONE
+        if (o.shapeGeneration != shapeGeneration) {
+            shapeGeneration = o.shapeGeneration
+            VetroCore.nativeCursorShape(handle)?.let { s ->
+                val (w, h) = s[0] to s[1]
+                hotspotX = s[2]
+                hotspotY = s[3]
+                cursor.setImageBitmap(Bitmap.createBitmap(s, 4, w, w, h, Bitmap.Config.ARGB_8888))
+                cursor.layoutParams = cursor.layoutParams.also { it.width = w; it.height = h }
+            }
+        }
+        val show = o.known && o.visible && shapeGeneration != 0
+        cursor.visibility = if (show) View.VISIBLE else View.GONE
+        if (!show) return
+        val picture = Letterbox.fit(root.width, root.height, streamW, streamH)
+        val p = CursorMap.place(picture, streamW, o.x, o.y, hotspotX, hotspotY)
+        cursor.translationX = p.left
+        cursor.translationY = p.top
+        cursor.scaleX = p.scale
+        cursor.scaleY = p.scale
     }
 
     private fun showHud() {

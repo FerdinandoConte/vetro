@@ -45,6 +45,15 @@ object VetroCore {
      */
     @JvmStatic external fun nativeInput(handle: Long, nowNanos: Long, events: LongArray, count: Int)
 
+    /** The PC's pointer and the secure-desktop flag, for [OverlayState.parse]. Cheap: poll it once per vsync. */
+    @JvmStatic external fun nativeOverlay(handle: Long): Long
+
+    /**
+     * The newest pointer shape: width, height, hotspot x, hotspot y, then width × height ARGB colours
+     * row by row; null before the first. Call it when [OverlayState.shapeGeneration] changes.
+     */
+    @JvmStatic external fun nativeCursorShape(handle: Long): IntArray?
+
     // mDNS browse (ARCHITECTURE section 6.2, JNI browse). Hold the WifiManager.MulticastLock
     // from before nativeBrowseStart until after nativeBrowseStop, or nothing is found.
 

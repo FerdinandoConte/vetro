@@ -1024,3 +1024,62 @@ async fn a_hang_while_probing_the_codecs_is_a_stall() {
     }
     assert!(!run.stats.snapshot().streaming);
 }
+
+/// The pointer and the secure-desktop state reach the overlay the app polls (M1-9): positions
+/// by datagram, newest first; the shape and `CaptureState` on the control stream.
+#[tokio::test]
+async fn cursor_and_secure_desktop_reach_the_overlay() {
+    use vetro_protocol::datagram::CursorPosition;
+    use vetro_protocol::messages::{CaptureState, CursorShape};
+
+    let rig = Rig::new(true);
+    let run = start(&rig, None, vec![]);
+    let mut h = configured(&rig, &run).await;
+    let overlay = || run.stats.overlay.word();
+    assert_eq!(overlay(), 0, "nothing yet");
+    let shape = CursorShape {
+        width: 2,
+        height: 1,
+        hotspot_x: 1,
+        hotspot_y: 0,
+        rgba: vec![9; 8],
+    };
+    h.control_tx
+        .send(&ControlMessage::CursorShape(shape.clone()))
+        .await
+        .unwrap();
+    h.control_tx
+        .send(&ControlMessage::CaptureState(CaptureState::SecureDesktop))
+        .await
+        .unwrap();
+    for (seq, x) in [(1, 10), (3, 30), (2, 20)] {
+        let pos = CursorPosition {
+            seq,
+            x,
+            y: -4,
+            visible: true,
+        };
+        h.send_cursor(&pos).unwrap();
+    }
+    // Shape generation 1, secure, known and visible, at (30, -4): seq 2 came late.
+    let want = 1 << 40 | 1 << 34 | 0b11 << 32 | u64::from(-4i16 as u16) << 16 | 30;
+    within(async {
+        while overlay() != want {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+    assert_eq!(run.stats.overlay.shape().as_deref(), Some(&shape));
+    h.control_tx
+        .send(&ControlMessage::CaptureState(CaptureState::Live))
+        .await
+        .unwrap();
+    within(async {
+        while overlay() & 1 << 34 != 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+    run.stop.send(()).unwrap();
+    within(run.task).await.unwrap().unwrap();
+}

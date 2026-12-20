@@ -35,8 +35,9 @@ param(
     [int]$Issue = 0,
     [switch]$NoPost,
     [ValidateRange(10, 3600)][int]$Seconds = 60,
-    # Engine test pattern: gpu-bars (always moving) or scripted (moving 10 s / still 10 s, per-phase summary).
-    [ValidateSet('gpu-bars', 'scripted', IgnoreCase = $false)][string]$Pattern = 'gpu-bars',
+    # Engine test pattern: gpu-bars (always moving) or scripted (moving 10 s / still 10 s, per-phase summary);
+    # desktop: no pattern, the virtual monitor's real desktop (M1-9; frames only while something on it moves; not gated).
+    [ValidateSet('gpu-bars', 'scripted', 'desktop', IgnoreCase = $false)][string]$Pattern = 'gpu-bars',
     # How long to wait for the PC to become idle (bench_ok) before measuring anyway as NOISY.
     [ValidateRange(0, 240)][int]$WaitIdleMinutes = 30,
     # Engine listening address ip:port, e.g. the USB tethering adapter's IPv4 with :47800. Default: the engine's own choice.
@@ -192,7 +193,8 @@ Invoke-Quiet { Invoke-Adb shell $DeviceBench $BenchFrames $BenchBytes 0 } | Out-
 
 # ---- 6. Engine session with the real encoder ----------------------------------------------
 $tele = Join-Path $runDir 'telemetry.jsonl'
-$engineArgs = "--no-vdd --test-pattern $Pattern --pair --telemetry-out `"$tele`""
+$engineArgs = "--pair --telemetry-out `"$tele`""
+if ($Pattern -cne 'desktop') { $engineArgs = "--no-vdd --test-pattern $Pattern $engineArgs" }
 if ($Bind) { $engineArgs += " --bind $Bind" }
 $psi = New-Object System.Diagnostics.ProcessStartInfo
 $psi.FileName = $EngineExe

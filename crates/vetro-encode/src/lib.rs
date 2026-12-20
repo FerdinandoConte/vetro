@@ -8,7 +8,8 @@
 //!   turned into the protocol's cursor.
 //! - Windows: [`ffmpeg::FfmpegEncoder`] (FFmpeg loaded at run time, D3D11 zero-copy input),
 //!   [`d3d11`] (device by adapter LUID, GPU test pattern) and [`dda`] (Desktop Duplication on
-//!   that device, converted on the GPU into the encoder's surface).
+//!   that device, converted on the GPU into the encoder's surface), and [`mmcss`] (the MMCSS
+//!   registration of the engine's hot-path threads, section 10).
 #![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
 
 pub mod backend;
@@ -25,6 +26,8 @@ pub mod dda;
 mod ffi;
 #[cfg(windows)]
 pub mod ffmpeg;
+#[cfg(windows)]
+pub mod mmcss;
 
 pub use backend::Backend;
 pub use vetro_protocol::messages::Profile;

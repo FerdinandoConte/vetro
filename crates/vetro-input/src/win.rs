@@ -18,9 +18,6 @@
 use crate::{Error, Injector, MAX_TOUCHES, Pen, PenPhase, Phase, Rect, Touch};
 use windows::Win32::Foundation::POINT;
 use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
-use windows::Win32::System::Threading::{
-    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
-};
 use windows::Win32::UI::Controls::{
     CreateSyntheticPointerDevice, DestroySyntheticPointerDevice, HSYNTHETICPOINTERDEVICE,
     POINTER_FEEDBACK_DEFAULT, POINTER_TYPE_INFO, POINTER_TYPE_INFO_0,
@@ -77,15 +74,16 @@ pub struct Synthetic {
 }
 
 impl Synthetic {
-    /// Creates both devices and prepares the calling thread (DPI awareness, high priority).
+    /// Creates both devices and makes the calling thread per-monitor DPI aware (v2).
+    ///
+    /// The thread's priority is the caller's: the engine's input thread registers with MMCSS
+    /// (section 10, #103). It no longer sets `THREAD_PRIORITY_HIGHEST`: MMCSS already raises a
+    /// registered thread above it (into the real-time range), and if MMCSS is unavailable the
+    /// capture thread runs at normal priority too, so input stays level with the video it acts on.
     pub fn new() -> Result<Self, Error> {
-        // SAFETY: plain calls on the current thread; a failure leaves it as it was.
+        // SAFETY: a plain call on the current thread; a failure leaves it as it was.
         unsafe {
             SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-            // Best effort: a normal priority still injects, only later under load.
-            // shortcut: THREAD_PRIORITY_HIGHEST, not MMCSS (section 10); MMCSS together with the
-            // capture and encode threads (#103).
-            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
         }
         Ok(Self {
             touch: Some(Device::new(PT_TOUCH, MAX_TOUCHES as u32)?),

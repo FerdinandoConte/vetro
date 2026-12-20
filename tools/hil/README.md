@@ -4,7 +4,8 @@ One hardware-in-the-loop run: the real engine on this PC streams the GPU test pa
 tablet, and the run's telemetry becomes per-stage p50/p95/p99, a performance gate against
 [`bench/baseline.json`](../../bench/baseline.json) and a Markdown summary posted to the milestone's
 tracking issue. Rules: [ARCHITECTURE §11](../../ARCHITECTURE.md#11-telemetry-and-measurement),
-[ADR-0012](../../docs/adr/0012-latency-slo-measurement.md).
+[ADR-0012](../../docs/adr/0012-latency-slo-measurement.md), gate rule
+[ADR-0018](../../docs/adr/0018-hil-gate-rule.md).
 
 - `run-hil.ps1`: the driver (build, install, wait for an idle PC, benches, engine session, post).
 - `vetro-hil` (this crate): reads the files and writes the summary. Unit- and property-tested,
@@ -23,17 +24,20 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\hil\run-hil.ps1 -Trans
 | `-Transport usb\|wifi` | Which link the tablet uses; picks the baseline and the §4 budgets. Required. |
 | `-Issue <n>` | Tracking issue to comment on (M1: 14). Required unless `-NoPost`. |
 | `-NoPost` | Write the summary locally only. |
-| `-Seconds <n>` | Measured time after the tablet connects (default 60; the first 2 s are warm-up). |
+| `-Seconds <n>` | Measured time after the tablet connects (default 120, ADR-0018; the first 2 s are warm-up). |
 | `-Pattern gpu-bars\|scripted\|desktop` | Engine test pattern (default `gpu-bars`, always moving). `scripted`: moving 10 s, then still 10 s (no frames, as a still desktop), repeated from the session's first frame; adds the per-phase section. Use it with `-Seconds 120` (six motion starts). `desktop` (M1-9): no pattern, the engine creates the virtual monitor and streams its real desktop, so frames come only while something on it moves (play a video or drag a window there); never gated. |
 | `-WaitIdleMinutes <n>` | How long to wait for `bench_ok` before measuring anyway as NOISY (default 30). |
 | `-Bind <ip:port>` | Engine address. Wi-Fi: optional. USB: must be the tethering adapter's IPv4; left out, the driver finds it and uses port 47800. |
 | `-SkipBuild` | Use the binaries already in `target/`. |
-| `-UpdateBaseline` | Write this run's percentiles into `bench/baseline.json` (valid `gpu-bars` runs only); merge by PR. |
+| `-UpdateBaseline` | Measure five `gpu-bars` runs on this clean commit (one Pair tap each; a run that does not qualify is repeated, at most 8 sessions) and write `bench/baseline.json` from them; merge by PR. The benches run before the first session only. |
+| `-Confirm` | Rerun the newest first failure (`bench/hil/raw/*/failing.json`) once, on the same commit. |
 | `-SelfTest` | Check the toolchain and USB tethering logic, then print what a run would pick on this PC. No tablet, no build; CI runs it. |
 
-Exit code: 0 done (gate passed, noisy, or no baseline yet), 10 performance gate failed,
-2 wrong parameters (1 if PowerShell rejects one itself), 3 setup, device or run problem (the
-message, in Italian, says what to do).
+Exit code: 0 done (gate passed or flaky, noisy, not gated, or baseline written), 10 performance
+gate failed and confirmed by the rerun, 11 rerun needed (a first failure: run again with
+`-Confirm`; an incomplete run or a stale baseline: the Gate line says why), 2 wrong parameters (1
+if PowerShell rejects one itself), 3 setup, device or run problem (the message, in Italian, says
+what to do).
 
 ## What the owner does
 
@@ -59,7 +63,10 @@ Every run (physical steps):
 2. PC on the charger. Start the command, then **do not touch the PC**: the run is valid only after
    10 minutes without input, on AC power and with CPU under 20 %. The tablet may be touched.
 3. When the PC beeps three times, unlock the tablet (the driver wakes its screen) and tap **Pair** (the pairing code is already in the
-   field; it is valid 5 minutes). Leave the tablet on the stream until the command ends.
+   field; it is valid 5 minutes). Leave the tablet on the stream until the command ends. With
+   `-UpdateBaseline` the PC beeps again for each of the five runs: one tap each.
+4. After exit 11 with "Prima prova fallita", run the same command again with `-Confirm` (one more
+   tap): only the same stage or cap failing again blocks the PR.
 
 Close any running `vetro-engine` (or the tray's engine) first: the run starts its own on port
 47800 and the tray pipe.
@@ -83,8 +90,16 @@ on its telemetry stream (per-frame times, clock samples, link reports):
 | `present` | output buffer → rendered (`OnFrameRendered`, API 33+; on the SM-X906B that is the release to the display surface, without the vsync wait: ARCHITECTURE §6.2 *Render time*) | client |
 | `total` | capture → rendered, without the display itself (not glass-to-glass) | host + aligned client |
 
-Client times are put on the host clock offline: a line through the low-RTT clock samples, so drift
-is corrected; its error is at most min RTT / 2. The summary also reports:
+Client times are put on the host clock offline: a line through the clock samples whose RTT is at
+most 2 × min RTT + 50 µs, so drift is corrected. Each kept sample is off by at most its RTT / 2, so
+a session's alignment is within its min RTT + 25 µs in the worst case (often about min RTT / 2);
+the error is constant within a session and differs between sessions. The summary also reports:
+- **completeness**: the host frame rate after the warm-up, the share of host frames with a client
+  record, and the telemetry drop counts of the engine and the app (ADR-0018);
+- **setup**: the keys (Windows major.minor.build, the tablet's Android version, the Wi-Fi band) and
+  the information fields (Windows UBR, GPU driver, the tablet's build fingerprint, the Wi-Fi
+  channel), and which information fields changed since the baseline;
+- **SLO cap**: `total`'s p50 and p99 against ADR-0012's SLOs;
 - **clock sync**: drift (ppm) and the error of the client's live estimate (minimum-RTT sample of
   the last 8, up to 8 s old) against the fit, versus the < 0.5 ms USB target;
 - **queueing**: transport minus its fastest frame, an upper bound of the host send-queue delay;
@@ -112,10 +127,32 @@ is corrected; its error is at most min RTT / 2. The summary also reports:
   p99 differences must be ≤ 1 ms. Each loopback pays send and receive on one device, so the sum
   over-counts the real path: over the limit means a cross-device probe comes before the exit plan.
 
-**Gate** (ADR-0012): a stage fails when its p99 is worse than the baseline's by more than 10 % or by
-more than 1 ms; a stage with a baseline that has no value in this run fails too. Stages whose
-baseline is `null` are not gated. A run where either idle-guard check (before the benches, after
-the session) is not `bench_ok` is **NOISY**: the summary says so, nothing is gated, exit code 0.
+**Gate** ([ADR-0018](../../docs/adr/0018-hil-gate-rule.md), in this order; the exit codes are
+`vetro-hil`'s, which `run-hil.ps1` maps 1 → 10 and 3 → 11):
+1. **NOISY**: either idle-guard check (before the benches, after the session) is not `bench_ok`.
+   Nothing is gated, exit 0 (exit 3 with `--confirm`: a noisy rerun does not count, repeat it).
+2. Only `gpu-bars` runs gate; USB runs are reported, not gated, until M1-14 (`USB_GATES`).
+3. **INCOMPLETE** (rerun, exit 3): a telemetry drop counter is missing (engine or app older than
+   ADR-0018) or above 0; the host frame rate is under 98 % of the baseline's; client records are
+   under 98 % of the host frames after the warm-up; or a gated stage (a stage with a baseline
+   value, and always `total`) has values for under 98 % of the frames it can have (host frames for
+   capture/encode/send, matched frames for the others). A stage with no value at all is not
+   incomplete: it fails below.
+4. **STALE BASELINE** (exit 3): a setup key differs from the baseline's. A changed information field
+   is listed and the run is gated as usual.
+5. **Check A**, the SLO cap: `total` p99 above 40 ms (USB) / 80 ms (Wi-Fi) or p50 above 20 / 30 ms
+   fails (`cap:p99`, `cap:p50`), whatever the baseline says; a missing `total` fails both.
+   **Check B**, per stage with a baseline value: Δ = run p99 − baseline p99 fails when
+   Δ > T = max(10 % × baseline p99, F, 2 × S). F is 0.25 ms, and for the clock-aligned stages
+   (`transport`, `total`) max(1 ms, R_base + R_run + 50 µs), R being the largest per-session min
+   RTT. S is the spread of the five baseline p99s. A gated stage the run lacks fails. `null`
+   baseline values never gate. The table shows S and T per stage.
+6. No failure: **PASS** (exit 0), or "SLO cap passed" when there is no baseline. A first failure
+   is **UNCONFIRMED** (exit 3): `vetro-hil` writes `failing.json` next to the summary (commit,
+   transport, the failed stages and caps), and the owner reruns with `-Confirm`. The rerun is
+   **FAIL** (exit 1, blocks the PR) when a named stage or cap fails again, else **FLAKY** (exit 0,
+   reported). The rerun must be the same commit and transport; a new push starts again.
+
 Both checks run `idle-guard.ps1 -CpuSeconds 5`: CPU load is the mean of 5 one-second readings. The
 end check first waits for the engine to exit and settles 5 s, then takes the mean over 5 s, so the
 engine's teardown cannot mark a quiet run NOISY (#115). With no CPU reading at all the guard prints
@@ -125,27 +162,65 @@ summary's commit gets `-dirty` only when a tracked file is changed; untracked fi
 ## Files
 
 Each run writes `bench/hil/raw/<time>/` (git-ignored): `guard-start.json`, `guard-end.json`,
-`bench-pc.txt`, `bench-tablet.txt`, `telemetry.jsonl`, `engine.log`, `summary.md`, and `rustc.txt`
-(`rustc -vV` of the toolchain that built the run; not written with `-SkipBuild`). The pairing
-code is passed to adb in memory and is never written. The summary holds numbers, the tablet model
-and the commit only.
+`bench-pc.txt` and `bench-tablet.txt` (not in a baseline's later runs), `telemetry.jsonl`,
+`engine.log`, `run.json` (date, commit, transport, pattern, device model, setup), `summary.md`,
+`failing.json` after a first failure, `baseline-summary.md` in the run that completed a baseline,
+and `rustc.txt` (`rustc -vV` of the toolchain that built the run; not written with `-SkipBuild`).
+The pairing code is passed to adb in memory and is never written. The summary holds numbers, the
+tablet model, the commit and the setup fields only (no serial number or address).
 
-`bench/baseline.json`, schema 1:
+`vetro-hil` reads a run folder: `vetro-hil --run <dir> [--baseline bench/baseline.json] [--confirm
+<failing.json>]`. `vetro-hil --write-baseline bench/baseline.json --baseline bench/baseline.json
+--run <dir>` × 5 writes the baseline. It refuses (exit 2, with every reason) a NOISY run, an
+incomplete one (including drops > 0 or no drop counter), another pattern than `gpu-bars`, mixed
+transports, mixed commits, a `-dirty` commit, or setup keys that differ between runs; with fewer
+than five runs that all qualify it writes nothing (exit 3), which is how `-UpdateBaseline` checks
+each new run. Runs from before the drop counter (all runs up to 2026-12-20) are refused, with no
+override: ADR-0018 makes the counter a precondition of the first baseline. The new baseline's
+summary marks each stage whose p99 rose by more than the previous T: the owner approves those in
+the PR.
+
+`bench/baseline.json`, schema 2 (schema 1 is refused, never migrated):
 
 ```json
 {
-  "schema": 1,
-  "usb":  { "run": { "date": "…", "commit": "…" }, "stages": { "encode": { "n": 7000, "p50": 3.1, "p95": 4.0, "p99": 4.6 }, "decode": null } },
-  "wifi": { "run": null, "stages": { "encode": null } }
+  "schema": 2,
+  "about": "…",
+  "usb": null,
+  "wifi": {
+    "commit": "abc1234", "fps": 117.0, "r_base_us": 3368,
+    "stages": {
+      "encode": { "n": 13900, "p50": 6.88, "p95": 8.16, "p99": 22.3, "p99_spread": 14.85 },
+      "present": null
+    },
+    "runs": [
+      { "date": "…", "commit": "abc1234", "seconds": 122.0, "fps": 117.1, "max_min_rtt_us": 3015,
+        "guards": [ { "idle_minutes": 22.5, "on_ac": true, "cpu_load_pct": 5.0, "free_ram_gb": 7.0, "policy": { "bench_ok": true } } ],
+        "setup": { "keys": { "windows_build": "10.0.26300", "android_version": "16", "wifi_band": "5 GHz" },
+                   "info": { "windows_ubr": "…", "gpu_driver": "…", "android_fingerprint": "…", "wifi_channel": "36" } } }
+    ]
+  }
 }
 ```
 
-Times are ms. `null` means unmeasured and never gates.
+Per stage: p50, p95 and p99 are each the median of the five runs, n the smallest, `p99_spread`
+the spread S (max − min) of the five p99s; a stage missing in any run is `null` and never gates.
+Per transport: the median frame rate and R_base (the largest per-session min RTT of the runs).
+Times are ms.
 
 ## Limits
 
 - The engine is killed at the end (no stop command before the tray IPC, M1-12); its writer flushes
-  every 10 ms and a cut last line is skipped.
+  every 10 ms and a cut last line is skipped. Its drop count is written at the start and after
+  each 10 ms poll in which it grew; the app sends its count every 100 ms when it changed, so drops
+  in the last 100 ms of a run can go unseen.
+- The app's count covers its telemetry queue and its decoder-event queue. A frame record the
+  app's 16 in-flight slots overwrote (a frame not rendered 16 frames later) is not counted: it
+  shows as a missing client record, which completeness covers above 2 %.
+- The 98 % host frame-rate rule is provisional (ADR-0018). The 2026-12-20 runs on one commit ran
+  at 110–118 fps (60 s runs faster than 120 s ones), so a 120 s run can be INCOMPLETE against a
+  baseline with 60 s runs; baselines use 120 s runs only. The first baseline's PR may recalibrate
+  the ratio once.
 - USB tethering needs the tethering adapter on the Private profile (M1-14). The adapter is
   recognised by its driver's name (RNDIS, UsbNcm); a tablet whose driver is named otherwise needs
   adding to `$TetherDriver`.

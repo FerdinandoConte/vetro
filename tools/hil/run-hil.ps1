@@ -1,7 +1,9 @@
 <#
 .SYNOPSIS
-  One HIL run (ARCHITECTURE section 11, ADR-0012): build, install, measure with the real tablet,
-  compare with bench/baseline.json, post the Markdown summary to the milestone's tracking issue.
+  One HIL run (ARCHITECTURE section 11, ADR-0012 amended by ADR-0018): build, install, measure with
+  the real tablet, gate against bench/baseline.json, post the Markdown summary to the milestone's
+  tracking issue. -UpdateBaseline measures five runs and writes the baseline; -Confirm reruns a first
+  failure.
 
 .DESCRIPTION
   Steps: check the tablet, adb, gh and FFmpeg; build the engine, the analyser, the loopback bench
@@ -9,9 +11,11 @@
   and push the bench; wait until the PC is idle (bench_ok); run the ADR-0006 loopback bench on the
   PC and on the tablet; start the engine with the GPU test pattern (-Pattern) and a pairing code, open the
   code on the tablet (the owner taps Pair); measure for -Seconds; stop the engine; check the
-  machine again; analyse; post.
+  machine again; record run.json (commit, pattern, setup); analyse; post.
 
   A run that is not bench_ok at both checks is NOISY: the summary says so and nothing is gated.
+  The setup fields are read only: Windows build and UBR, GPU driver, the tablet's Android version
+  and build fingerprint, and on Wi-Fi the band and channel. No serial number or address.
   Messages are in Italian for the owner. Files go to bench/hil/raw/<time>/ (git-ignored). The
   pairing code is passed to adb in memory and never written to a file or a log.
 
@@ -21,9 +25,10 @@
   the engine to the USB tethering adapter (found, or checked when -Bind names it) and stops when
   there is none, so a USB run never goes over Wi-Fi.
 
-  Exit code: 0 done (gate passed, noisy, or no baseline yet); 10 performance gate failed;
-  2 wrong parameters (1 when PowerShell itself rejects one); 3 setup, device or run problem (the
-  message says what to do).
+  Exit code: 0 done (gate passed, flaky, noisy, not gated, or baseline written); 10 performance
+  gate failed, confirmed by the rerun; 11 rerun needed (a first failure: rerun with -Confirm; an
+  incomplete run or a stale baseline: the message says what to do); 2 wrong parameters (1 when
+  PowerShell itself rejects one); 3 setup, device or run problem (the message says what to do).
 
 .EXAMPLE
   powershell -NoProfile -ExecutionPolicy Bypass -File tools\hil\run-hil.ps1 -Transport wifi -Issue 14
@@ -35,6 +40,12 @@
   powershell -NoProfile -ExecutionPolicy Bypass -File tools\hil\run-hil.ps1 -Transport wifi -Issue 14 -Pattern scripted -Seconds 120
 
 .EXAMPLE
+  powershell -NoProfile -ExecutionPolicy Bypass -File tools\hil\run-hil.ps1 -Transport wifi -Issue 14 -Confirm
+
+.EXAMPLE
+  powershell -NoProfile -ExecutionPolicy Bypass -File tools\hil\run-hil.ps1 -Transport wifi -Issue 14 -UpdateBaseline
+
+.EXAMPLE
   powershell -NoProfile -ExecutionPolicy Bypass -File tools\hil\run-hil.ps1 -SelfTest
 #>
 [CmdletBinding(DefaultParameterSetName = 'Run')]
@@ -43,7 +54,8 @@ param(
     # The milestone's tracking issue (M1: 14). Required unless -NoPost.
     [int]$Issue = 0,
     [switch]$NoPost,
-    [ValidateRange(10, 3600)][int]$Seconds = 60,
+    # ADR-0018: gate runs last 120 s (about 14 400 frames at 120 fps, 144 behind the p99).
+    [ValidateRange(10, 3600)][int]$Seconds = 120,
     # Engine test pattern: gpu-bars (always moving) or scripted (moving 10 s / still 10 s, per-phase summary);
     # desktop: no pattern, the virtual monitor's real desktop (M1-9; frames only while something on it moves; not gated).
     [ValidateSet('gpu-bars', 'scripted', 'desktop', IgnoreCase = $false)][string]$Pattern = 'gpu-bars',
@@ -53,8 +65,10 @@ param(
     # tethering adapter's IPv4; left out, the script finds it and uses port 47800.
     [string]$Bind,
     [switch]$SkipBuild,
-    # Store this run's percentiles in bench/baseline.json (valid runs only); merge it by PR.
+    # Measure five gpu-bars runs (one Pair tap each) and write bench/baseline.json from them; merge it by PR.
     [switch]$UpdateBaseline,
+    # Rerun the newest first failure (bench\hil\raw\*\failing.json) once, on the same commit.
+    [switch]$Confirm,
     # Checks the toolchain and USB tethering logic, then prints what a run would pick on this PC; no tablet, no build.
     [Parameter(ParameterSetName = 'SelfTest', Mandatory)][switch]$SelfTest
 )
@@ -70,6 +84,8 @@ $BenchFrames = 2400   # 20 s at 120 fps per mode
 $BenchBytes = 52000   # about 50 Mbit/s at 120 fps
 $PairTimeoutSec = 300 # the pairing code is valid 5 minutes
 $WarmupSec = 2        # vetro-hil leaves the first 2 s of a session out of the stages
+$BaselineRuns = 5     # ADR-0018: a baseline is five valid, complete runs of one commit
+$BaselineTries = 8    # sessions at most before giving up on five good ones
 $GuardCpuSec = 5      # both validity checks average CPU over 5 s, so they mean the same thing (#115)
 $DeviceBench = '/data/local/tmp/vetro-loopback-bench'
 $EngineExe = Join-Path $Repo 'target\release\vetro-engine.exe'
@@ -179,6 +195,42 @@ function Resolve-UsbBind([string]$Bind, $Tethers) {
     $Bind
 }
 
+# Band and channel from "netsh wlan show interfaces" (English or Italian labels); $null when absent.
+# shortcut: matches the labels "Band"/"Banda" and "Channel"/"Canale" only; another Windows
+# language reads as no band (the same on every run, so the baseline stays comparable).
+function Get-WifiLink([string[]]$Lines) {
+    $band = $null; $channel = $null
+    foreach ($l in @($Lines)) {
+        if (-not $band -and $l -match '^\s*(Band|Banda)\s*:\s*(.+?)\s*$') { $band = $Matches[2] }
+        if (-not $channel -and $l -match '^\s*(Channel|Canale)\s*:\s*(\d+)\s*$') { $channel = $Matches[2] }
+    }
+    [pscustomobject]@{ Band = $band; Channel = $channel }
+}
+
+function Limit([string]$Text) { if ($Text.Length -gt 120) { $Text.Substring(0, 120) } else { $Text } }
+
+# ADR-0018 setup, read only: keys make the baseline stale when they change, information is only shown.
+function Get-Setup {
+    $v = [Environment]::OSVersion.Version
+    $cv = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction SilentlyContinue
+    $gpu = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Name) $($_.DriverVersion)" }) -join '; '
+    $keys = [ordered]@{
+        windows_build   = "$($v.Major).$($v.Minor).$($v.Build)"
+        android_version = Limit (Invoke-Quiet { Invoke-Adb shell getprop ro.build.version.release } | Out-String).Trim()
+    }
+    $info = [ordered]@{
+        windows_ubr         = "$($cv.UBR)"
+        gpu_driver          = Limit $gpu
+        android_fingerprint = Limit (Invoke-Quiet { Invoke-Adb shell getprop ro.build.fingerprint } | Out-String).Trim()
+    }
+    if ($Transport -eq 'wifi') {
+        $w = Get-WifiLink @(Invoke-Quiet { & netsh wlan show interfaces })
+        $keys['wifi_band'] = Limit "$($w.Band)"
+        $info['wifi_channel'] = "$($w.Channel)"
+    }
+    [ordered]@{ keys = $keys; info = $info }
+}
+
 function Get-Nics {
     foreach ($a in @(Get-NetAdapter)) {
         $p = Get-NetConnectionProfile -InterfaceIndex $a.ifIndex -ErrorAction SilentlyContinue
@@ -246,6 +298,16 @@ function Invoke-SelfTest {
     Throws 'a tethering network still being identified asks to wait, not for the admin command' { Resolve-UsbBind '' (Select-Tether @($identifying)) } '*ancora riconoscendo*'
     Throws 'a Public tethering network stops with -Bind too' { Resolve-UsbBind '10.0.0.5:47800' (Select-Tether @($ncmPublic)) } '*-InterfaceIndex 22 *'
 
+    $en = @('    Name                   : Wi-Fi', '    Band                   : 5 GHz', '    Channel                : 36', '    Receive rate (Mbps)    : 1201')
+    $it = @('    Nome                   : Wi-Fi', '    Banda                  : 6 GHz', '    Canale                 : 37')
+    $l = Get-WifiLink $en
+    Ok 'Wi-Fi band and channel read from English netsh output' ($l.Band -eq '5 GHz' -and $l.Channel -eq '36')
+    $l = Get-WifiLink $it
+    Ok 'Wi-Fi band and channel read from Italian netsh output' ($l.Band -eq '6 GHz' -and $l.Channel -eq '37')
+    $l = Get-WifiLink @('There is no wireless interface on the system.')
+    Ok 'no Wi-Fi interface: no band, no channel' ($null -eq $l.Band -and $null -eq $l.Channel)
+    Ok 'a long setup value is cut to 120 characters' ((Limit ('x' * 200)).Length -eq 120 -and (Limit 'abc') -eq 'abc')
+
     # The validity checks depend on idle-guard.ps1's policy and CPU averaging (#115).
     & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Repo 'tools\idle-guard.ps1') -SelfTest | Out-Null
     Ok 'idle-guard.ps1 -SelfTest passes (policy and CPU averaging)' ($LASTEXITCODE -eq 0)
@@ -263,6 +325,17 @@ if ($SelfTest) { Invoke-SelfTest; exit 0 }
 
 # ---- 1. Checks that need no build ---------------------------------------------------------
 if ($UpdateBaseline -and $Pattern -cne 'gpu-bars') { Stop-Run 2 'La base di confronto (-UpdateBaseline) si misura solo con -Pattern gpu-bars: togli uno dei due.' }
+if ($UpdateBaseline -and $Confirm) { Stop-Run 2 '-UpdateBaseline e -Confirm non vanno insieme: togli uno dei due.' }
+$commit = (& git rev-parse --short HEAD | Out-String).Trim()
+# Dirty means a changed tracked file; untracked files (notes, review checkouts) build nothing here.
+if (& git status --porcelain --untracked-files=no) { $commit += '-dirty' }
+if ($UpdateBaseline -and $commit -like '*-dirty') { Stop-Run 2 'La base di confronto si misura solo su un commit pulito: ci sono modifiche non salvate (git status). Scrivi a Claude.' }
+$ConfirmFile = $null
+if ($Confirm) {
+    $ConfirmFile = Get-ChildItem (Join-Path $Repo 'bench\hil\raw\*\failing.json') -ErrorAction SilentlyContinue | Sort-Object FullName | Select-Object -Last 1
+    if (-not $ConfirmFile) { Stop-Run 2 'Con -Confirm serve una prima prova fallita, ma non ne trovo: togli -Confirm.' }
+    $ConfirmFile = $ConfirmFile.FullName
+}
 if (-not $NoPost -and $Issue -le 0) { Stop-Run 2 'Manca -Issue (il numero della issue di tappa, per la M1 e'' 14), oppure usa -NoPost.' }
 # Without this a "usb" run is only a label: the engine and the pairing URI would use the Wi-Fi address (#108).
 if ($Transport -eq 'usb') {
@@ -347,13 +420,17 @@ Invoke-Quiet { Invoke-Adb push $TabletBench $DeviceBench } | Out-Null; Assert-Na
 Invoke-Adb shell chmod 755 $DeviceBench; Assert-Native 'Il permesso al banco di prova'
 $model = (Invoke-Adb shell getprop ro.product.model | Out-String).Trim()
 
+Say 'Da ora NON toccare il PC (mouse e tastiera): la misura vale solo se il PC e'' fermo da 10 minuti, in carica e con la CPU sotto il 20 %. Il tablet puoi toccarlo.'
+if ($UpdateBaseline) { Say "Base di confronto: $BaselineRuns prove di fila, con un tocco su Pair ciascuna." }
+$baseDirs = @()
+# One session per pass (steps 4 to 7, not indented); -UpdateBaseline loops until five good runs.
+for ($attempt = 1; $attempt -le $(if ($UpdateBaseline) { $BaselineTries } else { 1 }); $attempt++) {
 $runDir = Join-Path $Repo ("bench\hil\raw\" + (Get-Date -Format 'yyyyMMdd-HHmmss'))
 New-Item -ItemType Directory -Force $runDir | Out-Null
 # Which compiler built this run's binaries (#108); with -SkipBuild that is not known here.
 if (-not $SkipBuild) { $rustc | Out-File -Encoding utf8 (Join-Path $runDir 'rustc.txt') }
 
 # ---- 4. Wait until the PC is idle ---------------------------------------------------------
-Say 'Da ora NON toccare il PC (mouse e tastiera): la misura vale solo se il PC e'' fermo da 10 minuti, in carica e con la CPU sotto il 20 %. Il tablet puoi toccarlo.'
 $deadline = (Get-Date).AddMinutes($WaitIdleMinutes)
 while ($true) {
     $g = Get-Guard $GuardCpuSec
@@ -367,12 +444,12 @@ while ($true) {
 $guardStart = Join-Path $runDir 'guard-start.json'
 $g.Text | Out-File -Encoding utf8 $guardStart
 
-# ---- 5. ADR-0006: QUIC vs raw UDP on each device ------------------------------------------
-Say 'Banco QUIC contro UDP sul PC e sul tablet (circa un minuto e mezzo).'
-$benchPc = Join-Path $runDir 'bench-pc.txt'
-$benchTablet = Join-Path $runDir 'bench-tablet.txt'
-Invoke-Quiet { & $HostBench $BenchFrames $BenchBytes 0 } | Out-File -Encoding utf8 $benchPc
-Invoke-Quiet { Invoke-Adb shell $DeviceBench $BenchFrames $BenchBytes 0 } | Out-File -Encoding utf8 $benchTablet
+# ---- 5. ADR-0006: QUIC vs raw UDP on each device (a baseline's first run only) ------------
+if ($attempt -eq 1) {
+    Say 'Banco QUIC contro UDP sul PC e sul tablet (circa un minuto e mezzo).'
+    Invoke-Quiet { & $HostBench $BenchFrames $BenchBytes 0 } | Out-File -Encoding utf8 (Join-Path $runDir 'bench-pc.txt')
+    Invoke-Quiet { Invoke-Adb shell $DeviceBench $BenchFrames $BenchBytes 0 } | Out-File -Encoding utf8 (Join-Path $runDir 'bench-tablet.txt')
+}
 
 # ---- 6. Engine session with the real encoder ----------------------------------------------
 $tele = Join-Path $runDir 'telemetry.jsonl'
@@ -448,27 +525,53 @@ Start-Sleep -Seconds 5
 $guardEnd = Join-Path $runDir 'guard-end.json'
 (Get-Guard $GuardCpuSec).Text | Out-File -Encoding utf8 $guardEnd
 
-# ---- 7. Analyse and post ------------------------------------------------------------------
-$commit = (& git rev-parse --short HEAD | Out-String).Trim()
-# Dirty means a changed tracked file; untracked files (notes, review checkouts) build nothing here.
-if (& git status --porcelain --untracked-files=no) { $commit += '-dirty' }
+# ---- 7. Record, analyse and post ----------------------------------------------------------
+[ordered]@{
+    date = (Get-Date -Format 'yyyy-MM-dd HH:mm'); commit = $commit; transport = $Transport
+    pattern = $Pattern; device = $model; setup = (Get-Setup)
+} | ConvertTo-Json -Depth 4 | Out-File -Encoding utf8 (Join-Path $runDir 'run.json')
 $summary = Join-Path $runDir 'summary.md'
-$hilArgs = @(
-    '--telemetry', $tele, '--transport', $Transport, '--baseline', 'bench\baseline.json',
-    '--guard', $guardStart, '--guard', $guardEnd, '--bench', $benchPc, '--bench', $benchTablet,
-    '--date', (Get-Date -Format 'yyyy-MM-dd HH:mm'), '--commit', $commit, '--device', $model,
-    '--pattern', $Pattern, '--warmup-ms', ($WarmupSec * 1000), '--out', $summary
-)
-if ($UpdateBaseline) { $hilArgs += @('--write-baseline', 'bench\baseline.json') }
+$hilArgs = @('--run', $runDir, '--baseline', 'bench\baseline.json', '--warmup-ms', ($WarmupSec * 1000))
+if ($ConfirmFile) { $hilArgs += @('--confirm', $ConfirmFile) }
 & $HilExe @hilArgs
 $gate = $LASTEXITCODE
-if ($gate -ge 2) { Stop-Run 3 "L'analisi non e'' riuscita: scrivi a Claude il messaggio qui sopra." }
-Get-Content $summary
+if ($gate -eq 2) { Stop-Run 3 "L'analisi non e'' riuscita: scrivi a Claude il messaggio qui sopra." }
 
 if (-not $NoPost) {
     & gh issue comment $Issue --body-file $summary; Assert-Native 'La pubblicazione del riassunto'
     Say "Riassunto pubblicato sulla issue $Issue."
 }
-if ($gate -eq 1) { Say 'Il controllo prestazioni e'' FALLITO: una fase e'' peggiorata. Scrivi a Claude.' }
-else { Say "Fatto. File in $runDir" }
-exit $(if ($gate -eq 1) { 10 } else { 0 })
+if (-not $UpdateBaseline) { break }
+
+# Baseline: vetro-hil checks the good runs so far plus this one; with five it writes the file (exit 0).
+$tryDirs = @($baseDirs) + $runDir
+$baseArgs = @('--write-baseline', 'bench\baseline.json', '--baseline', 'bench\baseline.json', '--warmup-ms', ($WarmupSec * 1000))
+foreach ($d in $tryDirs) { $baseArgs += @('--run', $d) }
+$baseOut = & $HilExe @baseArgs
+$baseCode = $LASTEXITCODE
+if ($baseCode -eq 0 -or $baseCode -eq 3) { $baseDirs = $tryDirs }
+if ($baseCode -eq 0) {
+    $baseSummary = Join-Path $runDir 'baseline-summary.md'
+    $baseOut | Out-File -Encoding utf8 $baseSummary
+    Get-Content $baseSummary
+    if (-not $NoPost) { & gh issue comment $Issue --body-file $baseSummary; Assert-Native 'La pubblicazione della base di confronto' }
+    Say "Base di confronto scritta in bench\baseline.json da $BaselineRuns prove: Claude la unisce con una PR."
+    exit 0
+}
+if ($baseCode -eq 3) { Say "Prova valida per la base di confronto: $($baseDirs.Count) di $BaselineRuns. Quando suona, tocca di nuovo Pair." }
+else { Say 'Questa prova non vale per la base di confronto (il motivo e'' qui sopra): la ripeto. Quando suona, tocca di nuovo Pair.' }
+} # end of the session loop
+
+if ($UpdateBaseline) { Stop-Run 3 "Dopo $BaselineTries prove non ne ho $BaselineRuns valide per la base di confronto: scrivi a Claude." }
+switch ($gate) {
+    1 { Say 'Il controllo prestazioni e'' FALLITO anche alla seconda prova: una fase e'' peggiorata. Scrivi a Claude.'; exit 10 }
+    3 {
+        if (Test-Path (Join-Path $runDir 'failing.json')) {
+            Say 'Prima prova fallita: serve una seconda prova sullo stesso commit. Rilancia lo stesso comando aggiungendo -Confirm (un altro tocco su Pair).'
+        } else {
+            Say 'Serve un''altra prova: il motivo e'' nella riga "Gate" qui sopra (prova incompleta, oppure base di confronto da rifare). Rilancia lo stesso comando; se si ripete, scrivi a Claude.'
+        }
+        exit 11
+    }
+    default { Say "Fatto. File in $runDir"; exit 0 }
+}

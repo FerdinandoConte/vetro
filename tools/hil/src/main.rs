@@ -1,78 +1,67 @@
-//! `vetro-hil`: telemetry JSONL + idle-guard checks + loopback benches → Markdown summary and
-//! the performance gate. Exit code: 0 pass, noisy or no baseline yet; 1 the gate failed;
-//! 2 usage or input error.
+//! `vetro-hil`: one run folder (telemetry JSONL, idle-guard checks, loopback benches, `run.json`)
+//! → Markdown summary and the performance gate of ADR-0018; or five run folders → the baseline.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use vetro_hil::analyze::{self, Transport, Verdict};
-use vetro_hil::parse::{self, MAX_FILE_BYTES};
+use vetro_hil::analyze::{self, BaselineFile, BaselineRun, Context, Transport, Verdict};
+use vetro_hil::parse::{self, Guard, MAX_FILE_BYTES, RunInfo};
 use vetro_hil::report::{self, Run};
 
 const USAGE: &str = "\
-usage: vetro-hil --telemetry <file.jsonl> --transport usb|wifi --baseline <baseline.json>
-                 [--guard <idle-guard.json>]... [--bench <loopback_bench output>]...
-                 [--date <text>] [--commit <text>] [--device <text>] [--pattern <text>]
-                 [--warmup-ms <n>] [--out <summary.md>] [--write-baseline <baseline.json>]
+usage: vetro-hil --run <dir> [--baseline <baseline.json>] [--confirm <failing.json>]
+       vetro-hil --write-baseline <baseline.json> --baseline <baseline.json> --run <dir>...
+       [--warmup-ms <n>]
 
-  --guard           idle-guard output taken before and after the run; any check that is not
-                    bench_ok makes the run NOISY (never gated)
-  --bench           loopback_bench output (PC and tablet) for the ADR-0006 exit check
-  --pattern         the engine's --test-pattern (default gpu-bars); scripted adds the
-                    per-phase section, and only gpu-bars runs gate or write the baseline
+  --run             a run folder of run-hil.ps1: run.json, telemetry.jsonl, guard-start.json,
+                    guard-end.json, and bench-pc.txt / bench-tablet.txt if the benches ran.
+                    Writes <dir>/summary.md (also printed) and, on a first failure,
+                    <dir>/failing.json
+  --baseline        the current baseline (schema 2); left out, only the SLO cap gates
+  --confirm         this run reruns the first failure in that file (same commit and transport)
+  --write-baseline  check the runs (valid, complete, gpu-bars, no drops, one clean commit and
+                    transport, same setup keys); with five, write the new baseline for their
+                    transport there (the other transport is kept from --baseline)
   --warmup-ms       leave each session's first frames out of the stage percentiles (default 2000)
-  --write-baseline  store this run's percentiles as the new baseline (valid runs only)
 
-exit code: 0 pass, noisy or no baseline yet; 1 performance gate failed; 2 usage or input error";
+exit code: 0 pass, flaky, noisy, not gated, or baseline written; 1 confirmed performance
+failure; 2 usage or input error, or runs refused as a baseline; 3 rerun needed (first failure,
+incomplete, stale baseline, a noisy confirming rerun; or fewer than five good baseline runs)";
 
 #[derive(Default)]
 struct Args {
-    telemetry: Option<PathBuf>,
-    transport: Option<Transport>,
+    runs: Vec<PathBuf>,
     baseline: Option<PathBuf>,
-    guards: Vec<PathBuf>,
-    benches: Vec<PathBuf>,
-    date: String,
-    commit: String,
-    device: String,
-    pattern: String,
-    warmup_ms: u64,
-    out: Option<PathBuf>,
+    confirm: Option<PathBuf>,
     write_baseline: Option<PathBuf>,
+    warmup_ms: u64,
 }
 
 fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut a = Args {
         warmup_ms: 2_000,
-        pattern: analyze::GATED_PATTERN.into(),
         ..Args::default()
     };
     while let Some(flag) = it.next() {
         let mut value = || it.next().ok_or(format!("{flag} needs a value"));
         match flag.as_str() {
-            "--telemetry" => a.telemetry = Some(value()?.into()),
-            "--transport" => {
-                a.transport = Some(Transport::parse(&value()?).ok_or("--transport: usb or wifi")?)
-            }
+            "--run" => a.runs.push(value()?.into()),
             "--baseline" => a.baseline = Some(value()?.into()),
-            "--guard" => a.guards.push(value()?.into()),
-            "--bench" => a.benches.push(value()?.into()),
-            "--date" => a.date = value()?,
-            "--commit" => a.commit = value()?,
-            "--device" => a.device = value()?,
-            "--pattern" => a.pattern = value()?,
-            "--warmup-ms" => a.warmup_ms = value()?.parse().map_err(|_| "--warmup-ms: a number")?,
-            "--out" => a.out = Some(value()?.into()),
+            "--confirm" => a.confirm = Some(value()?.into()),
             "--write-baseline" => a.write_baseline = Some(value()?.into()),
+            "--warmup-ms" => a.warmup_ms = value()?.parse().map_err(|_| "--warmup-ms: a number")?,
             other => return Err(format!("unknown argument {other}")),
         }
     }
-    if a.write_baseline.is_some() && a.pattern != analyze::GATED_PATTERN {
-        return Err(format!(
-            "--write-baseline needs --pattern {}",
-            analyze::GATED_PATTERN
-        ));
+    match (&a.write_baseline, a.runs.len()) {
+        (_, 0) => Err("--run is required".into()),
+        (None, 1) => Ok(a),
+        (None, _) => Err("one --run, unless --write-baseline".into()),
+        (Some(_), _) if a.confirm.is_some() => Err("--confirm is for one run".into()),
+        (Some(_), _) if a.baseline.is_none() => {
+            Err("--write-baseline needs --baseline (the current file)".into())
+        }
+        (Some(_), _) => Ok(a),
     }
-    Ok(a)
 }
 
 fn read(path: &Path) -> Result<String, String> {
@@ -90,73 +79,177 @@ fn read(path: &Path) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-fn run(a: Args) -> Result<bool, String> {
-    let (Some(telemetry), Some(transport), Some(baseline_path)) =
-        (&a.telemetry, a.transport, &a.baseline)
-    else {
-        return Err("--telemetry, --transport and --baseline are required".into());
-    };
-    let t = parse::telemetry(&read(telemetry)?);
-    let baseline: serde_json::Value =
-        serde_json::from_str(read(baseline_path)?.trim_start_matches('\u{feff}'))
-            .map_err(|e| format!("{}: {e}", baseline_path.display()))?;
-    if baseline["schema"] != 1 {
-        return Err(format!("{}: schema 1 expected", baseline_path.display()));
-    }
-    let guards = a
-        .guards
+fn write(path: &Path, text: &str) -> Result<(), String> {
+    std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// One run folder, read and analysed.
+struct Loaded {
+    name: String,
+    info: RunInfo,
+    transport: Transport,
+    guards: Vec<Guard>,
+    benches: Vec<parse::Bench>,
+    telemetry: parse::Telemetry,
+    analysis: analyze::Analysis,
+}
+
+fn load(dir: &Path, warmup_us: u64) -> Result<Loaded, String> {
+    let at = |f: &str| dir.join(f);
+    let info =
+        parse::run_info(&read(&at("run.json"))?).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let transport = Transport::parse(&info.transport).ok_or(format!(
+        "{}: run.json: transport usb or wifi",
+        dir.display()
+    ))?;
+    let guards = ["guard-start.json", "guard-end.json"]
         .iter()
-        .map(|p| read(p).and_then(|s| parse::guard(&s)))
+        .map(|f| read(&at(f)).and_then(|s| parse::guard(&s)))
         .collect::<Result<Vec<_>, _>>()?;
     let mut benches = Vec::new();
-    for p in &a.benches {
-        benches.extend(parse::bench(&read(p)?));
+    // Only the first run of a baseline session runs the benches.
+    for f in ["bench-pc.txt", "bench-tablet.txt"] {
+        if at(f).exists() {
+            benches.extend(parse::bench(&read(&at(f))?));
+        }
     }
-
-    let warmup_us = a.warmup_ms.saturating_mul(1000);
-    let analysis = analyze::analyze(&t, warmup_us);
-    let valid = analyze::valid(&guards);
-    let (verdict, rows) = analyze::gate(valid, &analysis.stages, &baseline, transport);
-    let verdict = analyze::for_pattern(verdict, &a.pattern);
-    let quic = analyze::quic_overhead(&benches);
-    let info = Run {
+    let telemetry = parse::telemetry(&read(&at("telemetry.jsonl"))?);
+    let analysis = analyze::analyze(&telemetry, warmup_us);
+    Ok(Loaded {
+        name: dir
+            .file_name()
+            .map_or("?".into(), |n| n.to_string_lossy().into_owned()),
+        info,
         transport,
-        date: &a.date,
-        commit: &a.commit,
-        device: &a.device,
-        pattern: &a.pattern,
+        guards,
+        benches,
+        telemetry,
+        analysis,
+    })
+}
+
+fn baseline_file(path: &Path) -> Result<BaselineFile, String> {
+    BaselineFile::parse(&read(path)?).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The first failure, written next to its summary; `--confirm` reads it back.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Failing {
+    commit: String,
+    transport: String,
+    failed: Vec<String>,
+}
+
+fn one_run(a: &Args) -> Result<u8, String> {
+    let dir = &a.runs[0];
+    let r = load(dir, a.warmup_ms.saturating_mul(1000))?;
+    let file = a.baseline.as_deref().map(baseline_file).transpose()?;
+    let confirm = match &a.confirm {
+        None => None,
+        Some(p) => {
+            let f: Failing = serde_json::from_str(read(p)?.trim_start_matches('\u{feff}'))
+                .map_err(|e| format!("{}: {e}", p.display()))?;
+            if f.commit != r.info.commit || f.transport != r.info.transport {
+                return Err(format!(
+                    "--confirm: the first failure was {} on {}, this run is {} on {}: a new commit starts without --confirm",
+                    f.commit, f.transport, r.info.commit, r.info.transport
+                ));
+            }
+            Some(f.failed)
+        }
     };
-    let scripted = (a.pattern == "scripted").then(|| analyze::scripted(&t, warmup_us));
+    let valid = analyze::valid(&r.guards);
+    let g = analyze::gate(
+        &r.analysis,
+        &Context {
+            valid,
+            pattern: &r.info.pattern,
+            transport: r.transport,
+            setup: &r.info.setup,
+            baseline: file.as_ref().and_then(|f| f.get(r.transport)),
+            confirm: confirm.as_deref(),
+        },
+    );
+    let scripted =
+        (r.info.pattern == "scripted").then(|| analyze::scripted(&r.telemetry, a.warmup_ms * 1000));
+    let info = Run {
+        transport: r.transport,
+        date: &r.info.date,
+        commit: &r.info.commit,
+        device: &r.info.device,
+        pattern: &r.info.pattern,
+        setup: &r.info.setup,
+    };
     let md = report::render(
         &info,
-        &guards,
-        &analysis,
+        &r.guards,
+        &r.analysis,
         scripted.as_ref(),
-        verdict,
-        &rows,
-        &quic,
+        &g,
+        &analyze::quic_overhead(&r.benches),
     );
-    match &a.out {
-        Some(p) => std::fs::write(p, &md).map_err(|e| format!("{}: {e}", p.display()))?,
-        None => print!("{md}"),
+    write(&dir.join("summary.md"), &md)?;
+    print!("{md}");
+    if g.verdict == Verdict::Unconfirmed {
+        let f = Failing {
+            commit: r.info.commit.clone(),
+            transport: r.info.transport.clone(),
+            failed: g.failed.clone(),
+        };
+        let text = serde_json::to_string_pretty(&f).map_err(|e| e.to_string())? + "\n";
+        write(&dir.join("failing.json"), &text)?;
     }
-    if let Some(p) = &a.write_baseline {
-        if !valid {
-            // Warn and go on: the summary of a noisy run is still worth posting.
-            eprintln!("vetro-hil: baseline not written: the run is noisy");
-            return Ok(verdict != Verdict::Fail);
+    Ok(match g.verdict {
+        Verdict::Fail => 1,
+        Verdict::Unconfirmed | Verdict::Incomplete | Verdict::StaleBaseline => 3,
+        // ADR-0018: a NOISY rerun does not count; the owner repeats it.
+        Verdict::Noisy if confirm.is_some() => 3,
+        _ => 0,
+    })
+}
+
+fn write_baseline(a: &Args, out: &Path) -> Result<u8, String> {
+    let runs = a
+        .runs
+        .iter()
+        .map(|d| load(d, a.warmup_ms.saturating_mul(1000)))
+        .collect::<Result<Vec<_>, _>>()?;
+    let offered: Vec<BaselineRun> = runs
+        .iter()
+        .map(|r| BaselineRun {
+            name: &r.name,
+            info: &r.info,
+            analysis: &r.analysis,
+            guards: &r.guards,
+        })
+        .collect();
+    let mut file = baseline_file(a.baseline.as_deref().ok_or("--baseline")?)?;
+    match analyze::baseline_from(&offered) {
+        Err(why) => {
+            for w in why {
+                eprintln!("vetro-hil: refused: {w}");
+            }
+            eprintln!("vetro-hil: baseline not written");
+            Ok(2)
         }
-        let new = analyze::updated_baseline(
-            baseline,
-            transport,
-            &analysis.stages,
-            &report::label(&a.date),
-            &report::label(&a.commit),
-        );
-        let text = serde_json::to_string_pretty(&new).map_err(|e| e.to_string())? + "\n";
-        std::fs::write(p, text).map_err(|e| format!("{}: {e}", p.display()))?;
+        Ok(None) => {
+            eprintln!(
+                "vetro-hil: {} of {} runs qualify; baseline not written yet",
+                runs.len(),
+                analyze::BASELINE_RUNS
+            );
+            Ok(3)
+        }
+        Ok(Some(b)) => {
+            let t = runs[0].transport;
+            print!("{}", report::baseline_summary(t, &b, file.get(t)));
+            file.set(t, b);
+            let text = serde_json::to_string_pretty(&file).map_err(|e| e.to_string())? + "\n";
+            write(out, &text)?;
+            Ok(0)
+        }
     }
-    Ok(verdict != Verdict::Fail)
 }
 
 fn main() -> ExitCode {
@@ -172,9 +265,12 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match run(args) {
-        Ok(true) => ExitCode::SUCCESS,
-        Ok(false) => ExitCode::from(1),
+    let result = match &args.write_baseline {
+        Some(out) => write_baseline(&args, out),
+        None => one_run(&args),
+    };
+    match result {
+        Ok(code) => ExitCode::from(code),
         Err(e) => {
             eprintln!("vetro-hil: {e}");
             ExitCode::from(2)
@@ -191,15 +287,20 @@ mod tests {
     }
 
     #[test]
-    fn only_gpu_bars_runs_write_the_baseline() {
-        assert_eq!(args("--telemetry t").unwrap().pattern, "gpu-bars");
-        assert!(args("--write-baseline b.json").is_ok());
-        assert!(args("--pattern gpu-bars --write-baseline b.json").is_ok());
-        let e = args("--pattern scripted --write-baseline b.json")
-            .err()
-            .unwrap();
-        assert!(e.contains("--pattern gpu-bars"), "{e}");
-        assert!(args("--write-baseline b.json --pattern scripted").is_err());
-        assert!(args("--pattern scripted").is_ok());
+    fn one_run_is_gated_and_several_only_make_a_baseline() {
+        assert_eq!(args("--run d").unwrap().warmup_ms, 2_000);
+        assert!(args("--run d --baseline b.json --confirm f.json").is_ok());
+        assert!(args("--baseline b.json").is_err(), "no run");
+        assert!(
+            args("--run a --run b").is_err(),
+            "several runs only for a baseline"
+        );
+        assert!(args("--write-baseline b.json --baseline b.json --run a --run b").is_ok());
+        assert!(
+            args("--write-baseline b.json --run a").is_err(),
+            "needs the current file"
+        );
+        assert!(args("--write-baseline b.json --baseline b.json --run a --confirm f").is_err());
+        assert!(args("--run a --telemetry t").is_err());
     }
 }

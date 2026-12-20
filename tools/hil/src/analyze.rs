@@ -1006,10 +1006,15 @@ pub fn gate(a: &Analysis, cx: &Context) -> Gate {
         Verdict::OtherPattern
     } else if cx.transport == Transport::Usb && !USB_GATES {
         Verdict::UngatedTransport
-    } else if !incomplete.is_empty() {
+    } else if a.drops.total().is_none() {
+        // A run without the counter can neither gate nor refresh the baseline: rerun on new code.
         Verdict::Incomplete
     } else if !stale.is_empty() {
+        // Before the other completeness checks: they compare against a baseline that no longer
+        // applies, and the fix is a new baseline, not a rerun.
         Verdict::StaleBaseline
+    } else if !incomplete.is_empty() {
+        Verdict::Incomplete
     } else {
         match (cx.confirm, failed.is_empty()) {
             (None, true) if cx.baseline.is_none() => Verdict::NoBaseline,
@@ -1817,6 +1822,23 @@ mod tests {
             ["android_version"],
             "a key gone is a change"
         );
+    }
+
+    #[test]
+    fn a_changed_band_is_stale_before_a_short_frame_rate_but_no_counter_is_incomplete() {
+        let b = baseline();
+        let mut s = b.setup();
+        s.keys.insert("wifi_band".into(), "6 GHz".into());
+        let mut slow = baseline();
+        slow.fps = 1000.0; // this run's ~100 fps is far under 98 % of it
+        let a = analyze(&counted(200), 0);
+        let g = gate(&a, &cx(&s, Some(&slow), None));
+        assert_eq!(g.verdict, Verdict::StaleBaseline, "{g:?}");
+        assert!(!g.incomplete.is_empty(), "the shortfall is still reported");
+        let mut t = counted(200);
+        t.host_drops = None;
+        let g = gate(&analyze(&t, 0), &cx(&s, Some(&b), None));
+        assert_eq!(g.verdict, Verdict::Incomplete, "{g:?}");
     }
 
     #[test]

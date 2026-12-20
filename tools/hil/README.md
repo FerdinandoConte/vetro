@@ -98,7 +98,9 @@ the error is constant within a session and differs between sessions. The summary
   record, and the telemetry drop counts of the engine and the app (ADR-0018);
 - **setup**: the keys (Windows major.minor.build, the tablet's Android version, the Wi-Fi band) and
   the information fields (Windows UBR, GPU driver, the tablet's build fingerprint, the Wi-Fi
-  channel), and which information fields changed since the baseline;
+  frequency), and which information fields changed since the baseline. The band and frequency are
+  the tablet's, from `adb shell cmd wifi status`; only the frequency number is kept, never the
+  network name or an address;
 - **SLO cap**: `total`'s p50 and p99 against ADR-0012's SLOs;
 - **clock sync**: drift (ppm) and the error of the client's live estimate (minimum-RTT sample of
   the last 8, up to 8 s old) against the fit, versus the < 0.5 ms USB target;
@@ -132,22 +134,24 @@ the error is constant within a session and differs between sessions. The summary
 1. **NOISY**: either idle-guard check (before the benches, after the session) is not `bench_ok`.
    Nothing is gated, exit 0 (exit 3 with `--confirm`: a noisy rerun does not count, repeat it).
 2. Only `gpu-bars` runs gate; USB runs are reported, not gated, until M1-14 (`USB_GATES`).
-3. **INCOMPLETE** (rerun, exit 3): a telemetry drop counter is missing (engine or app older than
-   ADR-0018) or above 0; the host frame rate is under 98 % of the baseline's; client records are
-   under 98 % of the host frames after the warm-up; or a gated stage (a stage with a baseline
-   value, and always `total`) has values for under 98 % of the frames it can have (host frames for
-   capture/encode/send, matched frames for the others). A stage with no value at all is not
-   incomplete: it fails below.
-4. **STALE BASELINE** (exit 3): a setup key differs from the baseline's. A changed information field
-   is listed and the run is gated as usual.
-5. **Check A**, the SLO cap: `total` p99 above 40 ms (USB) / 80 ms (Wi-Fi) or p50 above 20 / 30 ms
+3. **INCOMPLETE** (rerun, exit 3) when a telemetry drop counter is missing (engine or app older
+   than ADR-0018).
+4. **STALE BASELINE** (exit 3, refresh the baseline): a setup key differs from the baseline's. It
+   comes before the other completeness checks, which compare against that baseline. A changed
+   information field is listed and the run is gated as usual.
+5. **INCOMPLETE** (rerun, exit 3): a drop counter above 0; the host frame rate under 98 % of the
+   baseline's; client records under 98 % of the host frames after the warm-up; or a gated stage (a
+   stage with a baseline value, and always `total`) with values for under 98 % of the frames it can
+   have (host frames for capture/encode/send, matched frames for the others). A stage with no
+   value at all is not incomplete: it fails below.
+6. **Check A**, the SLO cap: `total` p99 above 40 ms (USB) / 80 ms (Wi-Fi) or p50 above 20 / 30 ms
    fails (`cap:p99`, `cap:p50`), whatever the baseline says; a missing `total` fails both.
    **Check B**, per stage with a baseline value: Δ = run p99 − baseline p99 fails when
    Δ > T = max(10 % × baseline p99, F, 2 × S). F is 0.25 ms, and for the clock-aligned stages
    (`transport`, `total`) max(1 ms, R_base + R_run + 50 µs), R being the largest per-session min
    RTT. S is the spread of the five baseline p99s. A gated stage the run lacks fails. `null`
    baseline values never gate. The table shows S and T per stage.
-6. No failure: **PASS** (exit 0), or "SLO cap passed" when there is no baseline. A first failure
+7. No failure: **PASS** (exit 0), or "SLO cap passed" when there is no baseline. A first failure
    is **UNCONFIRMED** (exit 3): `vetro-hil` writes `failing.json` next to the summary (commit,
    transport, the failed stages and caps), and the owner reruns with `-Confirm`. The rerun is
    **FAIL** (exit 1, blocks the PR) when a named stage or cap fails again, else **FLAKY** (exit 0,
@@ -197,7 +201,7 @@ the PR.
       { "date": "…", "commit": "abc1234", "seconds": 122.0, "fps": 117.1, "max_min_rtt_us": 3015,
         "guards": [ { "idle_minutes": 22.5, "on_ac": true, "cpu_load_pct": 5.0, "free_ram_gb": 7.0, "policy": { "bench_ok": true } } ],
         "setup": { "keys": { "windows_build": "10.0.26300", "android_version": "16", "wifi_band": "5 GHz" },
-                   "info": { "windows_ubr": "…", "gpu_driver": "…", "android_fingerprint": "…", "wifi_channel": "36" } } }
+                   "info": { "windows_ubr": "…", "gpu_driver": "…", "android_fingerprint": "…", "wifi_frequency_mhz": "5180" } } }
     ]
   }
 }

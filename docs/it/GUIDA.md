@@ -149,7 +149,7 @@ Lasciare il tablet collegato vuol dire "sì, puoi provare". Se non lo colleghi, 
 
 Se il PC non resta fermo abbastanza, la misura viene segnata **NOISY**: non è un errore, solo non conta per il controllo.
 
-**Se il comando scrive "Prima prova fallita"**: una sola prova lenta può essere un caso (un piccolo blocco del Wi-Fi). Rilancia lo **stesso comando aggiungendo `-Confirm`** alla fine (un altro tocco su Pair). Solo se la seconda prova sbaglia nello stesso punto il controllo dice FALLITO; altrimenti scrive FLAKY (un caso) e la modifica va avanti. Se il comando scrive "Serve un'altra prova" (prova incompleta, oppure base di confronto da rifare dopo un grande aggiornamento di Windows o di Android, o un cambio di banda del Wi-Fi), rilancia lo stesso comando senza `-Confirm`; se si ripete, scrivilo a Claude.
+**Se il comando scrive "Prima prova fallita"**: una sola prova lenta può essere un caso (un piccolo blocco del Wi-Fi). Rilancia lo **stesso comando aggiungendo `-Confirm`** alla fine (un altro tocco su Pair). Solo se la seconda prova sbaglia nello stesso punto il controllo dice FALLITO; altrimenti scrive FLAKY (un caso) e la modifica va avanti. Se il comando scrive "Serve un'altra prova" (prova incompleta), rilancia lo stesso comando senza `-Confirm`; se si ripete, scrivilo a Claude. Se scrive "La base di confronto e' da rifare" (dopo un grande aggiornamento di Windows o di Android, o se il tablet e' passato a un'altra banda del Wi-Fi), scrivilo a Claude: ti dara' il comando per rifarla.
 
 ---
 

@@ -15,7 +15,8 @@
 
   A run that is not bench_ok at both checks is NOISY: the summary says so and nothing is gated.
   The setup fields are read only: Windows build and UBR, GPU driver, the tablet's Android version
-  and build fingerprint, and on Wi-Fi the band and channel. No serial number or address.
+  and build fingerprint, and on Wi-Fi the tablet's band and frequency (adb shell cmd wifi status).
+  No network name, serial number or address.
   Messages are in Italian for the owner. Files go to bench/hil/raw/<time>/ (git-ignored). The
   pairing code is passed to adb in memory and never written to a file or a log.
 
@@ -195,16 +196,18 @@ function Resolve-UsbBind([string]$Bind, $Tethers) {
     $Bind
 }
 
-# Band and channel from "netsh wlan show interfaces" (English or Italian labels); $null when absent.
-# shortcut: matches the labels "Band"/"Banda" and "Channel"/"Canale" only; another Windows
-# language reads as no band (the same on every run, so the baseline stays comparable).
-function Get-WifiLink([string[]]$Lines) {
-    $band = $null; $channel = $null
+# The tablet's Wi-Fi band from "adb shell cmd wifi status": the first "Frequency: <n>MHz" (the
+# primary link). Only the number is kept: the same output holds the network name and addresses,
+# which never leave this function (bench/baseline.json is public, ADR-0018).
+function Get-WifiBand([string[]]$Lines) {
     foreach ($l in @($Lines)) {
-        if (-not $band -and $l -match '^\s*(Band|Banda)\s*:\s*(.+?)\s*$') { $band = $Matches[2] }
-        if (-not $channel -and $l -match '^\s*(Channel|Canale)\s*:\s*(\d+)\s*$') { $channel = $Matches[2] }
+        if ($l -match 'Frequency:\s*(\d{4})\s*MHz') {
+            $mhz = [int]$Matches[1]
+            $band = if ($mhz -ge 2400 -and $mhz -lt 2500) { '2.4 GHz' } elseif ($mhz -ge 4900 -and $mhz -lt 5925) { '5 GHz' } elseif ($mhz -ge 5925 -and $mhz -le 7125) { '6 GHz' } else { $null }
+            return [pscustomobject]@{ Band = $band; Mhz = $mhz }
+        }
     }
-    [pscustomobject]@{ Band = $band; Channel = $channel }
+    [pscustomobject]@{ Band = $null; Mhz = $null }
 }
 
 function Limit([string]$Text) { if ($Text.Length -gt 120) { $Text.Substring(0, 120) } else { $Text } }
@@ -224,9 +227,9 @@ function Get-Setup {
         android_fingerprint = Limit (Invoke-Quiet { Invoke-Adb shell getprop ro.build.fingerprint } | Out-String).Trim()
     }
     if ($Transport -eq 'wifi') {
-        $w = Get-WifiLink @(Invoke-Quiet { & netsh wlan show interfaces })
-        $keys['wifi_band'] = Limit "$($w.Band)"
-        $info['wifi_channel'] = "$($w.Channel)"
+        $w = Get-WifiBand @(Invoke-Quiet { Invoke-Adb shell cmd wifi status })
+        $keys['wifi_band'] = "$($w.Band)"
+        $info['wifi_frequency_mhz'] = "$($w.Mhz)"
     }
     [ordered]@{ keys = $keys; info = $info }
 }
@@ -298,14 +301,13 @@ function Invoke-SelfTest {
     Throws 'a tethering network still being identified asks to wait, not for the admin command' { Resolve-UsbBind '' (Select-Tether @($identifying)) } '*ancora riconoscendo*'
     Throws 'a Public tethering network stops with -Bind too' { Resolve-UsbBind '10.0.0.5:47800' (Select-Tether @($ncmPublic)) } '*-InterfaceIndex 22 *'
 
-    $en = @('    Name                   : Wi-Fi', '    Band                   : 5 GHz', '    Channel                : 36', '    Receive rate (Mbps)    : 1201')
-    $it = @('    Nome                   : Wi-Fi', '    Banda                  : 6 GHz', '    Canale                 : 37')
-    $l = Get-WifiLink $en
-    Ok 'Wi-Fi band and channel read from English netsh output' ($l.Band -eq '5 GHz' -and $l.Channel -eq '36')
-    $l = Get-WifiLink $it
-    Ok 'Wi-Fi band and channel read from Italian netsh output' ($l.Band -eq '6 GHz' -and $l.Channel -eq '37')
-    $l = Get-WifiLink @('There is no wireless interface on the system.')
-    Ok 'no Wi-Fi interface: no band, no channel' ($null -eq $l.Band -and $null -eq $l.Channel)
+    $status = @('Wifi is enabled', '==== Primary ClientModeManager instance ====', 'Wifi is connected to "x"',
+        'WifiInfo: SSID: "x", BSSID: 00:00:00:00:00:00, Wi-Fi standard: 11ax, Link speed: 1200Mbps, Frequency: 5180MHz, Net ID: 0')
+    $w = Get-WifiBand $status
+    Ok 'Wi-Fi band read from the tablet: 5180 MHz is 5 GHz, and only the number is kept' ($w.Band -eq '5 GHz' -and $w.Mhz -eq 5180 -and @($w.PSObject.Properties).Count -eq 2)
+    Ok 'Wi-Fi bands: 2437 MHz is 2.4 GHz, 5885 is 5 GHz, 5955 is 6 GHz' ((Get-WifiBand @('Frequency: 2437MHz')).Band -eq '2.4 GHz' -and (Get-WifiBand @('Frequency: 5885MHz')).Band -eq '5 GHz' -and (Get-WifiBand @('Frequency: 5955MHz')).Band -eq '6 GHz')
+    $w = Get-WifiBand @('Wifi is enabled', 'Wifi is not connected')
+    Ok 'tablet not on Wi-Fi: no band' ($null -eq $w.Band -and $null -eq $w.Mhz)
     Ok 'a long setup value is cut to 120 characters' ((Limit ('x' * 200)).Length -eq 120 -and (Limit 'abc') -eq 'abc')
 
     # The validity checks depend on idle-guard.ps1's policy and CPU averaging (#115).
@@ -568,8 +570,10 @@ switch ($gate) {
     3 {
         if (Test-Path (Join-Path $runDir 'failing.json')) {
             Say 'Prima prova fallita: serve una seconda prova sullo stesso commit. Rilancia lo stesso comando aggiungendo -Confirm (un altro tocco su Pair).'
+        } elseif (Select-String -Quiet -SimpleMatch 'STALE BASELINE' $summary) {
+            Say 'La base di confronto e'' da rifare (e'' cambiato Windows, Android o la banda del Wi-Fi): scrivi a Claude, che ti dara'' il comando con -UpdateBaseline.'
         } else {
-            Say 'Serve un''altra prova: il motivo e'' nella riga "Gate" qui sopra (prova incompleta, oppure base di confronto da rifare). Rilancia lo stesso comando; se si ripete, scrivi a Claude.'
+            Say 'Serve un''altra prova: il motivo e'' nella riga "Gate" qui sopra (prova incompleta). Rilancia lo stesso comando; se si ripete, scrivi a Claude.'
         }
         exit 11
     }

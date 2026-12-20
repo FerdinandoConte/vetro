@@ -217,6 +217,7 @@ async fn bitrate_follows_a_capacity_drop_and_recovery() {
             density_dpi: 160,
         },
         clock: Clock::new(),
+        input: None,
     };
     let (stop_client, client_stop) = tokio::sync::oneshot::channel::<()>();
     let session = tokio::spawn(async move {

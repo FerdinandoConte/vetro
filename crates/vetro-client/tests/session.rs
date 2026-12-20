@@ -13,7 +13,8 @@ use vetro_protocol::Fragmenter;
 use vetro_protocol::datagram::{FrameFlags, FrameInfo};
 use vetro_protocol::messages::{
     Bye, ByeReason, ClientFrameTimes, ClockSyncResponse, Configure, ControlMessage, Display,
-    LINK_FEEDBACK_INTERVAL_US, PairToken, Profile, TelemetryMessage,
+    InputMessage, LINK_FEEDBACK_INTERVAL_US, PairToken, PointerAction, PointerEvent, PointerTool,
+    Profile, TelemetryMessage,
 };
 use vetro_transport::{
     Client, Error as TransportError, Fingerprint, Host, HostSession, Identity, MsgReceiver,
@@ -113,6 +114,7 @@ impl Rig {
             pair_token,
             display: DISPLAY,
             clock: self.clock,
+            input: None,
         }
     }
 
@@ -365,6 +367,52 @@ async fn frames_arrive_in_order_with_telemetry_and_clock_sync_then_stop() {
     run.stop.send(()).unwrap();
     assert_eq!(within(run.task).await.unwrap().unwrap(), End::Stopped);
     assert_eq!(close_code_of(h.closed().await), Some(close_code::NORMAL));
+}
+
+#[tokio::test]
+async fn touches_reach_the_host_in_order_and_stale_ones_do_not() {
+    let rig = Rig::new(true);
+    let (mut input, rx) = vetro_client::input::channel();
+    let touch = |ts, action| PointerEvent {
+        client_ts_us: ts,
+        pointer_id: 4,
+        tool: PointerTool::Finger,
+        action,
+        x: 1,
+        y: 2,
+        pressure: 0,
+        tilt_x: 0,
+        tilt_y: 0,
+        rotation_deg: 0,
+        buttons: 0,
+    };
+    // Before the connection: stale by the time it exists.
+    input.send(touch(1, PointerAction::Down));
+    let cfg = Config {
+        input: Some(rx),
+        ..rig.config(None)
+    };
+    let run = spawn(&rig, cfg, vec![], None, false);
+    let h = configured(&rig, &run).await;
+    input.send(touch(10, PointerAction::Down));
+    input.send(touch(11, PointerAction::Move));
+    input.send(touch(12, PointerAction::Up));
+    let mut rx = loop {
+        if let PeerStream::Input(rx) = within(h.accept_stream()).await.unwrap() {
+            break rx;
+        }
+    };
+    let mut got = Vec::new();
+    while got.len() < 3 {
+        let Some(InputMessage::Batch(b)) = within(rx.recv()).await.unwrap() else {
+            panic!("input stream ended");
+        };
+        got.extend(b.into_iter().map(|e| (e.client_ts_us, e.action)));
+    }
+    use PointerAction::*;
+    assert_eq!(got, [(10, Down), (11, Move), (12, Up)]);
+    run.stop.send(()).unwrap();
+    assert_eq!(within(run.task).await.unwrap().unwrap(), End::Stopped);
 }
 
 /// The client's telemetry stream (input comes first, section 7.1).

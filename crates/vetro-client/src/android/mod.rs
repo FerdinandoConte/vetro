@@ -1,5 +1,5 @@
-//! The JNI surface the Kotlin app calls (M1-6 owns the Kotlin side). Kept to what starting and
-//! stopping a stream needs; input (M1-10) and HUD statistics add their own functions later.
+//! The JNI surface the Kotlin app calls (M1-6 owns the Kotlin side): starting and stopping a
+//! stream, and its touch and pen (`nativeInput`, M1-10); HUD statistics add their own later.
 //! The mDNS browse (`nativeBrowse*`) is in [`browse`].
 //!
 //! ```kotlin
@@ -32,6 +32,10 @@
 //!      *  surface is destroyed. Waits for the session thread to end, at most 500 ms. */
 //!     @JvmStatic external fun nativeStop(handle: Long)
 //!
+//!     /** Queues `count` records of 11 longs from `events` (layout: `input::RECORD`), timed by
+//!      *  `nowNanos` (`System.nanoTime()` read just before). UI thread only; never blocks. */
+//!     @JvmStatic external fun nativeInput(handle: Long, nowNanos: Long, events: LongArray, count: Int)
+//!
 //!     /** The PC's pointer and the secure-desktop flag in one word (`overlay` module docs);
 //!      *  cheap, poll it once per vsync. 0 for handle 0. */
 //!     @JvmStatic external fun nativeOverlay(handle: Long): Long
@@ -56,6 +60,9 @@
 //! not 32 bytes, a token that is not null or 16 bytes, a path that is not valid UTF-8, a mode
 //! outside the protocol limits (1..=16384 pixels, 1..=1000 Hz) or density 0, a null surface.
 //!
+//! `nativeInput` ignores a call whose `count` is negative, over 256 or past the array's end, and
+//! drops each record with a field out of range (`input::event`).
+//!
 //! The session thread runs a current-thread tokio runtime at `THREAD_PRIORITY_URGENT_DISPLAY`
 //! (ARCHITECTURE section 10): it is the thread that queues every access unit.
 
@@ -63,23 +70,25 @@ mod browse;
 mod codec;
 
 use crate::clock::Clock;
+use crate::input::{self, RECORD};
 use crate::session::{self, Config, Error};
 use crate::telemetry::Stats;
 use codec::{MediaCodecDecoder, Window};
 use jni_sys::{
     JNI_FALSE, JNI_TRUE, JNIEnv, jboolean, jbyte, jbyteArray, jclass, jint, jintArray, jlong,
-    jobject, jstring,
+    jlongArray, jobject, jstring,
 };
 use std::ffi::CStr;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::ptr::null_mut;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 use tokio::sync::oneshot;
-use vetro_protocol::messages::{Display, MAX_DIMENSION, MAX_REFRESH_MHZ, PairToken};
+use vetro_protocol::messages::{
+    Display, MAX_DIMENSION, MAX_INPUT_EVENTS, MAX_REFRESH_MHZ, PairToken,
+};
 use vetro_transport::{Client, Fingerprint, Identity};
 
 const STATE_CONNECTING: i32 = 0;
@@ -115,6 +124,14 @@ struct Handle {
     /// `STATE_CONNECTING` while running, then the final state.
     state: Arc<AtomicI32>,
     stats: Arc<Stats>,
+    /// Only the UI thread locks it (`nativeInput`): never shared with the session thread.
+    input: Mutex<Input>,
+}
+
+struct Input {
+    tx: input::Sender,
+    /// `nativeInput`'s copy of the records, kept so a call allocates nothing.
+    buf: Vec<i64>,
 }
 
 /// # Safety
@@ -169,16 +186,18 @@ pub unsafe extern "system" fn Java_dev_vetro_app_VetroCore_nativeStart(
         }
         // SAFETY: as above; `surface` is a non-null android.view.Surface.
         let window = unsafe { Window::from_surface(env, surface) }?;
+        let (tx, rx) = input::channel();
         let cfg = Config {
             host: SocketAddr::new(ip, port),
             host_fingerprint: fp,
             pair_token: token,
             display,
             clock: Clock::new(),
+            input: Some(rx),
         };
-        Some((cfg, path, window))
+        Some((cfg, path, window, tx))
     })();
-    let Some((cfg, path, window)) = parsed else {
+    let Some((cfg, path, window, tx)) = parsed else {
         return 0;
     };
 
@@ -206,6 +225,10 @@ pub unsafe extern "system" fn Java_dev_vetro_app_VetroCore_nativeStart(
             clock,
             state,
             stats,
+            input: Mutex::new(Input {
+                tx,
+                buf: vec![0; MAX_INPUT_EVENTS * RECORD],
+            }),
         })) as jlong,
         Err(_) => 0,
     }
@@ -274,6 +297,51 @@ pub unsafe extern "system" fn Java_dev_vetro_app_VetroCore_nativeStop(
     // left to finish alone: it owns all it uses, and its window reference keeps the surface's
     // memory valid (the codec then only gets errors from it).
     let _ = h.ended.recv_timeout(STOP_WAIT);
+}
+
+/// # Safety
+/// `handle` is 0 or a value from `nativeStart` not yet passed to `nativeStop`; `env` is valid
+/// for this thread and `events` is null or a live `long[]` reference.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_dev_vetro_app_VetroCore_nativeInput(
+    env: *mut JNIEnv,
+    _class: jclass,
+    handle: jlong,
+    now_nanos: jlong,
+    events: jlongArray,
+    count: jint,
+) {
+    let Ok(n) = usize::try_from(count) else {
+        return;
+    };
+    if handle == 0 || events.is_null() || n == 0 || n > MAX_INPUT_EVENTS {
+        return;
+    }
+    // SAFETY: guaranteed by the caller: a live `Handle` from `nativeStart`.
+    let h = unsafe { &*(handle as *const Handle) };
+    let now_us = h.clock.now_us();
+    let Ok(mut inp) = h.input.lock() else {
+        return;
+    };
+    let Input { tx, buf } = &mut *inp;
+    let len = n * RECORD;
+    // SAFETY: `env` is valid; every JNI version has these table entries.
+    let iface = unsafe { &**env };
+    let (Some(alen), Some(region)) = (iface.GetArrayLength, iface.GetLongArrayRegion) else {
+        return;
+    };
+    // SAFETY: valid env and a non-null array reference.
+    if !usize::try_from(unsafe { alen(env, events) }).is_ok_and(|a| a >= len) {
+        return;
+    }
+    // SAFETY: the array holds at least `len` longs (checked above) and `buf` has room for
+    // `MAX_INPUT_EVENTS * RECORD`; `len` fits a jint since it is at most 256 * 11.
+    unsafe { region(env, events, 0, len as jint, buf.as_mut_ptr()) };
+    for r in buf[..len].as_chunks::<RECORD>().0 {
+        if let Some(e) = input::event(r, now_us, now_nanos) {
+            tx.send(e);
+        }
+    }
 }
 
 /// # Safety

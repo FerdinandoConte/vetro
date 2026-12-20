@@ -35,6 +35,8 @@ pub struct Config {
     pub display: Display,
     /// The clock telemetry and decoder events are measured on.
     pub clock: Clock,
+    /// Touch and pen to send ([`crate::input::channel`]), timed on `clock`.
+    pub input: Option<crate::input::Receiver>,
 }
 
 /// How a session ended without an error.
@@ -215,8 +217,7 @@ async fn run_session<D: Decoder>(
     let vetro_transport::ClientSession {
         control_tx,
         mut control_rx,
-        // Kept open for the input path (M1-10).
-        input_tx: _input_tx,
+        input_tx,
         telemetry_tx,
         ..
     } = session;
@@ -228,6 +229,13 @@ async fn run_session<D: Decoder>(
             forward(control_tx, ctl_rx),
             forward(telemetry_tx, tel_rx),
             drain_host_telemetry(&link),
+            async {
+                match &cfg.input {
+                    Some(rx) => crate::input::forward(rx, input_tx).await,
+                    // Kept open: a finished stream reads as "no more input" to the host.
+                    None => std::future::pending::<()>().await,
+                }
+            },
         );
         // A writer only stops when its stream fails; the main loop sees the connection end.
         std::future::pending().await

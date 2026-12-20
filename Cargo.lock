@@ -4187,6 +4187,7 @@ dependencies = [
  "vetro-client",
  "vetro-display",
  "vetro-encode",
+ "vetro-input",
  "vetro-ipc",
  "vetro-protocol",
  "vetro-transport",
@@ -4203,6 +4204,16 @@ dependencies = [
  "vetro-encode",
  "vetro-engine",
  "vetro-protocol",
+]
+
+[[package]]
+name = "vetro-input"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+ "vetro-display",
+ "vetro-protocol",
+ "windows",
 ]
 
 [[package]]

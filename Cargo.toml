@@ -8,6 +8,7 @@ members = [
     "crates/vetro-engine",
     "crates/vetro-client",
     "crates/vetro-ipc",
+    "crates/vetro-input",
     "apps/tray",
     "tools/hil",
 ]

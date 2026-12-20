@@ -39,6 +39,12 @@ object VetroCore {
     /** Once per handle, before the surface is destroyed. Returns within about 500 ms. */
     @JvmStatic external fun nativeStop(handle: Long)
 
+    /**
+     * Queues [count] touch/pen records of [InputMapper.RECORD] longs from [events] (built by
+     * [InputMapper]); [nowNanos] is System.nanoTime() read just before. UI thread only; never blocks.
+     */
+    @JvmStatic external fun nativeInput(handle: Long, nowNanos: Long, events: LongArray, count: Int)
+
     /** The PC's pointer and the secure-desktop flag, for [OverlayState.parse]. Cheap: poll it once per vsync. */
     @JvmStatic external fun nativeOverlay(handle: Long): Long
 

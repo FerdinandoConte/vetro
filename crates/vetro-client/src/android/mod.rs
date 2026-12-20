@@ -328,8 +328,7 @@ pub unsafe extern "system" fn Java_dev_vetro_app_VetroCore_nativeInput(
     // SAFETY: the array holds at least `len` longs (checked above) and `buf` has room for
     // `MAX_INPUT_EVENTS * RECORD`; `len` fits a jint since it is at most 256 * 11.
     unsafe { region(env, events, 0, len as jint, buf.as_mut_ptr()) };
-    for r in buf[..len].chunks_exact(RECORD) {
-        let r: &[i64; RECORD] = r.try_into().expect("chunks of RECORD");
+    for r in buf[..len].as_chunks::<RECORD>().0 {
         if let Some(e) = input::event(r, now_us, now_nanos) {
             tx.send(e);
         }

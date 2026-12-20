@@ -256,6 +256,18 @@ mod tests {
 
     const GRACE: Duration = Duration::from_millis(300);
 
+    /// Waits for what a timer does: a loaded machine makes the test slower, never wrong (#104).
+    fn eventually(done: impl Fn() -> bool) {
+        let deadline = Instant::now() + GRACE * 100;
+        while !done() {
+            assert!(
+                Instant::now() < deadline,
+                "the timer did not act within 30 s"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn mode(refresh_hz: u32) -> Mode {
         Mode {
             width: 2960,
@@ -379,7 +391,7 @@ mod tests {
         assert_eq!(fake.calls(), ["2960x1848@120"], "kept while in use");
         drop(lease);
         assert_eq!(fake.calls(), ["2960x1848@120"], "kept in the grace period");
-        std::thread::sleep(GRACE * 2);
+        eventually(|| fake.calls().len() == 2);
         assert_eq!(fake.calls(), ["2960x1848@120", "remove"]);
     }
 
@@ -395,7 +407,7 @@ mod tests {
             "switched in place; the first session's timer does nothing"
         );
         drop(held);
-        std::thread::sleep(GRACE * 2);
+        eventually(|| fake.calls().len() == 3);
         assert_eq!(fake.calls().last().unwrap(), "remove");
     }
 
@@ -405,7 +417,7 @@ mod tests {
         drop(d.acquire(mode(120)).unwrap());
         *fake.fail.lock().unwrap() = true;
         assert_eq!(d.acquire(mode(60)).err(), Some(Error::DriverMissing));
-        std::thread::sleep(GRACE * 2);
+        eventually(|| fake.calls().len() == 2);
         assert_eq!(fake.calls(), ["2960x1848@120", "remove"]);
     }
 
@@ -463,7 +475,7 @@ mod tests {
                 assert!(!marker.exists());
             }
             drop(d.acquire(mode(60)).unwrap());
-            std::thread::sleep(GRACE * 2);
+            eventually(|| !marker.exists());
             assert_eq!(fake.now(), (preset, layout.into()), "after a full session");
 
             // The same when the next start could not put it back and a session came first.
@@ -474,9 +486,8 @@ mod tests {
             d.recover();
             assert!(marker.exists());
             drop(d.acquire(mode(60)).unwrap());
-            std::thread::sleep(GRACE * 2);
+            eventually(|| !marker.exists());
             assert_eq!(fake.now(), (preset, layout.into()));
-            assert!(!marker.exists());
         }
     }
 
@@ -504,12 +515,14 @@ mod tests {
                 let _lease = d.acquire(mode(120)).unwrap();
                 let d = kill(&fake, d, &marker);
                 if trying {
-                    *fake.stuck.lock().unwrap() = 1;
+                    // Every removal fails, also a retry that comes before the owner's change.
+                    *fake.stuck.lock().unwrap() = u32::MAX;
                     d.recover();
                 }
                 fake.set(preset, layout);
                 if trying {
-                    std::thread::sleep(GRACE * 2);
+                    eventually(|| !marker.exists());
+                    *fake.stuck.lock().unwrap() = 0;
                 } else {
                     d.recover();
                 }
@@ -539,9 +552,8 @@ mod tests {
             std::thread::sleep(GRACE * 2);
             assert_eq!(Marker::load(&marker).unwrap(), Some(noted), "untouched");
             fake.set(Preset::Extend, opened);
-            std::thread::sleep(GRACE * 2);
+            eventually(|| !marker.exists());
             assert_eq!(fake.now().0, end);
-            assert!(!marker.exists());
         }
         // A session with the lid still closed works, and the monitor is still Vetro's.
         let (fake, d, marker) = marked("lid-session");
@@ -587,18 +599,19 @@ mod tests {
     #[test]
     fn a_removal_that_fails_is_tried_again_until_it_works_or_a_session_comes() {
         let (fake, d, marker) = marked("retry");
-        drop(d.acquire(mode(120)).unwrap());
         *fake.stuck.lock().unwrap() = 2;
-        std::thread::sleep(GRACE * 5);
+        drop(d.acquire(mode(120)).unwrap());
+        eventually(|| !marker.exists());
         assert_eq!(fake.calls(), ["2960x1848@120", "remove"]);
-        assert!(!marker.exists());
+        assert_eq!(*fake.stuck.lock().unwrap(), 0, "tried three times");
 
         // The lid is still closed when the tablet comes back: the timer lets go.
+        *fake.stuck.lock().unwrap() = u32::MAX;
         drop(d.acquire(mode(120)).unwrap());
-        *fake.stuck.lock().unwrap() = 1;
-        std::thread::sleep(GRACE * 3 / 2);
+        eventually(|| *fake.stuck.lock().unwrap() < u32::MAX);
         assert!(marker.exists(), "still on, still ours");
         let _held = d.acquire(mode(120)).unwrap();
+        *fake.stuck.lock().unwrap() = 0;
         std::thread::sleep(GRACE * 2);
         assert_eq!(fake.calls().last().unwrap(), "2960x1848@120");
     }
@@ -616,9 +629,8 @@ mod tests {
         let (fake, d, marker) = marked("half");
         fail_half_way(&fake, &d);
         assert!(marker.exists());
-        std::thread::sleep(GRACE * 2);
+        eventually(|| !marker.exists());
         assert!(fake.is_off(), "by the timer");
-        assert!(!marker.exists());
 
         fail_half_way(&fake, &d);
         d.remove_now();
@@ -629,16 +641,16 @@ mod tests {
         *fake.blind_after_create.lock().unwrap() = true;
         fail_half_way(&fake, &d);
         assert!(marker.exists());
-        std::thread::sleep(GRACE * 2);
+        eventually(|| !marker.exists());
         assert!(fake.is_off());
 
         // A session first.
         fail_half_way(&fake, &d);
-        drop(d.acquire(mode(120)).unwrap());
+        let lease = d.acquire(mode(120)).unwrap();
         assert!(marker.exists());
-        std::thread::sleep(GRACE * 2);
+        drop(lease);
+        eventually(|| !marker.exists());
         assert!(fake.is_off(), "not taken for the owner's");
-        assert!(!marker.exists());
     }
 
     #[test]
@@ -652,9 +664,8 @@ mod tests {
                 .unwrap() = 1;
             d.recover();
             assert!(marker.exists() && !fake.is_off());
-            std::thread::sleep(GRACE * 2);
+            eventually(|| !marker.exists());
             assert!(fake.is_off());
-            assert!(!marker.exists());
         }
     }
 

@@ -47,7 +47,9 @@ import androidx.core.content.ContextCompat
 /** Home (paired PCs) and the pairing screen (QR scan, or the pairing link typed or pasted). */
 class MainActivity : ComponentActivity() {
     private companion object {
-        const val STATE_NET_REFUSED = "net_refused"
+        const val STATE_NET_REPLY = "net_reply"
+        const val STATE_NET_ASKING = "net_asking"
+        const val PREF_NET_REFUSED = "net_refused" // the rationale was shown at some point: the next "no rationale" is permanent
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -64,34 +66,45 @@ class MainActivity : ComponentActivity() {
 
     // Android 17 local-network permission: nothing touches the LAN (browse, connect, pair) unless net is Allowed.
     private var net by mutableStateOf(LocalNetwork.Access.Allowed)
-    private var netRefused = false
+    private var netReply = LocalNetwork.Reply.Dismissed
+    private var netAsking by mutableStateOf(false) // the system dialog is open
     private var netCanAsk by mutableStateOf(true) // false after a permanent refusal: only the app settings can grant
     private val askNet = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        netRefused = !granted
+        netAsking = false
+        // Reads the flag before refreshNet updates it from the rationale this answer left.
+        netReply = LocalNetwork.reply(granted, shouldShowRequestPermissionRationale(LocalNetwork.PERMISSION), getPreferences(MODE_PRIVATE).getBoolean(PREF_NET_REFUSED, false))
         refreshNet() // onResume follows and starts the browse: starting it here, possibly paused, could leak its lock and thread
     }
 
+    private fun requestNet() {
+        netAsking = true
+        askNet.launch(LocalNetwork.PERMISSION)
+    }
+
     private fun refreshNet() {
-        net = LocalNetwork.access(
-            Build.VERSION.SDK_INT,
-            ContextCompat.checkSelfPermission(this, LocalNetwork.PERMISSION) == PackageManager.PERMISSION_GRANTED,
-            netRefused,
-        )
-        netCanAsk = !netRefused || shouldShowRequestPermissionRationale(LocalNetwork.PERMISSION)
+        val granted = ContextCompat.checkSelfPermission(this, LocalNetwork.PERMISSION) == PackageManager.PERMISSION_GRANTED
+        // Android shows the rationale after a refusal in the app and after a revoke in the settings: both are on record.
+        val prefs = getPreferences(MODE_PRIVATE).edit()
+        if (granted) prefs.remove(PREF_NET_REFUSED) else if (shouldShowRequestPermissionRationale(LocalNetwork.PERMISSION)) prefs.putBoolean(PREF_NET_REFUSED, true)
+        prefs.apply()
+        net = LocalNetwork.access(Build.VERSION.SDK_INT, granted, netReply.refused)
+        netCanAsk = netReply != LocalNetwork.Reply.Permanent
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        outState.putBoolean(STATE_NET_REFUSED, netRefused)
+        outState.putString(STATE_NET_REPLY, netReply.name)
+        outState.putBoolean(STATE_NET_ASKING, netAsking)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         store = HostStore(this)
         takeLink(intent)
-        netRefused = savedInstanceState?.getBoolean(STATE_NET_REFUSED) ?: false
+        netReply = savedInstanceState?.getString(STATE_NET_REPLY)?.let(LocalNetwork.Reply::valueOf) ?: LocalNetwork.Reply.Dismissed
+        netAsking = savedInstanceState?.getBoolean(STATE_NET_ASKING) ?: false
         refreshNet()
-        if (LocalNetwork.askAtStart(net, restored = savedInstanceState != null)) askNet.launch(LocalNetwork.PERMISSION)
+        if (LocalNetwork.askAtStart(net, restored = savedInstanceState != null)) requestNet()
         setContent {
             MaterialTheme(colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()) {
                 Surface(Modifier.fillMaxSize()) {
@@ -218,7 +231,7 @@ class MainActivity : ComponentActivity() {
                 color = MaterialTheme.colorScheme.error,
             )
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                if (netCanAsk) Button(onClick = { askNet.launch(LocalNetwork.PERMISSION) }) { Text("Allow local network") }
+                if (netCanAsk) Button(onClick = { requestNet() }) { Text("Allow local network") }
                 TextButton(onClick = {
                     startActivity(
                         Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)),
@@ -285,7 +298,7 @@ class MainActivity : ComponentActivity() {
         }
         val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted = it }
         // One system dialog at a time: the camera waits for the local-network question.
-        LaunchedEffect(net) { if (!granted && net != LocalNetwork.Access.Ask) ask.launch(Manifest.permission.CAMERA) }
+        LaunchedEffect(netAsking) { if (!granted && !netAsking) ask.launch(Manifest.permission.CAMERA) }
         Column(Modifier.safeDrawingPadding().padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("Pair a new PC", style = MaterialTheme.typography.headlineMedium)
             NetworkNotice()

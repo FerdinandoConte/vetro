@@ -132,8 +132,8 @@ function Get-RustHost([string[]]$RustcVv) {
 }
 
 # shortcut: the tethering adapter is recognised by its driver's name (Android RNDIS, Windows 11's
-# UsbNcm), as discovery.rs recognises adapters by name; a tablet whose driver is named otherwise
-# needs adding here (M1-14).
+# UsbNcm), the same rule as the engine's discovery::is_tether (TETHER_DRIVERS); a tablet whose
+# driver is named otherwise needs adding in both places.
 $TetherDriver = 'Remote NDIS|RNDIS|UsbNcm'
 
 # The USB tethering adapters among $Nics (Description, Up, Index, Profile, IPv4) that have a
@@ -175,6 +175,13 @@ function Resolve-UsbBind([string]$Bind, $Tethers) {
         throw "Windows tratta la rete del Tethering USB come Pubblica e blocca il tablet. Apri PowerShell come amministratore, esegui: Set-NetConnectionProfile -InterfaceIndex $($t[0].Index) -NetworkCategory Private  e rilancia."
     }
     $Bind
+}
+
+# A Wi-Fi run must not go over the cable: since M1-14 the engine lists the tethering address
+# first and the app dials it. Throws the owner's Italian message when tethering is on.
+function Assert-NoTether($Tethers) {
+    $all = @(@($Tethers | Where-Object { $_ }) | ForEach-Object { $_.IPv4 })
+    if ($all) { throw "Con -Transport wifi il Tethering USB deve essere spento (ora e' acceso: $($all -join ', ')), se no il tablet usa il cavo. Sul tablet apri Impostazioni, cerca `"Tethering USB`", spegnilo e rilancia." }
 }
 
 function Get-Nics {
@@ -242,6 +249,8 @@ function Invoke-SelfTest {
     Throws 'a Public tethering network stops with the admin command' { Resolve-UsbBind '' (Select-Tether @($ncmPublic)) } '*Set-NetConnectionProfile -InterfaceIndex 22 -NetworkCategory Private*'
     $identifying = Nic 'UsbNcm Host Device' $true 27 '' '192.168.42.30'
     Throws 'a tethering network still being identified asks to wait, not for the admin command' { Resolve-UsbBind '' (Select-Tether @($identifying)) } '*ancora riconoscendo*'
+    Ok 'a Wi-Fi run goes on with tethering off' ($null -eq (Assert-NoTether (Select-Tether @($wifi, $apipa, $down))))
+    Throws 'a Wi-Fi run stops with tethering on' { Assert-NoTether (Select-Tether @($wifi, $rndis)) } '*spento*192.168.42.10*'
     Throws 'a Public tethering network stops with -Bind too' { Resolve-UsbBind '10.0.0.5:47800' (Select-Tether @($ncmPublic)) } '*-InterfaceIndex 22 *'
 
     # This PC, read only: what a run would pick now. Informational, never fails.
@@ -262,6 +271,8 @@ if (-not $NoPost -and $Issue -le 0) { Stop-Run 2 'Manca -Issue (il numero della 
 if ($Transport -eq 'usb') {
     try { $Bind = Resolve-UsbBind $Bind (Select-Tether (Get-Nics)) } catch { Stop-Run 3 $_.Exception.Message }
     Say "Tethering USB trovato: il motore ascoltera' su $Bind."
+} else {
+    try { Assert-NoTether (Select-Tether (Get-Nics)) } catch { Stop-Run 3 $_.Exception.Message }
 }
 
 $adb = (Get-Command adb -ErrorAction SilentlyContinue).Source
@@ -415,7 +426,7 @@ if (-not $uriTask.Wait(15000) -or $null -eq $uriTask.Result) {
 }
 $uri = $uriTask.Result.Trim()
 # Trust boundary: only the engine's own pairing URI goes to the tablet's shell.
-if ($uri -notmatch '^vetro://pair\?[A-Za-z0-9=&%._:-]+$') { Stop-Engine; Stop-Run 3 'Il motore ha stampato un codice di abbinamento inatteso.' }
+if ($uri -notmatch '^vetro://pair\?[A-Za-z0-9=&%._:,-]+$') { Stop-Engine; Stop-Run 3 'Il motore ha stampato un codice di abbinamento inatteso.' }
 # The screen went off during the idle wait: wake it so the owner only has to unlock.
 Invoke-Quiet { Invoke-Adb shell input keyevent KEYCODE_WAKEUP } | Out-Null
 Invoke-Quiet { Invoke-Adb shell am start -a android.intent.action.VIEW -d "'$uri'" } | Out-Null

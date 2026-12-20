@@ -147,7 +147,14 @@ impl Record {
             Self::Input(r) => writeln!(
                 w,
                 r#"{{"type":"input","session":{},"client_us":{},"recv_us":{},"inject_us":{},"events":{},"frames":{},"rejected":{},"errors":{}}}"#,
-                r.session, r.client_us, r.recv_us, r.inject_us, r.events, r.frames, r.rejected, r.errors,
+                r.session,
+                r.client_us,
+                r.recv_us,
+                r.inject_us,
+                r.events,
+                r.frames,
+                r.rejected,
+                r.errors,
             ),
         }
     }

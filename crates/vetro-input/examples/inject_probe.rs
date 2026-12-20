@@ -42,11 +42,11 @@ mod probe {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, MSG,
-        PA_NOACTIVATE, PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PT_PEN,
-        PostMessageW, PostQuitMessage, RegisterClassW, WM_APP, WM_DESTROY, WM_POINTERACTIVATE,
-        WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERENTER, WM_POINTERLEAVE,
-        WM_POINTERUP, WM_POINTERUPDATE, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-        WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+        PA_NOACTIVATE, PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PT_PEN, PostMessageW,
+        PostQuitMessage, RegisterClassW, WM_APP, WM_DESTROY, WM_POINTERACTIVATE,
+        WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERENTER, WM_POINTERLEAVE, WM_POINTERUP,
+        WM_POINTERUPDATE, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        WS_VISIBLE,
     };
     use windows::core::w;
 
@@ -172,7 +172,11 @@ mod probe {
         println!(
             "virtual monitor {} at {mode}: {rect:?} ({})",
             mon.name,
-            if restore.is_some() { "turned on by the probe" } else { "already on, left as it was" }
+            if restore.is_some() {
+                "turned on by the probe"
+            } else {
+                "already on, left as it was"
+            }
         );
         let result = run(rect);
         drop(restore);
@@ -245,7 +249,8 @@ mod probe {
             let first = Duration::from_millis(if timed { 200 } else { 30 });
             if let Ok(g) = self.rx.recv_timeout(first) {
                 if timed {
-                    self.delays_us.push(g.at.saturating_duration_since(t0).as_micros() as u64);
+                    self.delays_us
+                        .push(g.at.saturating_duration_since(t0).as_micros() as u64);
                 }
                 self.log.push(g);
                 while let Ok(g) = self.rx.recv_timeout(Duration::from_millis(20)) {
@@ -265,7 +270,9 @@ mod probe {
             if let Err(e) = &r {
                 println!("  touch frame {frame:?} refused: {e}");
             }
-            let timed = frame.iter().all(|t| matches!(t.phase, Phase::Move | Phase::Up));
+            let timed = frame
+                .iter()
+                .all(|t| matches!(t.phase, Phase::Move | Phase::Up));
             self.collect(t0, r.is_ok() && timed);
             r
         }
@@ -280,7 +287,14 @@ mod probe {
         }
     }
 
-    fn ev(ts: u64, id: u32, tool: PointerTool, action: PointerAction, x: f64, y: f64) -> PointerEvent {
+    fn ev(
+        ts: u64,
+        id: u32,
+        tool: PointerTool,
+        action: PointerAction,
+        x: f64,
+        y: f64,
+    ) -> PointerEvent {
         PointerEvent {
             client_ts_us: ts,
             pointer_id: id,
@@ -331,7 +345,7 @@ mod probe {
         // 1. Ten fingers: down together, 30 moves, up together.
         let at = |i: u32, step: u32| {
             let x = 0.1 + 0.08 * f64::from(i) + 0.001 * f64::from(step);
-            let y = if i % 2 == 0 { 0.3 } else { 0.6 } + 0.002 * f64::from(step);
+            let y = if i.is_multiple_of(2) { 0.3 } else { 0.6 } + 0.002 * f64::from(step);
             (x, y)
         };
         let frame = |ts, action, step| -> Vec<PointerEvent> {
@@ -346,7 +360,12 @@ mod probe {
         let c = t.apply(&frame(next(), Down, 0), &mut inj);
         let before_refresh = inj.log.len();
         settle(&mut t, &mut inj);
-        let downs: Vec<_> = inj.log.iter().filter(|g| g.msg == "down").copied().collect();
+        let downs: Vec<_> = inj
+            .log
+            .iter()
+            .filter(|g| g.msg == "down")
+            .copied()
+            .collect();
         let mut worst = 0;
         for g in &downs {
             // Match each delivered down with the nearest expected point.
@@ -374,12 +393,26 @@ mod probe {
         }
         inj.log.clear();
         let c = t.apply(&frame(next(), Up, 30), &mut inj);
-        let ups = inj.log.iter().filter(|g| g.msg == "up" && !g.canceled).count();
-        all_ok &= check("ten contacts up", ups == 10 && c.errors == 0, format!("{ups} WM_POINTERUP, {c:?}"));
+        let ups = inj
+            .log
+            .iter()
+            .filter(|g| g.msg == "up" && !g.canceled)
+            .count();
+        all_ok &= check(
+            "ten contacts up",
+            ups == 10 && c.errors == 0,
+            format!("{ups} WM_POINTERUP, {c:?}"),
+        );
 
         // 2. A client cancel (palm rejection) of one of two fingers: both are cancelled (a new
         //    device), the other one goes down again.
-        t.apply(&[ev(next(), 40, Finger, Down, 0.5, 0.5), ev(next(), 41, Finger, Down, 0.6, 0.5)], &mut inj);
+        t.apply(
+            &[
+                ev(next(), 40, Finger, Down, 0.5, 0.5),
+                ev(next(), 41, Finger, Down, 0.6, 0.5),
+            ],
+            &mut inj,
+        );
         settle(&mut t, &mut inj);
         inj.log.clear();
         let c = t.apply(&[ev(next(), 40, Finger, Cancel, 0.5, 0.5)], &mut inj);
@@ -405,10 +438,28 @@ mod probe {
         // 3. Pen: hover, touch with pressure and tilt, barrel, lift, leave.
         inj.log.clear();
         for i in 0..5 {
-            t.apply(&[ev(next(), 1, Pen, HoverMove, 0.3 + 0.01 * f64::from(i), 0.5)], &mut inj);
+            t.apply(
+                &[ev(
+                    next(),
+                    1,
+                    Pen,
+                    HoverMove,
+                    0.3 + 0.01 * f64::from(i),
+                    0.5,
+                )],
+                &mut inj,
+            );
         }
-        let hover = inj.log.iter().filter(|g| g.pen && g.in_range && !g.in_contact).count();
-        all_ok &= check("pen hover", hover >= 5, format!("{hover} in-range messages without contact"));
+        let hover = inj
+            .log
+            .iter()
+            .filter(|g| g.pen && g.in_range && !g.in_contact)
+            .count();
+        all_ok &= check(
+            "pen hover",
+            hover >= 5,
+            format!("{hover} in-range messages without contact"),
+        );
         inj.log.clear();
         let c = t.apply(&[ev(next(), 1, Pen, Down, 0.35, 0.5)], &mut inj);
         let d = inj.log.iter().find(|g| g.msg == "down").copied();
@@ -429,26 +480,44 @@ mod probe {
         );
         inj.log.clear();
         let c = t.apply(
-            &[ev(next(), 1, Pen, Up, 0.36, 0.5), ev(next(), 1, Pen, HoverMove, 0.37, 0.5), ev(next(), 1, Pen, HoverExit, 0.37, 0.5)],
+            &[
+                ev(next(), 1, Pen, Up, 0.36, 0.5),
+                ev(next(), 1, Pen, HoverMove, 0.37, 0.5),
+                ev(next(), 1, Pen, HoverExit, 0.37, 0.5),
+            ],
             &mut inj,
         );
-        let got: Vec<_> = inj.log.iter().map(|g| (g.msg, g.in_range, g.in_contact)).collect();
+        let got: Vec<_> = inj
+            .log
+            .iter()
+            .map(|g| (g.msg, g.in_range, g.in_contact))
+            .collect();
         all_ok &= check(
             "pen up, hover, leave",
-            c.errors == 0 && got.first() == Some(&("up", true, false)) && got.last().is_some_and(|g| g.0 == "leave"),
+            c.errors == 0
+                && got.first() == Some(&("up", true, false))
+                && got.last().is_some_and(|g| g.0 == "leave"),
             format!("{got:?}"),
         );
 
         // 4. Eraser end, straight from out of range.
         inj.log.clear();
         let c = t.apply(
-            &[ev(next(), 2, Eraser, Down, 0.6, 0.6), ev(next(), 2, Eraser, Move, 0.61, 0.6), ev(next(), 2, Eraser, Up, 0.61, 0.6)],
+            &[
+                ev(next(), 2, Eraser, Down, 0.6, 0.6),
+                ev(next(), 2, Eraser, Move, 0.61, 0.6),
+                ev(next(), 2, Eraser, Up, 0.61, 0.6),
+            ],
             &mut inj,
         );
         let e = inj.log.iter().find(|g| g.msg == "down").copied();
         all_ok &= check(
             "eraser",
-            c.errors == 0 && e.is_some_and(|g| g.pen_flags & (PEN_FLAG_ERASER | PEN_FLAG_INVERTED) == PEN_FLAG_ERASER | PEN_FLAG_INVERTED),
+            c.errors == 0
+                && e.is_some_and(|g| {
+                    g.pen_flags & (PEN_FLAG_ERASER | PEN_FLAG_INVERTED)
+                        == PEN_FLAG_ERASER | PEN_FLAG_INVERTED
+                }),
             format!("{e:?}"),
         );
         t.cancel_all(&mut inj);
@@ -463,7 +532,13 @@ mod probe {
         }
         let spontaneous = msgs(&inj.log);
         inj.log.clear();
-        let c = t.apply(&[ev(next(), 50, Finger, Move, 0.51, 0.4), ev(next(), 50, Finger, Up, 0.51, 0.4)], &mut inj);
+        let c = t.apply(
+            &[
+                ev(next(), 50, Finger, Move, 0.51, 0.4),
+                ev(next(), 50, Finger, Up, 0.51, 0.4),
+            ],
+            &mut inj,
+        );
         let got = msgs(&inj.log);
         all_ok &= check(
             "held 3 s without updates",
@@ -472,7 +547,13 @@ mod probe {
         );
 
         // 6. Session end with a finger and the pen down: everything cancelled.
-        t.apply(&[ev(next(), 60, Finger, Down, 0.2, 0.8), ev(next(), 3, Pen, Down, 0.8, 0.8)], &mut inj);
+        t.apply(
+            &[
+                ev(next(), 60, Finger, Down, 0.2, 0.8),
+                ev(next(), 3, Pen, Down, 0.8, 0.8),
+            ],
+            &mut inj,
+        );
         settle(&mut t, &mut inj);
         inj.log.clear();
         let c = t.cancel_all(&mut inj);
@@ -492,7 +573,11 @@ mod probe {
 
         let mut d = inj.delays_us.clone();
         d.sort_unstable();
-        let pct = |p: usize| d.get((d.len() * p / 100).min(d.len().saturating_sub(1))).copied().unwrap_or(0);
+        let pct = |p: usize| {
+            d.get((d.len() * p / 100).min(d.len().saturating_sub(1)))
+                .copied()
+                .unwrap_or(0)
+        };
         println!(
             "LATENCY inject call -> first WM_POINTER* (moves, ups, pen): n={} p50={} us p95={} us p99={} us max={} us",
             d.len(),
@@ -501,6 +586,10 @@ mod probe {
             pct(99),
             d.last().copied().unwrap_or(0)
         );
-        if all_ok { Ok(()) } else { Err("some checks failed".into()) }
+        if all_ok {
+            Ok(())
+        } else {
+            Err("some checks failed".into())
+        }
     }
 }

@@ -19,7 +19,7 @@
 
 use crate::log;
 use crate::source::Clock;
-use crate::telemetry::{InputRecord, Recorder, Record};
+use crate::telemetry::{InputRecord, Record, Recorder};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use tokio::runtime::Handle;
@@ -75,13 +75,10 @@ enum Next {
 }
 
 fn run(mut rx: MsgReceiver<InputMessage>, mut cx: Context, rt: &Handle) {
-    let mut inj = cx.factory.as_ref().and_then(|f| match f() {
-        Ok(i) => Some(i),
-        Err(e) => {
-            log(format_args!("input injection off for this session: {e}"));
-            None
-        }
-    });
+    // Made with the first batch that has a monitor to go to, so a session without one (--no-vdd)
+    // never creates the platform's pointer devices.
+    let mut factory = cx.factory.take();
+    let mut inj: Option<Box<dyn Injector>> = None;
     let mut t = Tracker::new();
     let mut monitor: Option<String> = None;
     // A held touch frame (`Counts::held`) is repeated this late unless another came meanwhile.
@@ -112,7 +109,17 @@ fn run(mut rx: MsgReceiver<InputMessage>, mut cx: Context, rt: &Handle) {
             }
             Next::Msg(Ok(Some(InputMessage::Batch(events)))) => {
                 let recv_us = cx.clock.now_us();
-                // Without an injector (tests, --no-vdd builds elsewhere) input is read and
+                if inj.is_none()
+                    && monitor.is_some()
+                    && let Some(f) = factory.take()
+                {
+                    inj = f()
+                        .inspect_err(|e| {
+                            log(format_args!("input injection off for this session: {e}"))
+                        })
+                        .ok();
+                }
+                // Without an injector (no monitor, or none on this platform) input is read and
                 // dropped, so the stream's flow-control credit keeps moving (section 8).
                 let Some(i) = inj.as_deref_mut() else {
                     continue;

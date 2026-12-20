@@ -29,9 +29,9 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::Pointer::{
-    InjectSyntheticPointerInput, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT,
-    POINTER_FLAG_INRANGE, POINTER_FLAG_UP, POINTER_FLAG_UPDATE, POINTER_FLAGS, POINTER_INFO,
-    POINTER_PEN_INFO, POINTER_TOUCH_INFO,
+    InjectSyntheticPointerInput, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT, POINTER_FLAG_INRANGE,
+    POINTER_FLAG_UP, POINTER_FLAG_UPDATE, POINTER_FLAGS, POINTER_INFO, POINTER_PEN_INFO,
+    POINTER_TOUCH_INFO,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_FLAG_NONE, PEN_MASK_PRESSURE,
@@ -114,7 +114,10 @@ impl Synthetic {
                 penInfo: POINTER_PEN_INFO {
                     pointerInfo: info(PT_PEN, 0, p.x, p.y, pen_flags(phase)),
                     penFlags: flags,
-                    penMask: PEN_MASK_PRESSURE | PEN_MASK_ROTATION | PEN_MASK_TILT_X | PEN_MASK_TILT_Y,
+                    penMask: PEN_MASK_PRESSURE
+                        | PEN_MASK_ROTATION
+                        | PEN_MASK_TILT_X
+                        | PEN_MASK_TILT_Y,
                     pressure: if contact { p.pressure } else { 0 },
                     rotation: p.rotation,
                     tiltX: p.tilt_x,

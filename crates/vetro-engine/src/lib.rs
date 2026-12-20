@@ -4,8 +4,9 @@
 //! [`source::VideoSource`] on its own thread, the per-frame send path and JSONL telemetry.
 //! M1-12: the tray's [`Control`] handle (served over the pipe by [`ipc`]) and the paired
 //! devices on disk ([`paired`]). M1-8: a virtual monitor per session ([`Engine::with_display`]);
-//! until capture (M1-9) the stream is still the test pattern, not that monitor. Input
-//! injection (M1-10) slots in later. `--test-pattern gpu-bars` already runs the real encoder
+//! until capture (M1-9) the stream is still the test pattern, not that monitor. M1-10: touch
+//! and pen from the input stream are injected into that monitor ([`Engine::with_input`],
+//! [`input`]). `--test-pattern gpu-bars` already runs the real encoder
 //! (M1-7): bars drawn on the GPU, encoded zero-copy by the GPU's FFmpeg hardware encoder.
 //!
 //! Session flow (section 7): the client's `Capabilities` (with its display mode) starts the
@@ -21,6 +22,7 @@
 pub mod config;
 pub mod discovery;
 mod display;
+pub mod input;
 pub mod ipc;
 mod marker;
 pub mod paired;
@@ -76,6 +78,8 @@ struct Stream {
     pump: Pump,
     rate: RateController,
     sent: Sent,
+    /// The virtual monitor's name, for input mapping.
+    monitor: Option<String>,
     /// Last, so the source has stopped when the monitor's grace period starts.
     _monitor: Option<Lease>,
 }
@@ -129,6 +133,7 @@ pub struct Engine {
     cfg: Config,
     telemetry: Telemetry,
     display: Option<Display>,
+    input: Option<input::InjectorFactory>,
     /// The other end of `Shared::kick`; moved into the session loop by [`Engine::run`].
     kick: Option<mpsc::Receiver<()>>,
 }
@@ -220,6 +225,7 @@ impl Engine {
             cfg: cfg.clone(),
             telemetry,
             display: None,
+            input: None,
             kick: Some(kick_rx),
         })
     }
@@ -233,6 +239,14 @@ impl Engine {
             self.cfg.vdd_grace,
             self.cfg.vdd_marker.clone(),
         ));
+        self
+    }
+
+    /// Injects each session's touch and pen into its virtual monitor through injectors from
+    /// `factory` (one per session, made on the input thread). Without it, or without a virtual
+    /// monitor, input is read and dropped.
+    pub fn with_input(mut self, factory: input::InjectorFactory) -> Self {
+        self.input = Some(factory);
         self
     }
 
@@ -396,7 +410,9 @@ impl Engine {
         shared.publish(|st| st.session = Some(peer));
         let streams = s.stream_acceptor();
         let mut accepted = 0;
-        let mut input = None;
+        let mut input: Option<input::Input> = None;
+        let (target, target_rx) = watch::channel(None::<String>);
+        let (input_failed_tx, mut input_failed) = mpsc::channel(1);
         let mut client_telemetry = None;
         let mut stream: Option<Stream> = None;
         let mut fragmenter = Fragmenter::new();
@@ -412,7 +428,14 @@ impl Engine {
                 },
                 msg = s.control_rx.recv() => match msg {
                     Ok(Some(m)) => match self.on_control(&mut s, m, &mut stream).await {
-                        Ok(true) => {}
+                        Ok(true) => {
+                            let m = stream.as_ref().and_then(|st| st.monitor.clone());
+                            target.send_if_modified(|t| {
+                                let changed = *t != m;
+                                *t = m;
+                                changed
+                            });
+                        }
                         Ok(false) => break (End::Closed, close_code::NORMAL, "client said bye".into()),
                         // No encoder opened (e.g. during a GPU reset): reconnecting may succeed.
                         Err(Error::HostError) => break (End::Closed, close_code::HOST_ERROR, "video source did not open".into()),
@@ -422,17 +445,27 @@ impl Engine {
                     Err(e) => break (End::Closed, close_code::PROTOCOL_ERROR, e.to_string()),
                 },
                 st = streams.accept(), if accepted < 2 => match st {
-                    Ok(PeerStream::Input(r)) => (accepted, input) = (accepted + 1, Some(r)),
+                    Ok(PeerStream::Input(r)) => {
+                        accepted += 1;
+                        let cx = input::Context {
+                            factory: self.input.clone(),
+                            target: target_rx.clone(),
+                            failed: input_failed_tx.clone(),
+                            session: session_no,
+                            clock: self.clock,
+                            rec: self.telemetry.recorder(),
+                        };
+                        match input::Input::start(r, cx) {
+                            Ok(i) => input = Some(i),
+                            Err(e) => break (End::Closed, close_code::HOST_ERROR, format!("input thread: {e}")),
+                        }
+                    }
                     Ok(PeerStream::Telemetry(r)) => {
                         (accepted, client_telemetry) = (accepted + 1, Some(r));
                     }
                     Err(e) => break (End::Closed, close_code::PROTOCOL_ERROR, e.to_string()),
                 },
-                // shortcut: input is read and discarded until injection (M1-10); reading keeps
-                // flow-control credit moving (section 8).
-                m = next_msg(&mut input) => if let Err(e) = m {
-                    break (End::Closed, close_code::PROTOCOL_ERROR, e.to_string());
-                },
+                Some(e) = input_failed.recv() => break (End::Closed, close_code::PROTOCOL_ERROR, e.to_string()),
                 m = next_msg(&mut client_telemetry) => match m {
                     Ok(m) => self.on_telemetry(session_no, &mut stream, m),
                     Err(e) => break (End::Closed, close_code::PROTOCOL_ERROR, e.to_string()),
@@ -463,8 +496,11 @@ impl Engine {
             }
         });
         drop(streams);
-        // Joining the source thread blocks up to `source::MAX_BLOCK`: not on an async worker.
-        let _ = tokio::task::spawn_blocking(move || drop(stream)).await;
+        // Ends the input thread, which cancels whatever is still down.
+        drop(target);
+        // Joining the source and input threads blocks (the source up to `source::MAX_BLOCK`):
+        // not on an async worker.
+        let _ = tokio::task::spawn_blocking(move || drop((input, stream))).await;
         log(format_args!("session with {} ended: {why}", s.peer));
         end
     }
@@ -578,8 +614,8 @@ impl Engine {
         let pattern = self.cfg.pattern;
         let (w, h, hz) = (d.width, d.height, d.refresh_mhz);
         // The monitor first: the encoder must run on the GPU that renders it (section 5.1).
-        let (lease, adapter) = match self.display.clone() {
-            None => (None, None),
+        let (lease, adapter, monitor) = match self.display.clone() {
+            None => (None, None, None),
             Some(display) => {
                 let mode = Mode::from_mhz(w, h, hz);
                 let (lease, monitor) = tokio::task::spawn_blocking(move || display.acquire(mode))
@@ -590,7 +626,7 @@ impl Engine {
                         self.shared.publish(|st| st.problem = Some(e.to_string()));
                         Error::HostError
                     })?;
-                (Some(lease), Some(monitor.adapter_luid))
+                (Some(lease), Some(monitor.adapter_luid), Some(monitor.name))
             }
         };
         self.shared.publish(|st| st.problem = None);
@@ -615,6 +651,7 @@ impl Engine {
             pump: Pump::start(source, self.clock)?,
             rate: RateController::new(kbps, live_retarget),
             sent: Sent::new(self.clock.now_us()),
+            monitor,
             _monitor: lease,
         })
     }
@@ -1041,6 +1078,7 @@ mod tests {
             pump: Pump::start(Box::new(MovingBars::new(60_000, CAP)), engine.clock).unwrap(),
             rate: RateController::new(CAP, true),
             sent: Sent::new(engine.clock.now_us()),
+            monitor: None,
             _monitor: None,
         });
         let (_keep, mut c, mut rx) = telemetry_pair().await;

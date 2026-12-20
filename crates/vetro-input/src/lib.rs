@@ -38,7 +38,10 @@ impl Rect {
     /// The desktop pixel for a wire position (0 = left/top edge, 65535 = right/bottom edge):
     /// the first and the last pixel of the rectangle are the two ends, rounded to nearest.
     pub fn map(&self, x: u16, y: u16) -> (i32, i32) {
-        (axis(self.left, self.width, x), axis(self.top, self.height, y))
+        (
+            axis(self.left, self.width, x),
+            axis(self.top, self.height, y),
+        )
     }
 }
 

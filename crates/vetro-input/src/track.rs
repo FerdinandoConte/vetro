@@ -449,7 +449,10 @@ mod tests {
             let mut seen = [false; MAX_TOUCHES];
             for t in frame {
                 let s = t.slot as usize;
-                assert!(s < MAX_TOUCHES && !seen[s], "slot {s} twice or out of range");
+                assert!(
+                    s < MAX_TOUCHES && !seen[s],
+                    "slot {s} twice or out of range"
+                );
                 seen[s] = true;
                 Self::inside(t.x, t.y);
                 match t.phase {
@@ -536,7 +539,11 @@ mod tests {
     #[test]
     fn a_frame_with_a_new_contact_is_held_and_refresh_repeats_it_as_moves() {
         let (mut t, mut f) = (tracker(), Fake::new());
-        assert_eq!(t.refresh(&mut f), Counts::default(), "nothing down: nothing to repeat");
+        assert_eq!(
+            t.refresh(&mut f),
+            Counts::default(),
+            "nothing down: nothing to repeat"
+        );
         let c = t.apply(
             &[
                 finger(1, 1, PointerAction::Down),
@@ -551,9 +558,18 @@ mod tests {
         assert_eq!(f.touches[1].len(), 2);
         // A move is not held; a cancel that leaves another finger down is (Windows replaces the
         // device, and the other finger goes down again).
-        assert_eq!(t.apply(&[finger(2, 1, PointerAction::Move)], &mut f).held, 0);
-        assert_eq!(t.apply(&[finger(3, 1, PointerAction::Cancel)], &mut f).held, 1);
-        assert_eq!(t.apply(&[finger(4, 2, PointerAction::Cancel)], &mut f).held, 0);
+        assert_eq!(
+            t.apply(&[finger(2, 1, PointerAction::Move)], &mut f).held,
+            0
+        );
+        assert_eq!(
+            t.apply(&[finger(3, 1, PointerAction::Cancel)], &mut f).held,
+            1
+        );
+        assert_eq!(
+            t.apply(&[finger(4, 2, PointerAction::Cancel)], &mut f).held,
+            0
+        );
     }
 
     #[test]
@@ -691,7 +707,10 @@ mod tests {
     #[test]
     fn a_hovering_pen_is_taken_out_of_range_at_the_end() {
         let (mut t, mut f) = (tracker(), Fake::new());
-        t.apply(&[ev(1, 0, PointerTool::Pen, PointerAction::HoverMove)], &mut f);
+        t.apply(
+            &[ev(1, 0, PointerTool::Pen, PointerAction::HoverMove)],
+            &mut f,
+        );
         assert!(!t.idle());
         t.cancel_all(&mut f);
         assert_eq!(f.pens.last().unwrap().phase, PenPhase::Leave);

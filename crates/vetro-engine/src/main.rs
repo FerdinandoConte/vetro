@@ -61,6 +61,11 @@ async fn run(mut cfg: config::Config) -> Result<(), String> {
     } else {
         engine
     };
+    // Touch and pen go into the virtual monitor only; with --no-vdd there is none to map to.
+    #[cfg(windows)]
+    let engine = engine.with_input(std::sync::Arc::new(|| {
+        vetro_input::win::Synthetic::new().map(|s| Box::new(s) as Box<dyn vetro_input::Injector>)
+    }));
     #[cfg(windows)]
     tokio::spawn(vetro_engine::ipc::serve_pipe(pipe, engine.control()));
     let addr = engine.local_addr().map_err(|e| e.to_string())?;

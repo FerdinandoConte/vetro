@@ -320,7 +320,7 @@ impl Tracker {
         let (next, phase) = match (self.pen, ev.action) {
             (Out | Hover(_), PointerAction::Down) => (Contact(id), PenPhase::Down),
             (Contact(p), PointerAction::Move) if p == id => (Contact(id), PenPhase::Move),
-            (Contact(p), PointerAction::Up) if p == id => (Hover(id), PenPhase::Up),
+            (Contact(p), PointerAction::Up) if p == id => (Out, PenPhase::Up),
             (Contact(p), PointerAction::Cancel) if p == id => (Out, PenPhase::Cancel),
             (Out | Hover(_), PointerAction::HoverMove) => (Hover(id), PenPhase::Hover),
             (Hover(p), PointerAction::HoverExit | PointerAction::Cancel) if p == id => {
@@ -479,7 +479,7 @@ mod tests {
             self.pen = match (self.pen, p.phase) {
                 (Sys::Out | Sys::Hover, PenPhase::Down) => Sys::Contact,
                 (Sys::Contact, PenPhase::Move) => Sys::Contact,
-                (Sys::Contact, PenPhase::Up) => Sys::Hover,
+                (Sys::Contact, PenPhase::Up) => Sys::Out,
                 (Sys::Contact, PenPhase::Cancel) => Sys::Out,
                 (Sys::Out | Sys::Hover, PenPhase::Hover) => Sys::Hover,
                 (Sys::Hover, PenPhase::Leave) => Sys::Out,
@@ -671,14 +671,15 @@ mod tests {
                 pen(3, PointerAction::Down),
                 barrel,
                 pen(5, PointerAction::Up),
-                pen(6, PointerAction::HoverExit),
+                pen(6, PointerAction::HoverMove), // still in range: Android's hover enter
+                pen(7, PointerAction::HoverExit),
             ],
             &mut f,
         );
-        assert_eq!((c.frames, c.rejected), (6, 0));
+        assert_eq!((c.frames, c.rejected), (7, 0));
         let phases: Vec<_> = f.pens.iter().map(|p| p.phase).collect();
         use PenPhase::*;
-        assert_eq!(phases, [Hover, Hover, Down, Move, Up, Leave]);
+        assert_eq!(phases, [Hover, Hover, Down, Move, Up, Hover, Leave]);
         assert_eq!(f.pens[2].pressure, MAX_PRESSURE);
         assert_eq!(f.pens[0].pressure, 0, "no pressure while hovering");
         assert_eq!((f.pens[2].tilt_x, f.pens[2].tilt_y), (30, -20));
@@ -702,6 +703,27 @@ mod tests {
         t.cancel_all(&mut f);
         assert_eq!(f.pens.last().unwrap().phase, PenPhase::Cancel);
         assert_eq!(f.pen, Sys::Out);
+    }
+
+    #[test]
+    fn a_pen_lifted_away_quickly_does_not_stay_in_range() {
+        let (mut t, mut f) = (tracker(), Fake::new());
+        let pen = |ts, a| ev(ts, 0, PointerTool::Pen, a);
+        t.apply(
+            &[pen(1, PointerAction::Down), pen(2, PointerAction::Up)],
+            &mut f,
+        );
+        // Up, then nothing: the pen is out of range, and the end has nothing left to undo.
+        assert!(t.idle());
+        assert_eq!(f.pen, Sys::Out);
+        t.cancel_all(&mut f);
+        assert_eq!(f.pens.len(), 2);
+        // A hover exit after the up is not for a pen in range.
+        assert_eq!(
+            t.apply(&[pen(3, PointerAction::HoverExit)], &mut f)
+                .rejected,
+            1
+        );
     }
 
     #[test]

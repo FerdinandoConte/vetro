@@ -7,9 +7,11 @@
 //! from the monitor's name, so a monitor that moved or changed mode is followed from the next
 //! touch; a contact keeps the pixels it started with.
 //!
-//! Bounds: the thread reads the next batch only after injecting the last one, so what a client
-//! can queue is the input stream's flow-control window (one 16 KiB message, section 8), and the
-//! rate is what injection takes. Every field was checked when the batch was decoded (section
+//! Bounds: the thread reads the next batch only after injecting the last one, so the rate is
+//! what injection takes and what a client can queue is the input stream's receive window
+//! (`4 + 512 KiB`, the size `vetro-transport` gives every stream): about 30 full batches, some
+//! 8000 events. shortcut: after a network stall that backlog arrives at once and is injected
+//! late, in order; drop or coalesce stale batches if device tests show late strokes. Every field was checked when the batch was decoded (section
 //! 7.1); the tracker refuses what decoding cannot see (contact counts, unknown contacts, client
 //! times that go back).
 //!
@@ -80,8 +82,9 @@ fn run(mut rx: MsgReceiver<InputMessage>, mut cx: Context, rt: &Handle) {
     let mut factory = cx.factory.take();
     let mut inj: Option<Box<dyn Injector>> = None;
     let mut t = Tracker::new();
-    let mut monitor: Option<String> = None;
-    // A held touch frame (`Counts::held`) is repeated this late unless another came meanwhile.
+    let mut monitor: Option<String> = cx.target.borrow_and_update().clone();
+    // A held touch frame (`Counts::held`) is repeated this late, even if another came meanwhile:
+    // repeating the contacts where they are changes nothing.
     let mut refresh: Option<Instant> = None;
     loop {
         let next = rt.block_on(async {
@@ -154,5 +157,124 @@ fn run(mut rx: MsgReceiver<InputMessage>, mut cx: Context, rt: &Handle) {
     }
     if let Some(i) = inj.as_deref_mut() {
         t.cancel_all(i);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::telemetry::Telemetry;
+    use std::sync::Mutex;
+    use std::time::Duration;
+    use vetro_input::{Pen, Phase, Rect, Touch};
+    use vetro_protocol::messages::{PointerAction, PointerEvent, PointerTool};
+    use vetro_transport::{Client, Host, Identity, PeerStream};
+
+    const WAIT: Duration = Duration::from_secs(10);
+
+    struct Fake(Arc<Mutex<Vec<Vec<Touch>>>>);
+
+    impl Injector for Fake {
+        fn monitor_rect(&mut self, _: &str) -> Option<vetro_input::Rect> {
+            Some(Rect {
+                left: 0,
+                top: 0,
+                width: 100,
+                height: 100,
+            })
+        }
+        fn touch(&mut self, frame: &[Touch]) -> Result<(), vetro_input::Error> {
+            self.0.lock().unwrap().push(frame.to_vec());
+            Ok(())
+        }
+        fn pen(&mut self, _: &Pen) -> Result<(), vetro_input::Error> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_target_cancels_the_contacts_that_are_down() {
+        let local = "127.0.0.1:0".parse().unwrap();
+        let (client_id, host_id) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let host = Host::bind(local, &host_id, Some(client_id.fingerprint())).unwrap();
+        let client = Client::bind(local, &client_id).unwrap();
+        let addr = host.local_addr().unwrap();
+        let (h, mut c) = tokio::join!(
+            async { host.accept().await.unwrap().establish().await.unwrap() },
+            async {
+                client
+                    .connect(addr, host_id.fingerprint(), None)
+                    .await
+                    .unwrap()
+            },
+        );
+        let down = PointerEvent {
+            client_ts_us: 1,
+            pointer_id: 5,
+            tool: PointerTool::Finger,
+            action: PointerAction::Down,
+            x: 0,
+            y: 0,
+            pressure: 0,
+            tilt_x: 0,
+            tilt_y: 0,
+            rotation_deg: 0,
+            buttons: 0,
+        };
+        c.input_tx
+            .send(&InputMessage::Batch(vec![down]))
+            .await
+            .unwrap();
+        let rx = loop {
+            let s = tokio::time::timeout(WAIT, h.accept_stream()).await.unwrap();
+            if let PeerStream::Input(r) = s.unwrap() {
+                break r;
+            }
+        };
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let l = log.clone();
+        let (target, target_rx) = watch::channel(Some(r"\\.\DISPLAY1".to_owned()));
+        let (failed, _failed_rx) = mpsc::channel(1);
+        let input = Input::start(
+            rx,
+            Context {
+                factory: Some(Arc::new(move || {
+                    Ok(Box::new(Fake(l.clone())) as Box<dyn Injector>)
+                })),
+                target: target_rx,
+                failed,
+                session: 0,
+                clock: Clock::new(),
+                rec: Telemetry::disabled().recorder(),
+            },
+        )
+        .unwrap();
+        // Declared after `input`, so a failing assert drops it first and the join cannot hang.
+        let target = target;
+        let wait_for = |done: &dyn Fn(&[Vec<Touch>]) -> bool| {
+            let deadline = std::time::Instant::now() + WAIT;
+            while !done(&log.lock().unwrap()) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{:?}",
+                    log.lock().unwrap()
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        wait_for(&|f| f.first().is_some_and(|f| f[0].phase == Phase::Down));
+        // The stream moved to another monitor: the finger is cancelled, not carried over.
+        target.send(Some(r"\\.\DISPLAY2".to_owned())).unwrap();
+        wait_for(&|f| f.last().is_some_and(|f| f[0].phase == Phase::Cancel));
+        let n = log.lock().unwrap().len();
+        drop(target);
+        tokio::task::spawn_blocking(move || drop(input))
+            .await
+            .unwrap();
+        assert_eq!(
+            log.lock().unwrap().len(),
+            n,
+            "nothing left to cancel at the end"
+        );
     }
 }

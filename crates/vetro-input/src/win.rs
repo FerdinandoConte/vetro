@@ -84,7 +84,7 @@ impl Synthetic {
             SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             // Best effort: a normal priority still injects, only later under load.
             // shortcut: THREAD_PRIORITY_HIGHEST, not MMCSS (section 10); MMCSS together with the
-            // capture and encode threads, which have none yet either.
+            // capture and encode threads (#103).
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
         }
         Ok(Self {
@@ -141,7 +141,7 @@ fn pen_flags(p: PenPhase) -> POINTER_FLAGS {
     match p {
         PenPhase::Down => POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
         PenPhase::Move => POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
-        PenPhase::Up => POINTER_FLAG_UP | POINTER_FLAG_INRANGE,
+        PenPhase::Up => POINTER_FLAG_UP,
         PenPhase::Hover => POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE,
         PenPhase::Leave | PenPhase::Cancel => POINTER_FLAG_UPDATE,
     }
@@ -248,7 +248,7 @@ impl Injector for Synthetic {
             self.pen_range = Some(p.eraser);
         }
         dev.inject(&[Self::pen_entry(p, p.phase, p.eraser)])?;
-        self.pen_range = (p.phase != PenPhase::Leave).then_some(p.eraser);
+        self.pen_range = (!matches!(p.phase, PenPhase::Leave | PenPhase::Up)).then_some(p.eraser);
         Ok(())
     }
 }

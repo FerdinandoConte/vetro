@@ -495,7 +495,9 @@ mod probe {
         all_ok &= check(
             "pen up, hover, leave",
             c.errors == 0
-                && got.first() == Some(&("up", true, false))
+                // A lift also leaves range; the hover that follows enters it again.
+                && got.first() == Some(&("up", false, false))
+                && got.iter().any(|g| g.1 && !g.2)
                 && got.last().is_some_and(|g| g.0 == "leave"),
             format!("{got:?}"),
         );

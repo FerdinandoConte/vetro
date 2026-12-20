@@ -13,6 +13,9 @@ Existing options cap at 60 Hz, compress heavily, need developer options for USB,
 | USB | ≤ 20 ms | ≤ 40 ms |
 | Wi-Fi 5/6 GHz | ≤ 30 ms | ≤ 80 ms |
 
+## Known limitations
+- Touch and pen do not reach windows that run as administrator (Task Manager, installers, UAC prompts): Windows blocks input from a normal program into them (UIPI). A privileged service lifts this later ([ADR-0009](docs/adr/0009-input-injection.md)).
+
 ## Docs
 - [Architecture](ARCHITECTURE.md) · [Decisions (ADRs)](docs/adr/README.md) · [Roadmap](ROADMAP.md) · [Milestones](docs/milestones/)
 - Contributors working with AI agents: [CLAUDE.md](CLAUDE.md)

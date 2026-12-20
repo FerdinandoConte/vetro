@@ -95,7 +95,7 @@ impl Sender {
             x: e.x,
             y: e.y,
         };
-        let (action, finger) = (e.action, e.tool == PointerTool::Finger);
+        let action = e.action;
         match self.tx.try_send(e) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(_)) => {
@@ -108,10 +108,10 @@ impl Sender {
             (PointerAction::Cancel | PointerAction::HoverExit, Some(i)) => {
                 self.active.swap_remove(i);
             }
-            (PointerAction::Up, Some(i)) if finger => {
+            // A pen that lifts also leaves range on the host; Android's hover enter brings it back.
+            (PointerAction::Up, Some(i)) => {
                 self.active.swap_remove(i);
             }
-            // A pen that lifts is still in range: the host keeps it hovering.
             (_, Some(i)) => self.active[i] = now,
             (_, None) => self.active.push(now),
         }
@@ -259,14 +259,37 @@ mod tests {
     }
 
     #[test]
-    fn a_pen_that_lifts_still_hovers_until_it_leaves() {
+    fn a_pen_that_lifts_leaves_range_until_it_hovers_again() {
         let (mut s, rx) = channel();
         s.send(ev(1, 3, Pen, Down));
         s.send(ev(2, 3, Pen, Up));
         s.send(ev(3, 3, Pen, Move)); // not down any more
-        s.send(ev(4, 3, Pen, HoverExit));
-        s.send(ev(5, 3, Pen, HoverExit));
-        assert_eq!(drain(&rx), [(3, Down, 1), (3, Up, 2), (3, HoverExit, 4)]);
+        s.send(ev(4, 3, Pen, HoverExit)); // not in range any more
+        s.send(ev(5, 3, Pen, HoverMove)); // Android's hover enter
+        s.send(ev(6, 3, Pen, HoverExit));
+        assert_eq!(
+            drain(&rx),
+            [
+                (3, Down, 1),
+                (3, Up, 2),
+                (3, HoverMove, 5),
+                (3, HoverExit, 6)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_pen_lifted_away_quickly_is_not_cancelled_later() {
+        let (mut s, rx) = channel();
+        s.send(ev(1, 3, Pen, Down));
+        s.send(ev(2, 3, Pen, Up));
+        // Up, then nothing: an overflow later has no pen left to cancel.
+        for t in 0..=QUEUE as u64 {
+            s.send(ev(3 + t, 1, Finger, Down));
+        }
+        drain(&rx);
+        s.send(ev(1_000, 2, Finger, Down));
+        assert_eq!(drain(&rx), [(1, Cancel, 1_000), (2, Down, 1_000)]);
     }
 
     #[test]

@@ -77,7 +77,8 @@ pub struct Touch {
 pub enum PenPhase {
     Down,
     Move,
-    /// Lifted; Windows keeps it in range (hovering) until [`PenPhase::Leave`].
+    /// Lifted and out of range: a pen still in range comes back as [`PenPhase::Hover`] (Android
+    /// sends a hover enter), and one lifted away quickly never stays hovering on the PC.
     Up,
     Cancel,
     /// In range, not touching.

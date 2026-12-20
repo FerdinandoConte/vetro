@@ -26,6 +26,8 @@ proptest = { version = "1.11.0", default-features = false, features = ["std"] }
 # Already in the tree through vetro-transport; the tests read QUIC close codes.
 quinn = { version = "0.11.12", default-features = false }
 vetro-client = { path = "../vetro-client" }
+# `MsgSender::send_raw`: a client that breaks the input stream's framing (tests/input.rs).
+vetro-transport = { path = "../vetro-transport", features = ["test-util"] }
 
 # tests/capture.rs: a window that covers the virtual monitor, and the mouse moved inside it
 # (SendInput: a pointer hidden after touch input only comes back on mouse input).

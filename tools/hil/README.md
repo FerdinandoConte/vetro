@@ -24,7 +24,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\hil\run-hil.ps1 -Trans
 | `-Issue <n>` | Tracking issue to comment on (M1: 14). Required unless `-NoPost`. |
 | `-NoPost` | Write the summary locally only. |
 | `-Seconds <n>` | Measured time after the tablet connects (default 60; the first 2 s are warm-up). |
-| `-Pattern gpu-bars\|scripted` | Engine test pattern (default `gpu-bars`, always moving). `scripted`: moving 10 s, then still 10 s (no frames, as a still desktop), repeated from the session's first frame; adds the per-phase section. Use it with `-Seconds 120` (six motion starts). |
+| `-Pattern gpu-bars\|scripted\|desktop` | Engine test pattern (default `gpu-bars`, always moving). `scripted`: moving 10 s, then still 10 s (no frames, as a still desktop), repeated from the session's first frame; adds the per-phase section. Use it with `-Seconds 120` (six motion starts). `desktop` (M1-9): no pattern, the engine creates the virtual monitor and streams its real desktop, so frames come only while something on it moves (play a video or drag a window there); never gated. |
 | `-WaitIdleMinutes <n>` | How long to wait for `bench_ok` before measuring anyway as NOISY (default 30). |
 | `-Bind <ip:port>` | Engine address, e.g. the USB tethering adapter's IPv4 with port 47800. |
 | `-SkipBuild` | Use the binaries already in `target/`. |

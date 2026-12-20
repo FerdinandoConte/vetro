@@ -13,6 +13,10 @@
 //! still (nothing moves), pointer (the mouse moves: cursor datagrams only), moving (a small
 //! window slides across the monitor every few ms), still again. Then the stage times of the
 //! moving phase from the engine's telemetry.
+//!
+//! The PC must be unlocked: the Win+L lock screen is on the normal desktop, so it is captured,
+//! but it covers the test's window (and an idle PC that turned its display off shows the lock
+//! screen after the wake-up nudge).
 #![cfg(windows)]
 
 use std::path::PathBuf;
@@ -366,6 +370,10 @@ async fn live_desktop_capture_is_damage_driven() {
         seen
     };
 
+    // Mouse input wakes a display Windows turned off when idle: it composes nothing until then.
+    mouse_on.store(true, Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    mouse_on.store(false, Ordering::Relaxed);
     let settle = phase("settle", 2).await;
     assert!(settle.frames >= 1, "the first picture arrives");
     let still = phase("still", 5).await;

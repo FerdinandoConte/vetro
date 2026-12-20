@@ -70,6 +70,7 @@ $BenchFrames = 2400   # 20 s at 120 fps per mode
 $BenchBytes = 52000   # about 50 Mbit/s at 120 fps
 $PairTimeoutSec = 300 # the pairing code is valid 5 minutes
 $WarmupSec = 2        # vetro-hil leaves the first 2 s of a session out of the stages
+$GuardCpuSec = 5      # both validity checks average CPU over 5 s, so they mean the same thing (#115)
 $DeviceBench = '/data/local/tmp/vetro-loopback-bench'
 $EngineExe = Join-Path $Repo 'target\release\vetro-engine.exe'
 $HilExe = Join-Path $Repo 'target\release\vetro-hil.exe'
@@ -94,8 +95,9 @@ function Invoke-Quiet([scriptblock]$Command) {
     & $Command 2>&1 | ForEach-Object { "$_" }
 }
 
-function Get-Guard {
-    $text = & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Repo 'tools\idle-guard.ps1') | Out-String
+# -CpuSeconds: mean CPU load over that many seconds (idle-guard.ps1, #115); builds need only the RAM pause.
+function Get-Guard([int]$CpuSeconds = 1) {
+    $text = & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Repo 'tools\idle-guard.ps1') -CpuSeconds $CpuSeconds | Out-String
     [pscustomobject]@{ Text = $text; Value = ($text | ConvertFrom-Json) }
 }
 
@@ -244,6 +246,10 @@ function Invoke-SelfTest {
     Throws 'a tethering network still being identified asks to wait, not for the admin command' { Resolve-UsbBind '' (Select-Tether @($identifying)) } '*ancora riconoscendo*'
     Throws 'a Public tethering network stops with -Bind too' { Resolve-UsbBind '10.0.0.5:47800' (Select-Tether @($ncmPublic)) } '*-InterfaceIndex 22 *'
 
+    # The validity checks depend on idle-guard.ps1's policy and CPU averaging (#115).
+    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Repo 'tools\idle-guard.ps1') -SelfTest | Out-Null
+    Ok 'idle-guard.ps1 -SelfTest passes (policy and CPU averaging)' ($LASTEXITCODE -eq 0)
+
     # This PC, read only: what a run would pick now. Informational, never fails.
     try {
         $tc = if ($env:RUSTUP_TOOLCHAIN) { $env:RUSTUP_TOOLCHAIN } else { Get-MsvcToolchain $toml }
@@ -350,7 +356,7 @@ if (-not $SkipBuild) { $rustc | Out-File -Encoding utf8 (Join-Path $runDir 'rust
 Say 'Da ora NON toccare il PC (mouse e tastiera): la misura vale solo se il PC e'' fermo da 10 minuti, in carica e con la CPU sotto il 20 %. Il tablet puoi toccarlo.'
 $deadline = (Get-Date).AddMinutes($WaitIdleMinutes)
 while ($true) {
-    $g = Get-Guard
+    $g = Get-Guard $GuardCpuSec
     if ($g.Value.policy.bench_ok) { break }
     if ((Get-Date) -ge $deadline) {
         Say 'Il PC non e'' tornato a riposo in tempo: misuro lo stesso, ma il risultato sara'' NOISY (non conta per il controllo).'
@@ -436,12 +442,16 @@ $ended = Read-Engine ($Seconds + $WarmupSec) '(ended|EXITED)'
 Stop-Engine
 if ($ended) { Stop-Run 3 'La sessione si e'' chiusa durante la misura: guarda engine.log e scrivi a Claude.' }
 
+# Stop-Engine waited for the engine to exit; settle 5 s so its teardown (one reading of 57 % in
+# run 31) falls outside the 5 s mean that follows (#115).
+Start-Sleep -Seconds 5
 $guardEnd = Join-Path $runDir 'guard-end.json'
-(Get-Guard).Text | Out-File -Encoding utf8 $guardEnd
+(Get-Guard $GuardCpuSec).Text | Out-File -Encoding utf8 $guardEnd
 
 # ---- 7. Analyse and post ------------------------------------------------------------------
 $commit = (& git rev-parse --short HEAD | Out-String).Trim()
-if (& git status --porcelain) { $commit += '-dirty' }
+# Dirty means a changed tracked file; untracked files (notes, review checkouts) build nothing here.
+if (& git status --porcelain --untracked-files=no) { $commit += '-dirty' }
 $summary = Join-Path $runDir 'summary.md'
 $hilArgs = @(
     '--telemetry', $tele, '--transport', $Transport, '--baseline', 'bench\baseline.json',

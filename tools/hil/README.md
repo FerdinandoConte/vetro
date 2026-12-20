@@ -26,9 +26,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\hil\run-hil.ps1 -Trans
 | `-Seconds <n>` | Measured time after the tablet connects (default 60; the first 2 s are warm-up). |
 | `-Pattern gpu-bars\|scripted\|desktop` | Engine test pattern (default `gpu-bars`, always moving). `scripted`: moving 10 s, then still 10 s (no frames, as a still desktop), repeated from the session's first frame; adds the per-phase section. Use it with `-Seconds 120` (six motion starts). `desktop` (M1-9): no pattern, the engine creates the virtual monitor and streams its real desktop, so frames come only while something on it moves (play a video or drag a window there); never gated. |
 | `-WaitIdleMinutes <n>` | How long to wait for `bench_ok` before measuring anyway as NOISY (default 30). |
-| `-Bind <ip:port>` | Engine address, e.g. the USB tethering adapter's IPv4 with port 47800. |
+| `-Bind <ip:port>` | Engine address. Wi-Fi: optional. USB: must be the tethering adapter's IPv4; left out, the driver finds it and uses port 47800. |
 | `-SkipBuild` | Use the binaries already in `target/`. |
 | `-UpdateBaseline` | Write this run's percentiles into `bench/baseline.json` (valid `gpu-bars` runs only); merge by PR. |
+| `-SelfTest` | Check the toolchain and USB tethering logic, then print what a run would pick on this PC. No tablet, no build; CI runs it. |
 
 Exit code: 0 done (gate passed, noisy, or no baseline yet), 10 performance gate failed,
 2 wrong parameters (1 if PowerShell rejects one itself), 3 setup, device or run problem (the
@@ -36,8 +37,12 @@ message, in Italian, says what to do).
 
 ## What the owner does
 
-One time:
-1. `rustup target add aarch64-linux-android` (builds the tablet's bench and the app library).
+One time (the driver checks each and prints the missing command; it never installs anything):
+1. `rustup target add aarch64-linux-android --toolchain stable-x86_64-pc-windows-msvc` (builds the
+   tablet's bench and the app library). Builds use the MSVC toolchain of `rust-toolchain.toml`'s
+   channel, whatever rustup's default host is, unless `RUSTUP_TOOLCHAIN` is set: rustup has no host
+   field, so on a PC whose default host is gnu `stable` would be the gnu toolchain, which has no
+   android target and must not build the engine (#108). The toolchain used is in `rustc.txt`.
 2. `powershell -NoProfile -ExecutionPolicy Bypass -File tools\fetch-ffmpeg.ps1` (FFmpeg for the
    GPU encoder), if `third_party\ffmpeg` is missing.
 3. `gh auth login`, if `gh` is not signed in (only for posting).
@@ -46,7 +51,11 @@ One time:
 
 Every run (physical steps):
 1. Tablet on the USB cable, USB debugging allowed for this PC (GUIDA section 14), screen on and
-   unlocked, on the same Wi-Fi as the PC (network profile Private) for `-Transport wifi`.
+   unlocked, on the same Wi-Fi as the PC (network profile Private) for `-Transport wifi`. For
+   `-Transport usb`, USB tethering on (tablet: Settings, search "USB tethering"): the driver stops with exit 3 when no up tethering adapter (RNDIS or UsbNcm
+   driver) has an address, when `-Bind` names another address, or when the adapter's network is
+   not Private (it prints the administrator command). It then binds the engine there, so the
+   pairing URI and `engine.log`'s `listening on` line carry the tethering address.
 2. PC on the charger. Start the command, then **do not touch the PC**: the run is valid only after
    10 minutes without input, on AC power and with CPU under 20 %. The tablet may be touched.
 3. When the PC beeps three times, unlock the tablet (the driver wakes its screen) and tap **Pair** (the pairing code is already in the
@@ -111,7 +120,8 @@ the session) is not `bench_ok` is **NOISY**: the summary says so, nothing is gat
 ## Files
 
 Each run writes `bench/hil/raw/<time>/` (git-ignored): `guard-start.json`, `guard-end.json`,
-`bench-pc.txt`, `bench-tablet.txt`, `telemetry.jsonl`, `engine.log`, `summary.md`. The pairing
+`bench-pc.txt`, `bench-tablet.txt`, `telemetry.jsonl`, `engine.log`, `summary.md`, and `rustc.txt`
+(`rustc -vV` of the toolchain that built the run; not written with `-SkipBuild`). The pairing
 code is passed to adb in memory and is never written. The summary holds numbers, the tablet model
 and the commit only.
 
@@ -131,5 +141,7 @@ Times are ms. `null` means unmeasured and never gates.
 
 - The engine is killed at the end (no stop command before the tray IPC, M1-12); its writer flushes
   every 10 ms and a cut last line is skipped.
-- USB tethering needs the tethering adapter on the Private profile (M1-14); pass `-Bind`.
+- USB tethering needs the tethering adapter on the Private profile (M1-14). The adapter is
+  recognised by its driver's name (RNDIS, UsbNcm); a tablet whose driver is named otherwise needs
+  adding to `$TetherDriver`.
 - `total` stops at `OnFrameRendered`; glass-to-glass stays the camera method of §11.

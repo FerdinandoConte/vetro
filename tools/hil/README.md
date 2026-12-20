@@ -116,6 +116,9 @@ is corrected; its error is at most min RTT / 2. The summary also reports:
 more than 1 ms; a stage with a baseline that has no value in this run fails too. Stages whose
 baseline is `null` are not gated. A run where either idle-guard check (before the benches, after
 the session) is not `bench_ok` is **NOISY**: the summary says so, nothing is gated, exit code 0.
+Both checks run `idle-guard.ps1 -CpuSeconds 5`: CPU load is the mean of 5 one-second readings, so
+the engine's teardown just before the second check cannot mark a quiet run NOISY (#115). The
+summary's commit gets `-dirty` only when a tracked file is changed; untracked files do not count.
 
 ## Files
 

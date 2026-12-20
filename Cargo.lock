@@ -4205,6 +4205,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "vetro-input"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+ "vetro-display",
+ "vetro-protocol",
+ "windows",
+]
+
+[[package]]
 name = "vetro-ipc"
 version = "0.0.0"
 dependencies = [

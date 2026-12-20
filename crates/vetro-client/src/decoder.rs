@@ -5,7 +5,10 @@
 //! the decoder reports output and render times from any thread through [`DecoderEvents`].
 
 use crate::clock::Clock;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TrySendError;
 use vetro_protocol::datagram::FrameInfo;
 use vetro_protocol::messages::{Configure, Profile};
 
@@ -53,19 +56,24 @@ pub enum DecoderEvent {
 }
 
 /// Where a decoder reports what happened, from any thread. Never blocks: when the session lags
-/// behind by [`EVENT_QUEUE`] events, new ones are dropped (they only feed telemetry).
+/// behind by [`EVENT_QUEUE`] events, new ones are dropped (they only feed telemetry) and counted
+/// in the session's telemetry drop count (ADR-0018).
 #[derive(Debug, Clone)]
 pub struct DecoderEvents {
     tx: mpsc::Sender<DecoderEvent>,
     clock: Clock,
+    dropped: Arc<AtomicU64>,
 }
 
 pub(crate) const EVENT_QUEUE: usize = 64;
 
 impl DecoderEvents {
-    pub(crate) fn new(clock: Clock) -> (Self, mpsc::Receiver<DecoderEvent>) {
+    pub(crate) fn new(
+        clock: Clock,
+        dropped: Arc<AtomicU64>,
+    ) -> (Self, mpsc::Receiver<DecoderEvent>) {
         let (tx, rx) = mpsc::channel(EVENT_QUEUE);
-        (Self { tx, clock }, rx)
+        (Self { tx, clock, dropped }, rx)
     }
 
     /// The session clock (microseconds), the one event times are in.
@@ -73,8 +81,11 @@ impl DecoderEvents {
         self.clock.now_us()
     }
 
+    /// Lock-free and allocation-free; a closed queue (a replaced codec) is not a drop.
     pub fn send(&self, event: DecoderEvent) {
-        let _ = self.tx.try_send(event);
+        if let Err(TrySendError::Full(_)) = self.tx.try_send(event) {
+            self.dropped.fetch_add(1, Relaxed);
+        }
     }
 }
 
@@ -90,6 +101,27 @@ pub(crate) fn render_time_us(now_us: u64, now_ns: i64, rendered_ns: i64) -> u64 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn events_a_full_queue_refuses_are_counted_and_a_closed_queue_is_not() {
+        let dropped = Arc::new(AtomicU64::new(0));
+        let (events, rx) = DecoderEvents::new(Clock::new(), Arc::clone(&dropped));
+        let ev = DecoderEvent::Rendered {
+            frame_id: 1,
+            at_us: 2,
+        };
+        for _ in 0..EVENT_QUEUE + 3 {
+            events.send(ev);
+        }
+        assert_eq!(dropped.load(Relaxed), 3);
+        drop(rx);
+        events.send(ev);
+        assert_eq!(
+            dropped.load(Relaxed),
+            3,
+            "a replaced codec's events are not drops"
+        );
+    }
 
     const NOW_US: u64 = 5_000_000;
     const NOW_NS: i64 = 165_093_000_000_000;

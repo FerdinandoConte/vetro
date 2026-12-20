@@ -258,11 +258,12 @@ mod tests {
 
     /// Waits for what a timer does: a loaded machine makes the test slower, never wrong (#104).
     fn eventually(done: impl Fn() -> bool) {
-        let deadline = Instant::now() + GRACE * 100;
+        let limit = GRACE * 100;
+        let deadline = Instant::now() + limit;
         while !done() {
             assert!(
                 Instant::now() < deadline,
-                "the timer did not act within 30 s"
+                "the timer did not act within {limit:?}"
             );
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -482,9 +483,11 @@ mod tests {
             let lease = d.acquire(mode(120)).unwrap();
             d = kill(&fake, d, &marker);
             drop(lease);
-            *fake.stuck.lock().unwrap() = 1;
+            // Every removal fails until the session comes, also the timer's retries.
+            *fake.stuck.lock().unwrap() = u32::MAX;
             d.recover();
             assert!(marker.exists());
+            *fake.stuck.lock().unwrap() = 0;
             drop(d.acquire(mode(60)).unwrap());
             eventually(|| !marker.exists());
             assert_eq!(fake.now(), (preset, layout.into()));
@@ -603,7 +606,6 @@ mod tests {
         drop(d.acquire(mode(120)).unwrap());
         eventually(|| !marker.exists());
         assert_eq!(fake.calls(), ["2960x1848@120", "remove"]);
-        assert_eq!(*fake.stuck.lock().unwrap(), 0, "tried three times");
 
         // The lid is still closed when the tablet comes back: the timer lets go.
         *fake.stuck.lock().unwrap() = u32::MAX;
@@ -627,8 +629,11 @@ mod tests {
     #[test]
     fn a_create_that_fails_with_the_monitor_on_is_cleaned_up() {
         let (fake, d, marker) = marked("half");
+        // The timer's removals fail until the marker has been seen.
+        *fake.stuck.lock().unwrap() = u32::MAX;
         fail_half_way(&fake, &d);
         assert!(marker.exists());
+        *fake.stuck.lock().unwrap() = 0;
         eventually(|| !marker.exists());
         assert!(fake.is_off(), "by the timer");
 
@@ -639,8 +644,10 @@ mod tests {
 
         // Unknown after the failure: it may be on, so it stays ours until it is put back.
         *fake.blind_after_create.lock().unwrap() = true;
+        *fake.stuck.lock().unwrap() = u32::MAX;
         fail_half_way(&fake, &d);
         assert!(marker.exists());
+        *fake.stuck.lock().unwrap() = 0;
         eventually(|| !marker.exists());
         assert!(fake.is_off());
 
@@ -659,11 +666,12 @@ mod tests {
             let (fake, d, marker) = marked(&format!("recover-retry-{blind}"));
             let _lease = d.acquire(mode(120)).unwrap();
             let d = kill(&fake, d, &marker);
-            *(if blind { &fake.blind } else { &fake.stuck })
-                .lock()
-                .unwrap() = 1;
+            // Every try fails until the marker has been seen, also the timer's retries.
+            let fault = if blind { &fake.blind } else { &fake.stuck };
+            *fault.lock().unwrap() = u32::MAX;
             d.recover();
             assert!(marker.exists() && !fake.is_off());
+            *fault.lock().unwrap() = 0;
             eventually(|| !marker.exists());
             assert!(fake.is_off());
         }

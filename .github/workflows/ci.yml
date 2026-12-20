@@ -73,6 +73,9 @@ jobs:
       # The owner-run VDD admin script: settings parser and writer, ACL, bundle checks (temporary folders only).
       - if: runner.os == 'Windows'
         run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/vdd-admin.ps1 -SelfTest
+      # The HIL driver's toolchain and USB tethering checks (no tablet, no build).
+      - if: runner.os == 'Windows'
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/hil/run-hil.ps1 -SelfTest
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace

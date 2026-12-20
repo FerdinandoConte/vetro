@@ -167,6 +167,10 @@ function Resolve-UsbBind([string]$Bind, $Tethers) {
         $Bind = "$($all[0]):47800"
     }
     # The firewall rule is for Private networks only (ARCHITECTURE section 8); Windows marks the tethering network Public.
+    # No profile yet: Windows is still identifying the network, and Set-NetConnectionProfile would fail.
+    if (-not $t[0].Profile) {
+        throw "Windows sta ancora riconoscendo la rete del Tethering USB. Aspetta qualche secondo e rilancia."
+    }
     if ($t[0].Profile -ne 'Private') {
         throw "Windows tratta la rete del Tethering USB come Pubblica e blocca il tablet. Apri PowerShell come amministratore, esegui: Set-NetConnectionProfile -InterfaceIndex $($t[0].Index) -NetworkCategory Private  e rilancia."
     }
@@ -236,6 +240,8 @@ function Invoke-SelfTest {
     Throws '-Bind with a name stops' { Resolve-UsbBind 'tablet:47800' (Select-Tether @($rndis)) } '*indirizzo:porta*'
     Throws 'two tethering adapters ask for -Bind' { Resolve-UsbBind '' (Select-Tether @($rndis, $samsung)) } '*-Bind*192.168.42.10:47800*'
     Throws 'a Public tethering network stops with the admin command' { Resolve-UsbBind '' (Select-Tether @($ncmPublic)) } '*Set-NetConnectionProfile -InterfaceIndex 22 -NetworkCategory Private*'
+    $identifying = Nic 'UsbNcm Host Device' $true 27 '' '192.168.42.30'
+    Throws 'a tethering network still being identified asks to wait, not for the admin command' { Resolve-UsbBind '' (Select-Tether @($identifying)) } '*ancora riconoscendo*'
     Throws 'a Public tethering network stops with -Bind too' { Resolve-UsbBind '10.0.0.5:47800' (Select-Tether @($ncmPublic)) } '*-InterfaceIndex 22 *'
 
     # This PC, read only: what a run would pick now. Informational, never fails.

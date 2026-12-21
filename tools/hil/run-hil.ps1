@@ -222,6 +222,8 @@ function Resolve-UsbBind([string]$Bind, $Tethers, $Rules, [string]$Exe) {
         switch (Test-TetherRule $Rules $t[0].Alias) {
             'blocked' { throw "Una regola del firewall di Windows blocca il motore di Vetro sulle reti pubbliche (di solito perche' la finestra del firewall e' stata chiusa o annullata), quindi il cavo non funziona. Scrivilo a Claude." }
             'missing' {
+                # #125: no firewall rules for worktree builds; a USB run uses the main checkout's engine.
+                if ($Exe -match '\\\.claude\\worktrees\\') { throw "Windows tratta la rete del Tethering USB come Pubblica e la regola del firewall vale solo per il motore della cartella principale del progetto. Lancia la prova via cavo solo dalla cartella principale del progetto, non da una copia di lavoro di Claude (.claude\worktrees). Non serve nessuna regola nuova." }
                 $q = { param($v) "'" + ($v -replace "'", "''") + "'" }
                 throw "Windows tratta la rete del Tethering USB come Pubblica e il firewall blocca il tablet. Una volta sola (GUIDA, sezione 14 quater): apri PowerShell come amministratore, esegui: New-NetFirewallRule -DisplayName 'Vetro (cavo USB)' -Direction Inbound -Action Allow -Protocol UDP -Program $(& $q $Exe) -Profile Public -InterfaceAlias $(& $q $t[0].Alias) -RemoteAddress LocalSubnet  e rilancia."
             }
@@ -348,6 +350,9 @@ function Invoke-SelfTest {
     Ok 'the rule matches the alias whatever its case, and Any profile, protocol, interface and remote' ((Test-TetherRule @(Rule -Nic 'ETHERNET 22') 'Ethernet 22') -eq 'ok' -and (Test-TetherRule @(Rule -Prof 'Any' -Protocol 'Any' -Nic 'Any' -Remote 'Any') 'Ethernet 22') -eq 'ok' -and (Test-TetherRule @(Rule -Prof 'Private, Public') 'Ethernet 22') -eq 'ok')
     Ok 'no rule, or one for another adapter, Private only, TCP only, disabled, outbound or another remote, is missing' (@(@(@(), @(Rule -Nic 'Ethernet 9'), @(Rule -Prof 'Private'), @(Rule -Protocol 'TCP'), @(Rule -Enabled $false), @(Rule -Dir 'Outbound'), @(Rule -Remote '10.0.0.9')) | Where-Object { (Test-TetherRule $_ 'Ethernet 22') -ne 'missing' }).Count -eq 0)
     Throws 'a Block rule on Public wins over the Allow rule and stops' { Resolve-UsbBind '' (Select-Tether @($ncmPublic)) @((Rule), (Rule -Action 'Block' -Nic 'Any' -Remote 'Any')) $exe } '*blocca il motore*'
+    Throws 'a worktree engine without the rule stops, asks for the main folder and prints no rule' { Resolve-UsbBind '' (Select-Tether @($ncmPublic)) $prompt 'C:\Users\x\vetro\.claude\worktrees\agent-1\target\release\vetro-engine.exe' } '*solo dalla cartella principale del progetto*'
+    Ok 'the worktree stop has no New-NetFirewallRule line' ($(try { Resolve-UsbBind '' (Select-Tether @($ncmPublic)) @() 'C:\v\.claude\worktrees\a\target\release\vetro-engine.exe' } catch { "$_" }) -notlike '*New-NetFirewallRule*')
+    Ok 'a worktree engine with a rule goes on' ((Resolve-UsbBind '' (Select-Tether @($ncmPublic)) @(Rule) 'C:\v\.claude\worktrees\a\target\release\vetro-engine.exe') -eq '10.0.0.5:47800')
     Ok 'a quote in the path or alias is doubled in the command' ($(try { Resolve-UsbBind '' @([pscustomobject]@{ Index = 3; Alias = "Rete d'USB"; Profile = 'Public'; IPv4 = @('10.0.0.6') }) @() "C:\O'Neil\vetro-engine.exe" } catch { "$_" }) -like "*-Program 'C:\O''Neil\vetro-engine.exe'*-InterfaceAlias 'Rete d''USB'*")
     $identifying = Nic 'UsbNcm Host Device' $true 27 '' '192.168.42.30'
     Throws 'a tethering network still being identified asks to wait, not for the admin command' { Resolve-UsbBind '' (Select-Tether @($identifying)) } '*ancora riconoscendo*'

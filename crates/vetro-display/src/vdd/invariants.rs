@@ -1,0 +1,104 @@
+//! Checks of the display-layout invariants (`docs/quality/invariants.md`, ids `D-*`).
+
+use super::tests::{M60, VDD, layout, monitors, vdd};
+use proptest::prelude::*;
+
+type Monitor = (u32, u32, i32, i32, u32, u32);
+
+/// `min` to four of the owner's monitors, extended, side by side with gaps and vertical offsets
+/// (so none overlap), the one at the origin anywhere in the list, as Windows lists paths.
+fn owners(min: usize) -> impl Strategy<Value = Vec<Monitor>> {
+    proptest::collection::vec(
+        (640u32..=3840, 480u32..=2400, 0i32..500, -1500i32..1500),
+        min..=4,
+    )
+    .prop_flat_map(|m| {
+        let n = m.len();
+        (Just(m), 0..n, 0..n)
+    })
+    .prop_map(|(m, origin, rotate)| {
+        let mut x = 0i32;
+        let mut out: Vec<Monitor> = m
+            .iter()
+            .enumerate()
+            .map(|(i, &(w, h, gap, y))| {
+                let at = (x, y);
+                x += w as i32 + gap;
+                (i as u32 + 1, i as u32, at.0, at.1, w, h)
+            })
+            .collect();
+        let (ox, oy) = (out[origin].2, out[origin].3);
+        for o in &mut out {
+            (o.2, o.3) = (o.2 - ox, o.3 - oy);
+        }
+        out.rotate_left(rotate);
+        out
+    })
+}
+
+fn overlaps(a: &Monitor, b: &Monitor) -> bool {
+    let apart = |p: i32, len: u32, q: i32| i64::from(p) + i64::from(len) <= i64::from(q);
+    !(apart(a.2, a.4, b.2) || apart(b.2, b.4, a.2) || apart(a.3, a.5, b.3) || apart(b.3, b.5, a.3))
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 4096, ..ProptestConfig::default() })]
+
+    /// D-1: the virtual monitor added to any layout of the owner's monitors overlaps none of
+    /// them, gets the wanted size, and leaves every one of them exactly as it was; a previous
+    /// rectangle is kept only when it has the wanted size and overlaps nothing, else it goes
+    /// right of the rightmost monitor.
+    /// D-2: taking it off again gives back exactly the owner's layout (ADR-0021 round trip).
+    #[test]
+    fn d1_d2_adding_overlaps_nothing_and_removing_restores(
+        mons in owners(1),
+        was in proptest::option::of((-8000i32..8000, -3000i32..3000, prop_oneof![Just(2960u32), 1000u32..4000], prop_oneof![Just(1848u32), 600u32..3000])),
+    ) {
+        let l = layout(&mons);
+        let path = layout(&[(VDD, 50, 0, 0, 1, 1)]).paths[0];
+        let was_mode = was.map(|(x, y, w, h)| {
+            let one = layout(&[(VDD, 50, x, y, w, h)]);
+            one.source(&one.paths[0]).expect("a source")
+        });
+        let out = l.with(path, was_mode, M60).expect("a fresh source");
+        let got = monitors(&out);
+        prop_assert_eq!(&got[..mons.len()], &mons[..], "the owner's monitors stay");
+        let v = got[mons.len()];
+        prop_assert_eq!((v.0, v.4, v.5), (VDD, M60.width, M60.height));
+        for m in &mons {
+            prop_assert!(!overlaps(m, &v), "{:?} overlaps {:?}", v, m);
+        }
+        let right = mons
+            .iter()
+            .max_by_key(|m| i64::from(m.2) + i64::from(m.4))
+            .map(|m| (m.2 + m.4 as i32, m.3))
+            .expect("one monitor");
+        let kept = was.filter(|&(x, y, w, h)| {
+            (w, h) == (M60.width, M60.height)
+                && !mons.iter().any(|m| overlaps(m, &(0, 0, x, y, w, h)))
+        });
+        prop_assert_eq!((v.2, v.3), kept.map_or(right, |(x, y, _, _)| (x, y)));
+        let back = out.keep(|p| !vdd(p));
+        prop_assert_eq!(monitors(&back), mons);
+    }
+
+    /// D-3: removing any one monitor keeps the others' arrangement (a pure translation) and
+    /// puts a monitor at the origin, so Windows always gets a primary.
+    #[test]
+    fn d3_removing_any_monitor_keeps_a_primary_and_the_arrangement(
+        mons in owners(2),
+        gone in 0usize..4,
+    ) {
+        let gone = mons[gone % mons.len()].0;
+        let l = layout(&mons);
+        let kept: Vec<Monitor> = mons.iter().copied().filter(|m| m.0 != gone).collect();
+        let out = monitors(&l.keep(|p| p.targetInfo.id != gone));
+        prop_assert_eq!(out.len(), kept.len());
+        prop_assert!(out.iter().any(|m| (m.2, m.3) == (0, 0)), "{:?}", out);
+        let (dx, dy) = (out[0].2 - kept[0].2, out[0].3 - kept[0].3);
+        for (o, k) in out.iter().zip(&kept) {
+            prop_assert_eq!((o.0, o.1, o.4, o.5), (k.0, k.1, k.4, k.5));
+            prop_assert_eq!((o.2 - k.2, o.3 - k.3), (dx, dy));
+        }
+    }
+}

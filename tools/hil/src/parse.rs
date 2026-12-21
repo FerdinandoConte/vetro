@@ -38,7 +38,7 @@ pub struct ClientFrame {
     pub fec_recovered: u16,
 }
 
-/// `host_us ≈ client_us + offset_us`, within `rtt_us / 2`.
+/// `host_us ≈ client_us + offset_us`, within `rtt_us.div_ceil(2)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub struct ClockSample {
     pub session: u32,

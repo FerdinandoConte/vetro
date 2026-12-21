@@ -21,6 +21,9 @@
 #[allow(unsafe_code)]
 pub mod pipe;
 
+#[cfg(test)]
+mod invariants;
+
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};

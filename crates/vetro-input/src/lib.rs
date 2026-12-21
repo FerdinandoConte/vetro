@@ -11,6 +11,8 @@
 //! [`PointerEvent`]: vetro_protocol::messages::PointerEvent
 #![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
 
+#[cfg(any(test, kani))]
+mod invariants;
 mod track;
 #[cfg(windows)]
 pub mod win;

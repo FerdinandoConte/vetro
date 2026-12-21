@@ -140,6 +140,8 @@ impl Pump {
         let thread = std::thread::Builder::new()
             .name("vetro-source".into())
             .spawn(move || {
+                // Capture and encode run here: MMCSS for the thread's whole life.
+                let _mmcss = crate::mmcss();
                 let mut frame_id = 0u32;
                 let mut bitrate = 0;
                 while !f.stop.load(Ordering::Acquire) {

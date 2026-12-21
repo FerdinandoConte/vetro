@@ -473,3 +473,170 @@ fn qsv_encodes_noise_at_the_tablet_mode() {
     }
     assert!(failed.is_empty(), "failed frames {failed:?}");
 }
+
+/// #130 measurement (run by hand: `--ignored --nocapture`): desktop-like content at the tablet's
+/// mode with QSV's VBV floor. A still desktop with text-like windows, then one window moving
+/// 8 px per frame, a keyframe in the middle, then still again; at a cut and a normal bitrate.
+/// Prints each frame's size and encode time against the one-frame budget.
+#[test]
+#[ignore = "measurement on this PC's GPU; prints frame sizes and encode times"]
+fn measure_desktop_like_frames_with_the_vbv_floor() {
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_BIND_SHADER_RESOURCE, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC,
+        D3D11_USAGE_IMMUTABLE,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
+
+    if lib().is_none() {
+        return;
+    }
+    let Ok(dev) = Device::open(None) else { return };
+    if Backend::for_vendor(dev.vendor_id) != Backend::Qsv {
+        return;
+    }
+    let (w, h) = (2960usize, 1848usize);
+    let mut seed = 0x2545_F491_4F6C_DD1Du64;
+    let mut rnd = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    // A white window with lines of "text": dark glyph-sized blocks, as text is to a codec.
+    let window = |luma: &mut [u8],
+                  x0: usize,
+                  y0: usize,
+                  ww: usize,
+                  wh: usize,
+                  rnd: &mut dyn FnMut() -> u64| {
+        for y in y0..(y0 + wh).min(h) {
+            let row = &mut luma[y * w..(y + 1) * w];
+            let title = y - y0 < 40;
+            row[x0..(x0 + ww).min(w)].fill(if title { 90 } else { 235 });
+            let line = (y - y0) % 28;
+            if !title && (6..20).contains(&line) {
+                let mut x = x0 + 20;
+                while x + 12 < (x0 + ww).min(w) {
+                    let r = rnd();
+                    if !r.is_multiple_of(7) {
+                        for px in &mut row[x..x + 9] {
+                            *px = if (r >> 8).is_multiple_of(3) { 40 } else { 70 };
+                        }
+                    }
+                    x += 12;
+                }
+            }
+        }
+    };
+    let mut base = vec![0u8; w * h * 3 / 2];
+    let (luma, chroma) = base.split_at_mut(w * h);
+    for (y, row) in luma.chunks_exact_mut(w).enumerate() {
+        row.fill(60 + (y * 60 / h) as u8);
+    }
+    chroma.fill(128);
+    window(luma, 100, 120, 1300, 1500, &mut rnd);
+    window(luma, 1500, 300, 1350, 1300, &mut rnd);
+    // The moving window's pixels, drawn once and pasted at each position.
+    let mut moving = vec![0u8; w * h];
+    window(&mut moving, 0, 0, 1100, 900, &mut rnd);
+    let texture = |data: &[u8]| {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w as u32,
+            Height: h as u32,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_NV12,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_IMMUTABLE,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let init = D3D11_SUBRESOURCE_DATA {
+            pSysMem: data.as_ptr().cast(),
+            SysMemPitch: w as u32,
+            SysMemSlicePitch: 0,
+        };
+        let mut tex = None;
+        // SAFETY: `init` points at w×h×1.5 bytes that outlive the call.
+        unsafe {
+            dev.device
+                .CreateTexture2D(&desc, Some(&init), Some(&mut tex))
+        }
+        .unwrap();
+        tex.unwrap()
+    };
+    const MOVES: usize = 24;
+    let pictures: Vec<_> = (0..MOVES)
+        .map(|i| {
+            let mut f = base.clone();
+            let (x0, y0) = (600 + 8 * i, 500 + 4 * i);
+            for y in 0..900 {
+                f[(y0 + y) * w + x0..(y0 + y) * w + x0 + 1100]
+                    .copy_from_slice(&moving[y * w..y * w + 1100]);
+            }
+            texture(&f)
+        })
+        .collect();
+    for kbps in [5_000u32, 20_000] {
+        let budget = kbps as usize * 1000 * 5 / 4 / 8 / 120;
+        let settings = Settings {
+            profile: Profile::HevcMain,
+            width: w as u32,
+            height: h as u32,
+            refresh_mhz: 120_000,
+            bitrate_kbps: kbps,
+        };
+        let mut enc = FfmpegEncoder::open(&dev, &settings).unwrap();
+        let mut au = Vec::new();
+        let (mut key_max, mut p_max, mut t_max) = (0, 0, Duration::ZERO);
+        eprintln!("--- {kbps} kbit/s, one frame at the peak rate = {budget} B");
+        // Still (first picture), moving, still again.
+        let script: Vec<usize> = std::iter::repeat_n(0, 4)
+            .chain(0..MOVES)
+            .chain(std::iter::repeat_n(MOVES - 1, 8))
+            .collect();
+        for (seq, &pic) in script.iter().enumerate() {
+            let force = seq == 16;
+            let t = Instant::now();
+            let key = enc
+                .encode(
+                    &mut |s| {
+                        // SAFETY: both NV12, the same size, on `dev`.
+                        unsafe {
+                            dev.context.CopySubresourceRegion(
+                                &s.texture,
+                                s.index,
+                                0,
+                                0,
+                                0,
+                                &pictures[pic],
+                                0,
+                                None,
+                            )
+                        }
+                    },
+                    force,
+                    &mut au,
+                )
+                .unwrap_or_else(|e| panic!("frame {seq}: {e}"));
+            let dt = t.elapsed();
+            t_max = t_max.max(dt);
+            if key {
+                key_max = key_max.max(au.len());
+            } else {
+                p_max = p_max.max(au.len());
+            }
+            eprintln!(
+                "frame {seq:2} picture {pic:2} key {key:5} {:7} B ({:5.1} × budget) {:5.2} ms",
+                au.len(),
+                au.len() as f64 / budget as f64,
+                dt.as_secs_f64() * 1000.0
+            );
+        }
+        eprintln!("max keyframe {key_max} B, max P-frame {p_max} B, max encode {t_max:?}");
+    }
+}

@@ -312,7 +312,9 @@ impl<E: Encoder> Coder<E> {
                 if !self.fatal()
                     && let Err(e) = self.encoder.reset()
                 {
+                    // Never encode on the failed one again: QSV hangs in the next call (#130).
                     eprintln!("vetro-engine: encoder rebuild failed: {e}");
+                    self.failures = MAX_ENCODE_FAILURES;
                 }
                 None
             }
@@ -795,11 +797,10 @@ mod tests {
             let paint: Painter<()> = Box::new(|_, _| {});
             let mut src = Encoded::new(Broken { empty }, paint, 1_000_000);
             let mut buf = Vec::new();
-            for i in 1..=MAX_ENCODE_FAILURES {
-                assert!(!src.fatal(), "{i} failures");
-                assert!(src.next_frame(false, &clock, &mut buf).is_none());
-            }
-            assert!(src.fatal());
+            assert!(!src.fatal());
+            assert!(src.next_frame(false, &clock, &mut buf).is_none());
+            // Its rebuild fails too: the failed encoder is never used again.
+            assert!(src.fatal(), "fatal after one failure");
         }
     }
 

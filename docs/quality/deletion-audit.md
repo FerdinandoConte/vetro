@@ -28,7 +28,7 @@ Shares: product code with its comments 57.0 %, tests 38.4 %, examples 4.6 %. Tes
 
 ## 2. Dead-code checks and what they found
 
-`tokei`, `cargo-udeps`, `cargo-machete` and a nightly toolchain are not installed (installs are the owner's step), so each check below was done with git, `cargo tree` and short Python scripts over `git ls-files`. Their method is given so the numbers can be checked again.
+`tokei`, `cargo-udeps`, `cargo-machete` and a nightly toolchain are not installed (installs are the owner's step), so each Rust and PowerShell check below was done with git, `cargo tree` and short Python scripts over `git ls-files`; Android also ran its own lint. Their method is given so the numbers can be checked again.
 
 | Check | Method | Finding |
 |---|---|---|
@@ -39,6 +39,9 @@ Shares: product code with its comments 57.0 %, tests 38.4 %, examples 4.6 %. Tes
 | Duplicated code | Sliding window of 8 normalised non-blank, non-comment lines over all Rust files | About 1 % of the code. Largest repeats: the `ServerCertVerifier`/`ClientCertVerifier` method pairs in `vetro-transport/src/verify.rs` (each trait needs its own, security code), the engine tests' engine-plus-paired-client setup (8 sites, each with a different config), the test helpers `field` (4 copies), `scratch` (3) and `unhex` (2), and the 15-line `Clock` in both `vetro-client/src/clock.rs` and `vetro-engine/src/source.rs`. |
 | Scripts and examples nobody calls | Every file in `tools/` and every `examples/` target, searched in CI workflows, scripts, Cargo manifests, ARCHITECTURE, ADRs, milestones and guides | All are referenced. Three are measuring tools for risks or checks that are still open (§3). |
 | Superseded designs | `TODO`, `superseded`, `legacy`, `deprecated`, `shortcut:` markers; ADRs that removed a mechanism | The only superseded mechanism on `main` is the client-side numbering restart detection, which PR #82 removes (ADR-0019); it is counted there, not here. The MF encoder backend looks like a candidate but is in the ADR-0020 build on purpose: `Backend::for_vendor` picks it for any GPU that is not Intel, NVIDIA or AMD. PR #33 (M0-5 spike) is open and not on `main`: 0 lines. |
+| Android: unused resources and strings | `gradlew lintDebug` (AGP lint, `UnusedResources` and `UnusedIds` on by default), 2026-12-21 | None. The app has one resource, `res/xml/data_extraction_rules.xml`, used by the manifest; text lives in Kotlin, there is no `strings.xml`. Lint's 14 warnings are none about unused code: `UseKtx` (3), `GradleDependency` (2), `ClickableViewAccessibility` (2), `InlinedApi` (`MotionEvent.FLAG_CANCELED` is API 33, min SDK 30: on Android 11 and 12 the flag reads as never set), `DiscouragedApi` (fixed orientation, ignored from Android 16), `DataExtractionRules`, `MissingApplicationIcon`, `AndroidGradlePluginVersion`, `NewerVersionAvailable`, `ObsoleteLintCustomCheck`. |
+| Android: unused Kotlin declarations | Android lint has no unused-declaration check (that is an IDE inspection), so: every `fun/class/object/val/var/interface` in `src/main` that is not `override` or `external`, its name counted as a word in `src/main` Kotlin and the manifest | One: `VetroCore.STATE_FAILED` (1 line). Not deleted: it is the Kotlin copy of the JNI state value 4 (`crates/vetro-client/src/android/mod.rs:100`), shown by the `else` branch of `StreamActivity.refresh`; removing it hides a value of the JNI contract. |
+| PowerShell functions nothing calls | Every `function Name` in the 13 tracked `.ps1` files (70 functions), its name searched case-insensitively in all `.ps1`, `.rs`, `.toml`, `.yml` and `.md` files | None: every function is called at least once besides its definition. |
 
 ## 3. Candidates
 

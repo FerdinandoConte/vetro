@@ -17,7 +17,9 @@ vetro-ipc = { path = "../vetro-ipc" }
 vetro-input = { path = "../vetro-input" }
 tokio = { version = "1.54.1", default-features = false, features = ["io-util", "macros", "rt-multi-thread", "signal", "sync", "time"] }
 mdns-sd = { version = "0.22.0", default-features = false }
-if-addrs = "0.15.0"
+# Interfaces with the Windows adapter description, which tells USB tethering apart (M1-14);
+# no "gateway" feature: it would ARP for every gateway on each call.
+netdev = { version = "0.48.1", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.145"
 

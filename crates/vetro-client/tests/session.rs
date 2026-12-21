@@ -551,6 +551,70 @@ async fn retries_that_fail_before_configure_use_up_the_back_off_then_end_as_a_ho
     );
 }
 
+/// The host closes the first session with `code` once the client's `Capabilities` arrived, as
+/// the engine does when the virtual monitor cannot be made; then it accepts nothing more. The
+/// client's result, and how long it took.
+async fn closed_at_setup(code: u32) -> (Result<End, Error>, Duration) {
+    let rig = Rig::new(true);
+    let run = spawn(&rig, rig.config(None), vec![], None, true);
+    let mut h = within(async { rig.host.accept().await.unwrap().establish().await })
+        .await
+        .unwrap();
+    assert!(matches!(
+        within(h.control_rx.recv()).await.unwrap(),
+        Some(ControlMessage::Capabilities(_))
+    ));
+    let t = std::time::Instant::now();
+    h.close(code);
+    let r = within(run.task).await.unwrap();
+    assert!(!run.stats.snapshot().reconnecting, "{r:?}");
+    (r, t.elapsed())
+}
+
+#[tokio::test]
+async fn a_code_5_close_ends_at_once_without_a_retry() {
+    // The PC's virtual display driver is missing or lacks the mode (#88): retrying cannot help.
+    let (r, took) = closed_at_setup(close_code::HOST_SETUP).await;
+    assert!(matches!(r, Err(Error::HostSetup)), "{r:?}");
+    assert!(took < session::Reconnect::FIRST_WAIT, "{took:?}");
+}
+
+#[tokio::test]
+async fn a_code_5_close_during_the_retries_ends_them() {
+    // Code 4, then the retry finds the driver gone: no more attempts.
+    let rig = Rig::new(true);
+    let run = spawn(&rig, rig.config(None), vec![], None, true);
+    let h = configured(&rig, &run).await;
+    h.close(close_code::HOST_ERROR);
+    let mut h = within(async { rig.host.accept().await.unwrap().establish().await })
+        .await
+        .unwrap();
+    assert!(matches!(
+        within(h.control_rx.recv()).await.unwrap(),
+        Some(ControlMessage::Capabilities(_))
+    ));
+    h.close(close_code::HOST_SETUP);
+    let r = within(run.task).await.unwrap();
+    assert!(matches!(r, Err(Error::HostSetup)), "{r:?}");
+}
+
+#[tokio::test]
+async fn an_unknown_close_code_ends_cleanly_without_a_retry() {
+    // What a client built before code 5 sees from a newer host (any code it does not know): a
+    // plain connection end, reported as "failed", with no reconnect.
+    let (r, took) = closed_at_setup(close_code::HOST_SETUP + 1).await;
+    assert!(
+        matches!(
+            &r,
+            Err(Error::Transport(TransportError::Connection(
+                quinn::ConnectionError::ApplicationClosed(_)
+            )))
+        ),
+        "{r:?}"
+    );
+    assert!(took < session::Reconnect::FIRST_WAIT, "{took:?}");
+}
+
 #[tokio::test]
 async fn a_device_unpaired_during_the_back_off_stops_at_the_first_retry() {
     // The owner unpairs the tablet, then the host fails: the retry's handshake is refused, and

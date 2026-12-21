@@ -63,6 +63,8 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
         if (handle != 0L) VetroCore.nativeInput(handle, System.nanoTime(), records, count)
     }
     private lateinit var cursor: ImageView
+    private lateinit var blank: View // black cover over the SurfaceView: hiding the SurfaceView itself would destroy its Surface and stop the session
+    private var showPicture = true
     private lateinit var banner: TextView
     private var shapeGeneration = 0
     private var hotspotX = 0
@@ -135,6 +137,10 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
             pivotY = 0f
             visibility = View.GONE
         }
+        blank = View(this).apply {
+            setBackgroundColor(Color.BLACK)
+            visibility = View.GONE
+        }
         banner = TextView(this).apply {
             text = "The PC shows its sign-in prompt or a Windows permission prompt, which Vetro cannot show. The picture comes back when it closes."
             setTextColor(Color.WHITE)
@@ -147,6 +153,7 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
         root = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
             addView(surfaceView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER))
+            addView(blank, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
             addView(cursor, FrameLayout.LayoutParams(0, 0, Gravity.TOP or Gravity.START))
             addView(banner, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
             addView(hud, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START))
@@ -256,6 +263,8 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
             resources.displayMetrics.densityDpi,
         )
         input.reset() // the new session's host has no pointers
+        showPicture = true
+        blank.visibility = View.GONE
         message = if (handle == 0L) "Invalid connection settings." else "Connecting to ${host.address}:${host.port}..."
         if (handle != 0L) ui.post(poll)
         showHud()
@@ -290,7 +299,10 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
 
     private fun refresh() {
         savePairing()
-        message = when (VetroCore.nativeState(handle)) {
+        val state = VetroCore.nativeState(handle)
+        showPicture = PictureGate.show(state)
+        blank.visibility = if (showPicture) View.GONE else View.VISIBLE
+        message = when (state) {
             VetroCore.STATE_CONNECTING -> "Connecting to ${host.address}:${host.port}..."
             VetroCore.STATE_STREAMING -> "Streaming"
             VetroCore.STATE_ENDED -> "The session ended."
@@ -298,6 +310,7 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
             VetroCore.STATE_HOST_ERROR -> "PC error: the PC could not start or keep the stream. Open Vetro on the PC to see why, then connect again."
             VetroCore.STATE_RECONNECTING -> "PC error: reconnecting..."
             VetroCore.STATE_STALLED -> "No picture: the stream is stuck. Go back and connect again."
+            VetroCore.STATE_HOST_SETUP -> "The PC is not ready for this tablet: its virtual monitor is missing or does not offer this screen mode. Look at Vetro on the PC to fix it, then connect again."
             else -> "Connection failed. Check the Wi-Fi, the address and that the PC engine is running."
         }
         showHud()
@@ -307,7 +320,7 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
     private fun drawOverlay() {
         if (handle == 0L) return
         val o = OverlayState.parse(VetroCore.nativeOverlay(handle))
-        banner.visibility = if (o.secureDesktop) View.VISIBLE else View.GONE
+        banner.visibility = if (o.secureDesktop && showPicture) View.VISIBLE else View.GONE
         if (o.shapeGeneration != shapeGeneration) {
             shapeGeneration = o.shapeGeneration
             VetroCore.nativeCursorShape(handle)?.let { s ->
@@ -318,7 +331,7 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
                 cursor.layoutParams = cursor.layoutParams.also { it.width = w; it.height = h }
             }
         }
-        val show = o.known && o.visible && shapeGeneration != 0
+        val show = showPicture && o.known && o.visible && shapeGeneration != 0
         cursor.visibility = if (show) View.VISIBLE else View.GONE
         if (!show) return
         val picture = Letterbox.fit(root.width, root.height, streamW, streamH)

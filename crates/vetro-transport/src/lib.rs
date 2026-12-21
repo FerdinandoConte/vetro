@@ -44,7 +44,7 @@ pub const SETUP_TIMEOUT: Duration = Duration::from_secs(5);
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const KEEP_ALIVE: Duration = Duration::from_secs(1);
 
-/// QUIC application close and stream stop codes (ARCHITECTURE section 9).
+/// QUIC application close and stream stop codes (ARCHITECTURE section 7.1).
 pub mod close_code {
     pub const NORMAL: u32 = 0;
     pub const PROTOCOL_ERROR: u32 = 1;
@@ -54,6 +54,10 @@ pub mod close_code {
     /// The host cannot go on streaming (e.g. its encoder kept failing after a GPU reset);
     /// reconnecting may succeed.
     pub const HOST_ERROR: u32 = 4;
+    /// The host is not set up to stream to this client (its virtual display driver is missing,
+    /// or does not offer the client's mode): retrying cannot help until someone fixes the PC.
+    /// A client that predates it sees an unknown code, a generic connection end.
+    pub const HOST_SETUP: u32 = 5;
 }
 
 /// Everything that can go wrong in the transport.
@@ -72,6 +76,9 @@ pub enum Error {
     /// The host closed with [`close_code::HOST_ERROR`]: it cannot go on streaming (its encoder
     /// kept failing). Reconnecting may succeed.
     HostError,
+    /// The host closed with [`close_code::HOST_SETUP`]: the PC needs fixing (driver missing,
+    /// mode not offered). Reconnecting will not help.
+    HostSetup,
     VersionMismatch(VersionMismatch),
     /// The connection ended after setup.
     Connection(quinn::ConnectionError),
@@ -98,6 +105,7 @@ impl core::fmt::Display for Error {
             Self::Handshake(e) => write!(f, "handshake rejected: {e}"),
             Self::NotPaired => f.write_str("device is not paired"),
             Self::HostError => f.write_str("the host cannot go on streaming"),
+            Self::HostSetup => f.write_str("the host is not set up to stream to this device"),
             Self::VersionMismatch(e) => e.fmt(f),
             Self::Connection(e) => write!(f, "connection: {e}"),
             Self::Stream(s) => write!(f, "stream: {s}"),
@@ -154,8 +162,9 @@ impl From<quinn::SendDatagramError> for Error {
 }
 
 /// Classifies a connection end: a TLS alert (QUIC crypto error 0x100–0x1ff) from either side is
-/// a rejected handshake, our own `NOT_PAIRED` code is a refused pairing and `HOST_ERROR` a host
-/// that cannot stream.
+/// a rejected handshake, our own `NOT_PAIRED` code is a refused pairing, `HOST_ERROR` a host
+/// that cannot stream and `HOST_SETUP` a host that needs fixing. Any other code, also one added
+/// after this build, is a plain [`Error::Connection`].
 impl From<quinn::ConnectionError> for Error {
     fn from(e: quinn::ConnectionError) -> Self {
         use quinn::ConnectionError as C;
@@ -163,16 +172,12 @@ impl From<quinn::ConnectionError> for Error {
         match &e {
             C::TransportError(t) if is_tls(t.code) => Self::Handshake(e),
             C::ConnectionClosed(c) if is_tls(c.error_code) => Self::Handshake(e),
-            C::ApplicationClosed(c)
-                if c.error_code == quinn::VarInt::from_u32(close_code::NOT_PAIRED) =>
-            {
-                Self::NotPaired
-            }
-            C::ApplicationClosed(c)
-                if c.error_code == quinn::VarInt::from_u32(close_code::HOST_ERROR) =>
-            {
-                Self::HostError
-            }
+            C::ApplicationClosed(c) => match u32::try_from(c.error_code.into_inner()) {
+                Ok(close_code::NOT_PAIRED) => Self::NotPaired,
+                Ok(close_code::HOST_ERROR) => Self::HostError,
+                Ok(close_code::HOST_SETUP) => Self::HostSetup,
+                _ => Self::Connection(e),
+            },
             _ => Self::Connection(e),
         }
     }
@@ -195,5 +200,50 @@ impl From<quinn::ReadError> for Error {
             quinn::ReadError::Reset(_) => Self::Stream("reset by the peer"),
             _ => Self::Stream("closed"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn closed_with(code: u64) -> Error {
+        quinn::ConnectionError::ApplicationClosed(quinn::ApplicationClose {
+            error_code: quinn::VarInt::from_u64(code).unwrap(),
+            reason: bytes::Bytes::new(),
+        })
+        .into()
+    }
+
+    proptest! {
+        /// Every close code a peer can send is classified, and only our own codes get their own
+        /// error: an unknown one (a newer peer's) is a plain connection end, never a guess.
+        #[test]
+        fn every_close_code_is_classified(
+            code in prop_oneof![0..16u64, 0..=quinn::VarInt::MAX.into_inner()]
+        ) {
+            let e = closed_with(code);
+            match code {
+                2 => prop_assert!(matches!(e, Error::NotPaired)),
+                4 => prop_assert!(matches!(e, Error::HostError)),
+                5 => prop_assert!(matches!(e, Error::HostSetup)),
+                _ => prop_assert!(
+                    matches!(e, Error::Connection(quinn::ConnectionError::ApplicationClosed(_))),
+                    "{e:?}"
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn known_codes_and_their_neighbours() {
+        assert!(matches!(
+            closed_with(close_code::HOST_SETUP.into()),
+            Error::HostSetup
+        ));
+        // The same low 32 bits as a known code, above u32: not that code.
+        assert!(matches!(closed_with((1 << 32) | 5), Error::Connection(_)));
+        assert!(matches!(closed_with(6), Error::Connection(_)));
     }
 }

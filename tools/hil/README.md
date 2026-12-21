@@ -80,7 +80,7 @@ on its telemetry stream (per-frame times, clock samples, link reports):
 | `transport` | every datagram queued → frame complete on the tablet | host + aligned client |
 | `client_queue` | frame complete → decoder input (the client's tokio hot path) | client |
 | `decode` | decoder input → output buffer | client |
-| `present` | output buffer → rendered (`OnFrameRendered`, API 33+) | client |
+| `present` | output buffer → rendered (`OnFrameRendered`, API 33+; on the SM-X906B that is the release to the display surface, without the vsync wait: ARCHITECTURE §6.2 *Render time*) | client |
 | `total` | capture → rendered, without the display itself (not glass-to-glass) | host + aligned client |
 
 Client times are put on the host clock offline: a line through the low-RTT clock samples, so drift
@@ -116,6 +116,11 @@ is corrected; its error is at most min RTT / 2. The summary also reports:
 more than 1 ms; a stage with a baseline that has no value in this run fails too. Stages whose
 baseline is `null` are not gated. A run where either idle-guard check (before the benches, after
 the session) is not `bench_ok` is **NOISY**: the summary says so, nothing is gated, exit code 0.
+Both checks run `idle-guard.ps1 -CpuSeconds 5`: CPU load is the mean of 5 one-second readings. The
+end check first waits for the engine to exit and settles 5 s, then takes the mean over 5 s, so the
+engine's teardown cannot mark a quiet run NOISY (#115). With no CPU reading at all the guard prints
+`cpu_load_pct` -1 and `bench_ok` false. The
+summary's commit gets `-dirty` only when a tracked file is changed; untracked files do not count.
 
 ## Files
 

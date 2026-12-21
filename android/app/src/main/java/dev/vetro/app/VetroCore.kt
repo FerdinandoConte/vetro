@@ -12,6 +12,7 @@ object VetroCore {
     const val STATE_HOST_ERROR = 5
     const val STATE_RECONNECTING = 6
     const val STATE_STALLED = 7
+    const val STATE_HOST_SETUP = 8
 
     init {
         System.loadLibrary("vetro_client")

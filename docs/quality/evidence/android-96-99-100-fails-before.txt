@@ -1,6 +1,5 @@
 # revert: docs/quality/reverts/android-96-99-100.patch
 # ./gradlew testDebugUnitTest
-> Task :app:testDebugUnitTest FAILED
 LetterboxTest > neverLargerThanTheWindowAndKeepsTheRatio FAILED
     java.lang.AssertionError at LetterboxTest.kt:27
 LetterboxTest > portraitWindowGetsBarsAboveAndBelow FAILED
@@ -18,6 +17,17 @@ PictureGateTest > anUnknownStateBlanksIt FAILED
 RegressionTest > aLocalNetworkAnswerIsPermanentExactlyWhenAndroidStopsAsking FAILED
     java.lang.AssertionError at RegressionTest.kt:55
 50 tests completed, 8 failed
-BUILD FAILED in 6s
+> Task :app:testDebugUnitTest FAILED
+BUILD FAILED in 15s
 # exit 1
-# RegressionTest message (app/build/test-results): java.lang.AssertionError: ask:2->Permanent  expected:<false> but was:<true>
+message="java.lang.AssertionError: ask:2->Permanent  expected:<false> but was:<true>"
+
+# revert: docs/quality/reverts/100-refused-on-record.patch
+# ./gradlew testDebugUnitTest
+RegressionTest > aLocalNetworkAnswerIsPermanentExactlyWhenAndroidStopsAsking FAILED
+    java.lang.AssertionError at RegressionTest.kt:55
+50 tests completed, 1 failed
+> Task :app:testDebugUnitTest FAILED
+BUILD FAILED in 7s
+# exit 1
+message="java.lang.AssertionError: ask:1->Refused ask:1->Dismissed  expected:<true> but was:<false>"

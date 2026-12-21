@@ -9,9 +9,9 @@ Test failed: assertion failed: `(left == right)`
  right: `1` at crates/vetro-protocol/tests/regressions.rs:78.
 thread 'a_frame_whose_fragments_keep_coming_is_never_cut_off' panicked at crates/vetro-protocol/tests/regressions.rs:49:1:
 Test failed: assertion failed: `(left == right)` 
-  left: `0`,
- right: `1` at crates/vetro-protocol/tests/regressions.rs:108.
-test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 12.14s
+  left: `1`, 
+ right: `0`: dropped at 16664 µs at crates/vetro-protocol/tests/regressions.rs:103.
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.11s
 # exit 101
-minimal failing input: frame = <19678 bytes>, fec = 5, seed = 4690602682264758233, split = Index( 13426706774678926201, ), stall_us = 694816, tick_first = true
-minimal failing input: frame = <182163 bytes>, fec = 0, gaps = [ 2362, 92, 6515, 3094, 5716, ]
+minimal failing input: frame = <12226 bytes>, fec = 9, seed = 11055055715442570570, split = Index( 5042398820499559518, ), stall_us = 793735, tick_first = false
+minimal failing input: frame = <117518 bytes>, fec = 5, gaps = [ 7789, 6839, 3605, 8073, 7791, 4211, 4524, 3065, 1710, 5748, 3249, 6749, 399, 3390, 5187, 4301, 5752, 1111, 866, ]

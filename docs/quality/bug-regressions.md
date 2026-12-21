@@ -80,9 +80,10 @@ before, so there is no pre-fix run), **pending** (waits on an open PR).
 
 ## Counts
 
-- Bugs: 34: 28 in product code and the HIL harness, 3 in tests only, 3 in CI or dependencies.
-- New tests: 7 (5 property, 2 example), in rows 1, 2, 13, 14, 15 and 25.
-- Proven to fail on the pre-fix code: the 7 new tests, plus 8 existing ones checked the same way (rows 9, 11, 13,
-  16, 17).
+- Bugs: 36: 30 in product code and the HIL harness, 3 in tests only, 3 in CI or dependencies.
+- New tests: 12 (10 property, 2 example), in rows 1, 2, 5, 7, 8, 13, 14, 15, 17, 25, 29 and 30 (one property covers
+  both #26 rows).
+- Proven to fail on the pre-fix code: 11 of the 12 new tests (not the row 8 conversion, which the fix did not
+  change), plus 8 existing tests checked the same way (rows 9, 11, 13, 16, 17).
 - Device-only, covered by a manual step: rows 4, 8, 9 (view), 10, 11 (resize), 24 (timing); row 12 still has no
   device to run on.

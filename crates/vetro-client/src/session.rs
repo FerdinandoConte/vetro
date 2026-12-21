@@ -501,7 +501,8 @@ struct Video {
 impl Video {
     fn new(c: &Configure, now_us: u64) -> Self {
         // Session start, not the first lost fragment (#77).
-        warm_up_fec();
+        // No logging here; on an error the first FEC use builds the tables, as before #77.
+        let _ = warm_up_fec();
         let cfg = ReassemblerConfig::for_refresh(c.refresh_mhz);
         Self {
             keys: Keys::new(cfg.frame_timeout_us.max(1)),

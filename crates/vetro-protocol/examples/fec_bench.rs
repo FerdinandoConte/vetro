@@ -19,7 +19,7 @@ fn main() {
         println!("no warm-up");
     } else {
         let t = Instant::now();
-        vetro_protocol::warm_up_fec();
+        vetro_protocol::warm_up_fec().unwrap();
         println!(
             "warm_up_fec {:>8.1} us",
             t.elapsed().as_nanos() as f64 / 1000.0

@@ -295,7 +295,11 @@ impl Engine {
     pub async fn run(mut self, shutdown: impl Future<Output = ()>) -> Result<(), Error> {
         let mut kick = self.kick.take().expect("`run` consumes self");
         // Engine start, not the first frame with parity (#77).
-        warm_up_fec();
+        if let Err(e) = warm_up_fec() {
+            log(format_args!(
+                "FEC warm-up failed, the first FEC frame builds the tables: {e}"
+            ));
+        }
         self.with_monitor(Display::recover).await;
         let advertiser = self.advertise();
         let (tx, mut sessions) = mpsc::channel::<HostSession>(1);

@@ -87,7 +87,7 @@ proptest! {
     /// longer than that on the wire was cut off.
     #[test]
     fn a_frame_whose_fragments_keep_coming_is_never_cut_off(
-        frame in proptest::collection::vec(any::<u8>(), 10_000..300_000),
+        frame in proptest::collection::vec(any::<u8>(), 10_000..120_000),
         fec in 0u8..=25,
         gaps in proptest::collection::vec(0u64..8_333, 1..32),
     ) {

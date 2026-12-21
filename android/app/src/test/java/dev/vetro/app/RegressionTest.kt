@@ -34,8 +34,8 @@ class RegressionTest {
      * #100 (PR #105): whatever the user does (allow, deny, close the dialog, revoke in the settings, restart the app),
      * the app reads an answer as permanent exactly when Android will not show the prompt again, and as granted exactly
      * when it is. Before the fix every "not granted, no rationale" was permanent, so a closed first dialog hid
-     * "Allow local network" for good. The persisted flag follows MainActivity.refreshNet: set while Android shows the
-     * rationale, cleared on a grant, read before it is updated.
+     * "Allow local network" for good. The persisted flag is LocalNetwork.refusedOnRecord, which MainActivity.refreshNet
+     * applies; the answer reads the flag before that refresh, as MainActivity's result callback does.
      */
     @Test fun aLocalNetworkAnswerIsPermanentExactlyWhenAndroidStopsAsking() {
         val rnd = Random(0x100)
@@ -55,7 +55,8 @@ class RegressionTest {
                     assertEquals(trace.toString(), !granted && android.denials >= 2, reply == Reply.Permanent)
                     assertEquals(trace.toString(), granted, reply == Reply.Granted)
                 }
-                if (android.granted) refusedBefore = false else if (android.rationale) refusedBefore = true
+                // MainActivity.refreshNet after each answer and on resume (a revoke in the settings returns to the app).
+                refusedBefore = LocalNetwork.refusedOnRecord(android.granted, android.rationale, refusedBefore)
             }
         }
     }

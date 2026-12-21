@@ -77,6 +77,8 @@ enum Next {
 }
 
 fn run(mut rx: MsgReceiver<InputMessage>, mut cx: Context, rt: &Handle) {
+    // Declared first, so it is dropped last: reverted after the injector is gone.
+    let _mmcss = crate::mmcss();
     // Made with the first batch that has a monitor to go to, so a session without one (--no-vdd)
     // never creates the platform's pointer devices.
     let mut factory = cx.factory.take();

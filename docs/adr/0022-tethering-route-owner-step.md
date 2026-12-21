@@ -1,6 +1,6 @@
 # ADR-0022: The engine reports a stolen default route; the owner fixes it once
 
-Status: Proposed · 2026-12-20 · Amends [ADR-0007](0007-usb-strategy.md) (decision 1, "keeps it from becoming the default route" only; the rest of ADR-0007 stands)
+Status: Accepted · 2026-12-21 (owner chose option 2; proposed 2026-12-20) · Amends [ADR-0007](0007-usb-strategy.md) (decision 1, "keeps it from becoming the default route" only; the rest of ADR-0007 stands)
 
 ## Context
 ADR-0007 decision 1 says the engine detects the USB tethering interface **and keeps it from becoming the default route**. M1-14 (issue #28, PR #113) showed what that takes:

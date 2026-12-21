@@ -10,21 +10,21 @@ Counted over files tracked by git (`.rs .kt .kts .ps1 .sh .js .html .css`; Markd
 
 | Area | Code | Comments | Blank | Tests | Examples | Total |
 |---|---:|---:|---:|---:|---:|---:|
-| android | 1,438 | – | – | 551 | 0 | 1,989 |
-| apps/tray | 963 | 80 | 80 | 672 | 0 | 1,795 |
-| crates/vetro-client | 2,020 | 657 | 230 | 2,431 | 0 | 5,338 |
-| crates/vetro-display | 873 | 147 | 87 | 475 | 733 | 2,315 |
-| crates/vetro-encode | 1,827 | 442 | 157 | 1,110 | 107 | 3,643 |
-| crates/vetro-engine | 2,824 | 560 | 265 | 5,221 | 0 | 8,870 |
-| crates/vetro-input | 585 | 121 | 57 | 468 | 598 | 1,829 |
-| crates/vetro-ipc | 527 | 136 | 58 | 316 | 0 | 1,037 |
-| crates/vetro-protocol | 1,185 | 323 | 152 | 1,237 | 110 | 3,007 |
-| crates/vetro-transport | 1,142 | 246 | 167 | 907 | 225 | 2,687 |
-| tools (scripts) | 1,973 | – | – | 0 | 0 | 1,973 |
-| tools/hil | 2,471 | 181 | 129 | 1,487 | 0 | 4,268 |
-| **All** | **17,828** | **2,893** | **1,382** | **14,875** | **1,773** | **38,751** |
+| android | 1,422 | – | – | 541 | 0 | 1,963 |
+| apps/tray | 960 | 80 | 76 | 666 | 0 | 1,782 |
+| crates/vetro-client | 2,020 | 657 | 226 | 2,420 | 0 | 5,323 |
+| crates/vetro-display | 873 | 147 | 87 | 473 | 732 | 2,312 |
+| crates/vetro-encode | 1,827 | 442 | 152 | 1,104 | 106 | 3,631 |
+| crates/vetro-engine | 2,824 | 560 | 264 | 5,201 | 0 | 8,849 |
+| crates/vetro-input | 585 | 121 | 56 | 466 | 597 | 1,825 |
+| crates/vetro-ipc | 527 | 136 | 58 | 314 | 0 | 1,035 |
+| crates/vetro-protocol | 1,185 | 323 | 150 | 1,230 | 109 | 2,997 |
+| crates/vetro-transport | 1,142 | 246 | 166 | 900 | 224 | 2,678 |
+| tools (scripts) | 1,959 | – | – | 0 | 0 | 1,959 |
+| tools/hil | 2,470 | 181 | 128 | 1,482 | 0 | 4,261 |
+| **All** | **17,794** | **2,893** | **1,363** | **14,797** | **1,768** | **38,615** |
 
-Shares: product code with its comments 57.0 %, tests 38.4 %, examples 4.6 %. Tests are never cut, so half the codebase would be 87 % of everything that is not a test.
+Shares: product code with its comments 57.1 %, tests 38.3 %, examples 4.6 %. Tests are never cut, so half the codebase would be 81 % of everything that is not a test.
 
 ## 2. Dead-code checks and what they found
 
@@ -49,7 +49,7 @@ Shares: product code with its comments 57.0 %, tests 38.4 %, examples 4.6 %. Tes
 |---|---|---:|---|---|---|---|
 | 1 | `crates/vetro-display/examples/vdd_spike.rs`, `Layout::with_vdd_primary`, the example's `[[example]]` and dev-dependency tables | ~753 | R5 is settled (ADR-0021) | It holds its own test (`test = true`: the restore after a killed parent) | High. It is the only tool that measures R10 (`--primary`, DWM rate with the virtual monitor primary). R10 is open and waits for the owner's decision on making the virtual monitor primary; if the answer is yes, `with_vdd_primary` moves into the engine instead. | R10 is closed by the owner's decision |
 | 2 | `crates/vetro-input/examples/inject_probe.rs` and its dev-dependency table | ~604 | M1-10 is done | The measured numbers in ARCHITECTURE §5.4 come from it | Medium. M1-10's device checks are still pending, and the probe is the only way to measure again what Windows delivers after a Windows update. | M1 is tagged and the ARCHITECTURE input numbers are frozen |
-| 3 | `tools/spikes/aoa-probe.ps1` | 108 | M0-7 spike, already recorded in ADR-0016 | The ADR's evidence | Medium. ADR-0016 is still Proposed and M2 starts with an AOA pre-spike that reuses it. | ADR-0016 is accepted or replaced at the M2 pre-spike |
+| 3 | `tools/spikes/aoa-probe.ps1` | 108 | M0-7 spike, already recorded in ADR-0016 | The ADR's evidence | Medium. ADR-0016 is still Proposed and M2 starts with an AOA pre-spike that can reuse it. | ADR-0016 is accepted or replaced at the M2 pre-spike |
 | 4 | Engine test helpers `field`, `scratch`, `unhex` into one `tests/common/mod.rs` | ~30 net | Same bodies in 2–4 files | Every engine test still runs | Low for behaviour, but the files are the ones goals 3 and 4 and #130 add tests to now: a merge conflict for each. | Goals 3 and 4 have landed |
 | 5 | One `Clock` instead of two | ~15 | Same 15 lines in client and engine | Client and engine tests | Low, but the only shared crate is `vetro-protocol`, which is the wire format; a clock does not belong there. Not recommended. | Not planned |
 | | **Total** | **~1,510** | | | | |
@@ -58,16 +58,16 @@ Not candidates, though large: the HIL harness (`tools/hil`, 4,268 lines, the ADR
 
 ## 4. Numbers
 
-| | Lines | Share of all 38,751 | Share of the 23,876 non-test lines |
+| | Lines | Share of all 38,615 | Share of the 23,818 non-test lines |
 |---|---:|---:|---:|
 | Safe to delete now | 0 | 0 % | 0 % |
 | Can go when the events in §3 happen (1–5) | ~1,510 | 3.9 % | 6.3 % |
-| Needed for 50 % | 19,376 | 50 % | 81 % |
+| Needed for 50 % | 19,308 | 50 % | 81 % |
 
 Why it is below 50 %: 38 % of the lines are tests, which are never cut. The rest has no unused item, no unused dependency and about 1 % duplication, and every script and example is called from CI, the HIL, an ADR or a guide. The code is small because each milestone was written against acceptance criteria and reviewed for scope; there is no dead layer to remove. Reaching 50 % would mean removing features the milestones require (for example the tray, the HIL gate, input injection), which is not "without breaking anything".
 
 ## 5. How to measure again
 
-- Lines: `git ls-files` with the extensions above; a Rust file splits at the first `#[cfg(test)]` line followed by `mod`.
+- Lines: `git ls-files` with the extensions above; each file read with `splitlines()` (the total equals `git ls-files ... | xargs cat | wc -l`: 38,615); a Rust file splits at the first `#[cfg(test)]` line followed by `mod`.
 - Unused `pub` items: collect `^\s*pub(\(...\))?\s+(fn|struct|enum|trait|const|static|type)\s+NAME` from non-test code and count `\bNAME\b` in non-test Rust and Kotlin code; a count of 1 is the definition alone.
 - With the tools installed (owner's step, not needed for this audit): `cargo machete`, and `cargo +nightly udeps --workspace --all-targets`.

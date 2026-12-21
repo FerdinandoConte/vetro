@@ -566,6 +566,12 @@ impl Engine {
             Some(TelemetryMessage::ClockSample(s)) => {
                 self.telemetry.record(Record::Clock { session, s });
             }
+            Some(TelemetryMessage::Drops(d)) => {
+                self.telemetry.record(Record::ClientDrops {
+                    session,
+                    dropped: d.dropped,
+                });
+            }
             _ => {}
         }
     }

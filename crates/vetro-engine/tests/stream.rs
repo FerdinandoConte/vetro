@@ -195,18 +195,27 @@ fn field(line: &str, name: &str) -> u64 {
     digits.parse().unwrap()
 }
 
-/// The host frame records, after checking that every line is a whole record (host frames, or
-/// what the client reported); within a session frame ids go up, and capture timestamps (one host
-/// clock) never go down.
+/// The host frame records, after checking that every line is a whole record (host frames, what
+/// the client reported, or the engine's drop count, which opens the file and stays 0 here);
+/// within a session frame ids go up, and capture timestamps (one host clock) never go down.
 fn telemetry(path: &Path) -> Vec<String> {
     let text = std::fs::read_to_string(path).unwrap();
+    assert_eq!(
+        text.lines().next(),
+        Some(r#"{"type":"telemetry_drops","dropped":0}"#)
+    );
     let mut last_id = HashMap::new();
     let mut last_capture = 0;
     let host = |l: &&str| l.starts_with("{\"type\":\"host_frame\",\"session\":");
-    for l in text.lines() {
-        let client = ["client_frame", "clock_sample", "link_feedback"]
-            .iter()
-            .any(|t| l.starts_with(&format!("{{\"type\":\"{t}\",\"session\":")));
+    for l in text.lines().skip(1) {
+        let client = [
+            "client_frame",
+            "clock_sample",
+            "link_feedback",
+            "client_telemetry_drops",
+        ]
+        .iter()
+        .any(|t| l.starts_with(&format!("{{\"type\":\"{t}\",\"session\":")));
         assert!((host(&l) || client) && l.ends_with('}'), "{l}");
         if !host(&l) {
             continue;

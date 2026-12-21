@@ -82,3 +82,26 @@ fn copied_schedule_and_timeout_match_the_engine() {
         }
     }
 }
+
+#[test]
+fn both_drop_counters_round_trip() {
+    use vetro_engine::telemetry::Telemetry;
+    let dir = std::env::temp_dir().join(format!("vetro-hil-drops-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("t.jsonl");
+    let t = Telemetry::to_file(&path).unwrap();
+    t.record(Record::ClientDrops {
+        session: 4,
+        dropped: 17,
+    });
+    t.finish().unwrap();
+    let parsed = parse::telemetry(&std::fs::read_to_string(&path).unwrap());
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(parsed.skipped, 0);
+    assert_eq!(
+        parsed.host_drops,
+        Some(0),
+        "the engine's counter opens the file"
+    );
+    assert_eq!(parsed.client_drops.get(&4), Some(&17));
+}

@@ -1,6 +1,6 @@
 # Vetro M1: external security review packet
 
-Prepared by Vetro contributors. Every excerpt is from `main` at commit `be5418e` (2026-12-21).
+Prepared by Vetro contributors. All excerpts are at `main` commit `a2c2553` (2026-12-21); those from `vetro-engine/src/lib.rs`, `PairUri.kt` and `vetro-client/src/session.rs` were re-cut there, the rest are unchanged since `be5418e`.
 
 ## 1. Your role and the answer format
 
@@ -15,9 +15,9 @@ Answer in this order:
 
 ## 2. The system
 
-- **Processes.** `vetro-engine.exe`: headless host, runs as the logged-in user (unprivileged, per-user install); owns the QUIC port (UDP 47800 on `0.0.0.0`), the mDNS advert and the named pipe. `Vetro.exe`: tray app (Tauri 2), shows the pairing QR and paired devices, talks to the engine over the pipe (line-delimited JSON-RPC). Android app: Kotlin UI plus a Rust library (`vetro-client`) for transport, reassembly, FEC and the hardware decoder.
+- **Processes.** `vetro-engine.exe`: headless host, runs as the logged-in user (unprivileged); owns the QUIC port (UDP 47800 on `0.0.0.0`), the mDNS advert and the named pipe. `Vetro.exe`: tray app (Tauri 2), shows the pairing QR and paired devices, talks to the engine over the pipe (line-delimited JSON-RPC). Android app: Kotlin UI plus a Rust library (`vetro-client`) for transport, reassembly, FEC and the hardware decoder.
 - **Transport.** QUIC (`quinn` 0.11, `rustls` with ring), TLS 1.3 only, ALPN `vetro/1`, mutual TLS with self-signed certificates pinned by SHA-256 (no WebPKI). Video in datagrams (host to client only); control, input and telemetry in streams.
-- **Pairing.** The tray shows `vetro://pair?fp=<host cert SHA-256>&t=<TOKEN-PLACEHOLDER: 32 hex digits>&a=<IPv4>&p=<port>`. The tablet pins `fp`, connects with its own certificate and sends `t` in its first message (`Hello`); the host checks the token and pins the tablet's fingerprint in `paired.json`.
+- **Pairing.** The tray shows `vetro://pair?fp=<host cert SHA-256>&t=<TOKEN-PLACEHOLDER: 32 hex digits>&a=<IPv4,…>&p=<port>`. The tablet pins `fp`, connects with its own certificate and sends `t` in its first message (`Hello`); the host checks the token and pins the tablet's fingerprint in `paired.json`.
 - **Trust boundaries.** (a) LAN attacker: reaches the QUIC handshake and the mDNS responder, does not see the QR. (b) Local process on the PC: other accounts, other logon sessions and Low-integrity processes of the same user must not reach the pipe; same-user Medium-integrity processes are trusted by design. (c) Malicious or stolen tablet: trusted until unpaired in the tray; the host parses everything it sends, and its input drives the PC desktop. Conversely, a malicious host (only if the tablet scanned its QR) feeds the tablet's reassembler.
 
 ## 3. Key decisions (security and robustness only)
@@ -81,11 +81,12 @@ impl State {
     }
 ```
 
-`PairToken`'s `==` is constant time (OR of the byte XORs, `crates/vetro-protocol/src/messages.rs:159-168`); its `Debug` is redacted.
+`PairToken`'s `==` is constant time (`crates/vetro-protocol/src/messages.rs:159-168`); its `Debug` is redacted.
 
-The QR content, `crates/vetro-engine/src/lib.rs:783-797` (shown by the tray, or printed on stdout by `vetro-engine --pair`; never logged), and the tablet's parser, `android/app/src/main/java/dev/vetro/app/PairUri.kt:23-39`. A `vetro://pair` link opened from another app only fills the field; the owner taps Pair.
+The QR content, `crates/vetro-engine/src/lib.rs:790-810` (shown by the tray, or printed on stdout by `vetro-engine --pair`; never logged): `a=` lists up to 4 LAN IPv4 addresses, USB tethering first (`discovery.rs:188-198`). The tablet's parser, `android/app/src/main/java/dev/vetro/app/PairUri.kt:32-48`. A `vetro://pair` link opened from another app only fills the field; the owner taps Pair.
 
 ```rust
+        let ip = ips.join(",");
         let t: String = token.0.iter().map(|b| format!("{b:02x}")).collect();
         Ok(format!("vetro://pair?fp={}&t={t}&a={ip}&p={}", self.fingerprint, addr.port()))
 ```
@@ -102,8 +103,10 @@ The QR content, `crates/vetro-engine/src/lib.rs:783-797` (shown by the tray, or 
             }
             val fp = hex(fields["fp"], 32) ?: return null
             val token = hex(fields["t"], 16) ?: return null
-            // … every address IPv4 (strict) or IPv6 (shape only); port 1..65535
+            // … a= split on ',', every address IPv4 (strict) or IPv6 (shape only); port 1..65535
 ```
+
+The tablet dials one address, `PairUri.dialAddress` (`PairUri.kt:19-20, 56-65`): the first listed one on one of its own IPv4 networks, else the first. The pin, not the address, authenticates the host.
 
 ### 4.2 Session setup: how a device becomes paired
 
@@ -142,9 +145,9 @@ The QR content, `crates/vetro-engine/src/lib.rs:783-797` (shown by the tray, or 
     }
 ```
 
-The whole setup runs under a 5 s timeout. Admission before it, `endpoint.rs:56-57, 283-301`: every client first passes a QUIC Retry; then `MAX_SETUPS = 64` in total, `MAX_SETUPS_PER_IP = 2` (over the limit: `incoming.refuse()`); when 64 are in progress the oldest setup is evicted.
+Setup has a 5 s timeout. Admission, `endpoint.rs:56-57, 283-301`: every client first passes a QUIC Retry; then `MAX_SETUPS = 64` in total, `MAX_SETUPS_PER_IP = 2` (over the limit: `incoming.refuse()`); when 64 are in progress the oldest setup is evicted.
 
-The engine side, `crates/vetro-engine/src/lib.rs:309-321` (setup task: `persist()` then `token_used()` for a new pairing, then hands the session over; a newer session replaces the running one), `412-416` and `434-436` (session loop: `is_paired` at session start and on every unpair wake-up, else close code 2; `Control::unpair` revokes before it wakes the loop), `737-782` (one pairing window at a time; `pairing_lock` serialises opening, closing and the expiry check). Look for: a window that stays open with no owner or UI, and a status that says closed while a token is live.
+The engine side, `crates/vetro-engine/src/lib.rs:307-319` (setup task: `persist()` then `token_used()` for a new pairing, then hands the session over; a newer session replaces the running one), `413-417` and `435-437` (session loop: `is_paired` at session start and on every unpair wake-up, else close code 2; `Control::unpair` revokes before it wakes the loop), `744-789` (one pairing window at a time; `pairing_lock` serialises opening, closing and the expiry check). Look for: a window that stays open with no owner or UI, and a status that says closed while a token is live.
 
 ```rust
     fn start_pairing(self: &Arc<Self>) -> Result<(PairToken, u64), Error> {
@@ -168,7 +171,7 @@ The engine side, `crates/vetro-engine/src/lib.rs:309-321` (setup task: `persist(
     }
 ```
 
-Window ownership. `Control::start_pairing` hands the tray connection a `PairingLease(generation)`; `lib.rs:876-886` closes a window only if it is still the leased one. Each IPC connection holds its last lease in `OwnedWindow`, released on `pairing.stop` and on drop, `crates/vetro-engine/src/ipc.rs:96-116, 139-152`. Look for: one tray closing another tray's (or `--pair`'s) window; a window that survives its tray's crash.
+Window ownership: `Control::start_pairing` gives the tray connection a `PairingLease(generation)`; `lib.rs:889-899` closes a window only if it is still the leased one. Each IPC connection holds its last lease in `OwnedWindow`, released on `pairing.stop` and on drop, `crates/vetro-engine/src/ipc.rs:96-116, 139-152`. Look for: one tray closing another tray's (or `--pair`'s) window; a window that survives its tray's crash.
 
 ```rust
     pub(crate) fn release_pairing(&self, lease: PairingLease) {
@@ -414,7 +417,7 @@ The tracker, `crates/vetro-input/src/track.rs:130-174, 205-233`, refuses (counts
     }
 ```
 
-The engine's input thread, `crates/vetro-engine/src/input.rs:113-136` (one per session, started at `lib.rs:458-471`, after the `is_paired` check of 4.2). The rectangle is re-read only when no contact is down and the pen is out of range; a new target cancels every contact; the thread's end (session end, stream end or error) calls `cancel_all`.
+The engine's input thread, `crates/vetro-engine/src/input.rs:113-136` (one per session, started at `lib.rs:459-472`, after the `is_paired` check of 4.2). The rectangle is re-read only when no contact is down and the pen is out of range; a new target cancels every contact; the thread's end (session end, stream end or error) calls `cancel_all`.
 
 ```rust
             Next::Msg(Ok(Some(InputMessage::Batch(events)))) => {
@@ -445,7 +448,7 @@ Windows backend, `crates/vetro-input/src/win.rs:188-230`: at most `MAX_TOUCHES` 
             },
 ```
 
-Host, `crates/vetro-engine/src/lib.rs:449-451` and `647-659`: `DisplayError::DriverMissing | ModeNotOffered` → code 5, other display errors → 4; the reason goes to the tray only. Client, `crates/vetro-client/src/session.rs:152-162`: only `HostError`, or a non-handshake transport error while already retrying before `Configure`, is retried (5 waits, 0.5–8 s); `HostSetup` ends at once.
+Host, `crates/vetro-engine/src/lib.rs:450-452` and `648-660`: `DisplayError::DriverMissing | ModeNotOffered` → code 5, other display errors → 4; the reason goes to the tray only. Client, `crates/vetro-client/src/session.rs:156-166`: only `HostError`, or a non-handshake transport error while already retrying before `Configure`, is retried (5 waits, 0.5–8 s); `HostSetup` ends at once.
 
 ## 5. Questions
 
@@ -457,13 +460,13 @@ Host, `crates/vetro-engine/src/lib.rs:449-451` and `647-659`: `DisplayError::Dri
 
 ## 6. Known limits (already tracked: do not report)
 
-- **Tray:** no `engine.stop` yet; the QR lists one address. A `vetro-engine --pair` window has no lease: it ends when used, replaced or after 5 minutes.
+- **Tray:** no `engine.stop` yet; the tablet tries only the address `dialAddress` picks. A `vetro-engine --pair` window has no lease: it ends when used, replaced or after 5 minutes.
 - **Setup-slot eviction (ARCHITECTURE R11).** A LAN host with many addresses and enough CPU can keep evicting the tablet's setup; accepted for M1.
 - **Same-user Medium-integrity processes are trusted**; the key in `identity.bin` is not encrypted (profile ACL only). By design (ADR-0008, ARCHITECTURE §8).
 - **Input:** none into elevated windows (UIPI); after a network stall the backlog (at most one stream window, about 30 batches) is injected late, in order; thread priority is not MMCSS yet (#103).
 - **Reassembler (#80):** after a numbering restart, late fragments of the old numbering open slots instead of being ignored.
-- **`PairUri.kt`** checks IPv6 addresses by shape only; the Rust client rejects a bad one, and the host listens on IPv4 only.
-- **mDNS:** `mdns-sd`'s DNS parser is not fuzzed by us (`cargo deny` advisory gate); our fuzzed TXT parser is not shown.
+- **`PairUri.kt`** shape-checks IPv6 only; the Rust client rejects a bad one; the host is IPv4-only.
+- **mDNS:** `mdns-sd`'s DNS parser is not fuzzed by us (`cargo deny` gate).
 - **`paired.json` rename is not write-through**: a power cut can restore the previous list, never a half one.
 - **`FFMPEG_DIR`** is a development DLL search path; the future privileged service must ignore it.
 - USB tethering path (#28); unsigned installer (#29).

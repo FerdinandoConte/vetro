@@ -54,7 +54,9 @@
 //! `6` reconnecting (after a host error the session reconnects by itself with a bounded back-off,
 //! `session::Reconnect`; it reads as streaming again once the host sends `Configure`), `7`
 //! stalled (for 2 s the session was stuck or the decoder put no frame out,
-//! `telemetry::StatsSnapshot::stalled`; it reads as streaming again if frames come).
+//! `telemetry::StatsSnapshot::stalled`; it reads as streaming again if frames come), `8` PC
+//! setup (the host closed with code 5: its virtual display driver is missing or does not offer
+//! this mode; never retried, the owner fixes the PC first).
 //!
 //! `nativeStart` returns 0 for: a non-IP `host`, port 0 or out of range, a fingerprint that is
 //! not 32 bytes, a token that is not null or 16 bytes, a path that is not valid UTF-8, a mode
@@ -99,6 +101,7 @@ const STATE_FAILED: i32 = 4;
 const STATE_HOST_ERROR: i32 = 5;
 const STATE_RECONNECTING: i32 = 6;
 const STATE_STALLED: i32 = 7;
+const STATE_HOST_SETUP: i32 = 8;
 
 /// How long the session thread waits for the close packet to leave.
 const CLOSE_FLUSH: Duration = Duration::from_millis(100);
@@ -431,6 +434,7 @@ fn session_thread(
         Ok(_) => STATE_ENDED,
         Err(Error::NotPaired) => STATE_NOT_PAIRED,
         Err(Error::HostError) => STATE_HOST_ERROR,
+        Err(Error::HostSetup) => STATE_HOST_SETUP,
         Err(_) => STATE_FAILED,
     }
 }

@@ -9,6 +9,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use vetro_display::{Error, Mode, Monitor, Preset, Snapshot, VirtualDisplay};
 
+/// How long a missing driver gets to come back before the session ends with code 5 (#88): the
+/// driver host restarting after a crash (ADR-0021) hides the device for a moment.
+/// shortcut: one second, not measured; lengthen it if a driver-host restart is seen to take longer.
+const DRIVER_RECHECK: Duration = Duration::from_secs(1);
+
 /// The one virtual monitor, shared by the sessions that follow each other.
 #[derive(Clone)]
 pub(crate) struct Display {
@@ -63,7 +68,15 @@ impl Display {
             display: self.clone(),
             holder: state.holder,
         };
-        let created = state.create(mode);
+        let mut created = state.create(mode);
+        if matches!(created, Err(Error::DriverMissing)) {
+            // Under the lock, so no other session or timer changes the monitor meanwhile.
+            log(format_args!(
+                "virtual display driver not found; looking again"
+            ));
+            std::thread::sleep(DRIVER_RECHECK);
+            created = state.create(mode);
+        }
         // `lease` locks when it drops on the error path below.
         drop(state);
         let monitor = created?;
@@ -287,6 +300,8 @@ mod tests {
         now: Arc<Mutex<(Preset, String)>>,
         calls: Arc<Mutex<Vec<String>>>,
         fail: Arc<Mutex<bool>>,
+        /// How many creates find no driver (it restarts), then it is back.
+        missing: Arc<Mutex<u32>>,
         /// How many removals fail.
         stuck: Arc<Mutex<u32>>,
         /// A `create` that fails has turned the monitor on and leaves it on.
@@ -302,6 +317,7 @@ mod tests {
                 now: Arc::new(Mutex::new((Preset::PanelOnly, "off".into()))),
                 calls: Arc::default(),
                 fail: Arc::default(),
+                missing: Arc::default(),
                 stuck: Arc::default(),
                 half: Arc::default(),
                 blind: Arc::default(),
@@ -324,6 +340,13 @@ mod tests {
         }
 
         fn create(&mut self, mode: Mode) -> Result<Monitor, Error> {
+            let mut missing = self.missing.lock().unwrap();
+            if *missing > 0 {
+                *missing -= 1;
+                self.calls.lock().unwrap().push("missing".into());
+                return Err(Error::DriverMissing);
+            }
+            drop(missing);
             if *self.fail.lock().unwrap() {
                 if *self.half.lock().unwrap() {
                     self.set(Preset::Extend, "half way");
@@ -410,6 +433,29 @@ mod tests {
         drop(held);
         eventually(|| fake.calls().len() == 3);
         assert_eq!(fake.calls().last().unwrap(), "remove");
+    }
+
+    #[test]
+    fn a_driver_missing_for_a_moment_is_looked_for_again() {
+        // The driver host restarting after a crash: not a PC to fix, so not code 5 (#88).
+        let (fake, d) = display();
+        *fake.missing.lock().unwrap() = 1;
+        let t = Instant::now();
+        let (_lease, _) = d.acquire(mode(120)).unwrap();
+        assert!(t.elapsed() >= DRIVER_RECHECK, "{:?}", t.elapsed());
+        assert_eq!(fake.calls(), ["missing", "2960x1848@120"]);
+    }
+
+    #[test]
+    fn a_driver_still_missing_after_the_second_look_is_missing() {
+        let (fake, d) = display();
+        *fake.missing.lock().unwrap() = 2;
+        assert_eq!(d.acquire(mode(120)).err(), Some(Error::DriverMissing));
+        assert_eq!(
+            fake.calls(),
+            ["missing", "missing"],
+            "looked for twice, not more"
+        );
     }
 
     #[test]

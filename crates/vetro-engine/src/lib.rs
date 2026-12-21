@@ -47,7 +47,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 use telemetry::{FrameRecord, Record, Telemetry};
 use tokio::sync::{mpsc, watch};
-use vetro_display::{Mode, Monitor, VirtualDisplay};
+use vetro_display::{Error as DisplayError, Mode, Monitor, VirtualDisplay};
 use vetro_encode::backend;
 use vetro_encode::rate::RateController;
 use vetro_ipc::{Device, PairingStarted, Settings, Status};
@@ -447,6 +447,8 @@ impl Engine {
                         Ok(false) => break (End::Closed, close_code::NORMAL, "client said bye".into()),
                         // No encoder opened (e.g. during a GPU reset): reconnecting may succeed.
                         Err(Error::HostError) => break (End::Closed, close_code::HOST_ERROR, "video source did not open".into()),
+                        // The driver is missing or lacks the mode: a retry cannot fix it (#88).
+                        Err(Error::HostSetup) => break (End::Closed, close_code::HOST_SETUP, "virtual monitor not available".into()),
                         Err(e) => break (End::Closed, close_code::PROTOCOL_ERROR, e.to_string()),
                     },
                     Ok(None) => break (End::Closed, close_code::NORMAL, "control stream finished".into()),
@@ -617,6 +619,8 @@ impl Engine {
 
     /// Negotiates the codec, opens the source, answers `Configure` and starts the pump.
     /// `Err(Error::HostError)`: the source did not open (the session closes with code 4).
+    /// `Err(Error::HostSetup)`: the virtual monitor cannot exist until the owner fixes the PC
+    /// (code 5).
     async fn start_stream(&self, s: &mut HostSession, caps: Capabilities) -> Result<Stream, Error> {
         let d = caps
             .display
@@ -646,7 +650,12 @@ impl Engine {
                     .map_err(|e| {
                         log(format_args!("virtual monitor: {e}"));
                         self.shared.publish(|st| st.problem = Some(e.to_string()));
-                        Error::HostError
+                        match e {
+                            DisplayError::DriverMissing | DisplayError::ModeNotOffered { .. } => {
+                                Error::HostSetup
+                            }
+                            _ => Error::HostError,
+                        }
                     })?;
                 (Some(lease), Some(monitor))
             }

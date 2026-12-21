@@ -62,6 +62,9 @@ pub enum Error {
     /// The host closed with code 4: it cannot go on streaming (its encoder kept failing, e.g.
     /// after a GPU reset). Reconnecting may succeed.
     HostError,
+    /// The host closed with code 5: the PC needs fixing first (its virtual display driver is
+    /// missing, or does not offer this tablet's mode). Never retried.
+    HostSetup,
     Transport(vetro_transport::Error),
     Decoder(DecoderError),
     /// The host broke the protocol; the client closes with code 1.
@@ -73,6 +76,7 @@ impl core::fmt::Display for Error {
         match self {
             Self::NotPaired => f.write_str("pairing refused by the host"),
             Self::HostError => f.write_str("the host cannot go on streaming"),
+            Self::HostSetup => f.write_str("the host is not set up to stream to this device"),
             Self::Transport(e) => e.fmt(f),
             Self::Decoder(e) => e.fmt(f),
             Self::Protocol(s) => write!(f, "protocol violation: {s}"),
@@ -87,6 +91,7 @@ impl From<vetro_transport::Error> for Error {
         match e {
             vetro_transport::Error::NotPaired => Self::NotPaired,
             vetro_transport::Error::HostError => Self::HostError,
+            vetro_transport::Error::HostSetup => Self::HostSetup,
             e => Self::Transport(e),
         }
     }
@@ -131,7 +136,8 @@ impl Reconnect {
 /// while waiting too. Once retrying, an attempt that ends before `Configure` with a connection
 /// error (the engine restarting, or an older engine closing with code 1 when its encoder does
 /// not open) counts as one more failure, like a host error; a rejected TLS handshake (unpaired)
-/// does not, and ends it with that error. Gives [`Error::HostError`] once it
+/// does not, and ends it with that error. [`Error::HostSetup`] (code 5) ends it at once, also
+/// during the retries: the PC needs fixing first. Gives [`Error::HostError`] once it
 /// gives up. While waiting and until the next `Configure`, `stats` reads as reconnecting.
 pub async fn run_reconnecting<D: Decoder>(
     client: &Client,

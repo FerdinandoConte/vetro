@@ -11,7 +11,7 @@ class PictureGateTest {
     }
 
     @Test fun everyEndedStateBlanksIt() {
-        for (s in listOf(VetroCore.STATE_ENDED, VetroCore.STATE_NOT_PAIRED, VetroCore.STATE_FAILED, VetroCore.STATE_HOST_ERROR, VetroCore.STATE_STALLED)) {
+        for (s in listOf(VetroCore.STATE_ENDED, VetroCore.STATE_NOT_PAIRED, VetroCore.STATE_FAILED, VetroCore.STATE_HOST_ERROR, VetroCore.STATE_STALLED, VetroCore.STATE_HOST_SETUP)) {
             assertEquals("state $s", false, PictureGate.show(s))
         }
     }

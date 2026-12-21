@@ -1,6 +1,6 @@
 # ADR-0007: USB tethering in M1, AOA in M2, failover in M3, no bonding
 
-Status: Accepted · 2026-11-20
+Status: Accepted · 2026-11-20 · Amendment proposed in [ADR-0022](0022-tethering-route-owner-step.md): the engine reports a stolen default route and the owner fixes it once (decision 1)
 
 ## Context
 Bandwidth is not the problem: a high-quality 120 fps HEVC stream needs 50–150 Mbit/s and even USB 2.0 has several times that. Zero-config is the problem:

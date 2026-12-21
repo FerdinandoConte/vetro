@@ -4,9 +4,8 @@
 //! The listening socket is IPv4-only (section 8, "Listening address"), so only A records are
 //! published: an AAAA record would point the client at an address nothing listens on.
 
-use if_addrs::IfAddr;
 use mdns_sd::{IfKind, ServiceDaemon, ServiceInfo};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::time::Duration;
 use vetro_protocol::discovery::{HostAdvert, SERVICE_TYPE};
 use vetro_protocol::version::PROTOCOL_VERSION;
@@ -15,9 +14,28 @@ use vetro_transport::Fingerprint;
 /// One IPv4 address of one network interface.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Nic {
+    /// What Windows shows as the connection name ("Wi-Fi", "Ethernet 3"); the OS name elsewhere.
     pub name: String,
+    /// The driver's adapter description on Windows ("Remote NDIS based Internet Sharing
+    /// Device"); empty elsewhere.
+    pub description: String,
+    /// The interface index (`-InterfaceIndex` of the PowerShell network cmdlets).
+    pub index: u32,
     pub ip: Ipv4Addr,
     pub up: bool,
+}
+
+/// Driver names of a USB tethering adapter (Android RNDIS, Windows 11's UsbNcm), matched
+/// case-insensitively in the description: the rule of `tools/hil/run-hil.ps1`
+/// (`$TetherDriver`), so the engine and the HIL harness agree on what is "the cable".
+/// shortcut: a tablet whose tethering driver is named otherwise counts as an ordinary network
+/// (works, not preferred); add its name here when seen.
+const TETHER_DRIVERS: &[&str] = &["remote ndis", "rndis", "usbncm"];
+
+/// Whether `n` is a USB tethering adapter (ARCHITECTURE section 9).
+pub fn is_tether(n: &Nic) -> bool {
+    let d = n.description.to_ascii_lowercase();
+    TETHER_DRIVERS.iter().any(|s| d.contains(s))
 }
 
 /// Name fragments of adapters a tablet cannot be on: hypervisor and container switches, VPN and
@@ -48,49 +66,102 @@ const VIRTUAL_NAMES: &[&str] = &[
 ];
 const VIRTUAL_PREFIXES: &[&str] = &["veth", "br-", "virbr", "tun", "tap", "utun"];
 
-/// The addresses a tablet on the LAN could dial: IPv4, interface up, not loopback, not
-/// link-local (169.254/16, no DHCP answer) and not a virtual adapter. Private ranges
-/// (RFC 1918) come first, each group in the system's order.
+/// Whether a tablet could dial `n`: interface up, not loopback, not link-local (169.254/16, no
+/// DHCP answer) and not a virtual adapter.
+fn reachable(n: &Nic) -> bool {
+    let name = n.name.to_ascii_lowercase();
+    let virt = name == "lo"
+        || VIRTUAL_NAMES.iter().any(|s| name.contains(s))
+        || VIRTUAL_PREFIXES.iter().any(|s| name.starts_with(s));
+    n.up && !virt
+        && !n.ip.is_loopback()
+        && !n.ip.is_link_local()
+        && !n.ip.is_unspecified()
+        && !n.ip.is_multicast()
+        && !n.ip.is_broadcast()
+}
+
+/// The addresses a tablet could dial ([`reachable`]), without duplicates. USB tethering comes
+/// first (the cable is preferred when present, section 9), then private ranges (RFC 1918),
+/// each group in the system's order.
 pub fn suitable(nics: &[Nic]) -> Vec<Ipv4Addr> {
-    let mut out: Vec<Ipv4Addr> = Vec::new();
-    for n in nics {
-        let name = n.name.to_ascii_lowercase();
-        let virt = name == "lo"
-            || VIRTUAL_NAMES.iter().any(|s| name.contains(s))
-            || VIRTUAL_PREFIXES.iter().any(|s| name.starts_with(s));
-        let ok = n.up
-            && !virt
-            && !n.ip.is_loopback()
-            && !n.ip.is_link_local()
-            && !n.ip.is_unspecified()
-            && !n.ip.is_multicast()
-            && !n.ip.is_broadcast();
-        if ok && !out.contains(&n.ip) {
-            out.push(n.ip);
+    let mut out: Vec<(Ipv4Addr, bool)> = Vec::new();
+    for n in nics.iter().filter(|n| reachable(n)) {
+        if !out.iter().any(|(ip, _)| *ip == n.ip) {
+            out.push((n.ip, is_tether(n)));
         }
     }
-    out.sort_by_key(|ip| !ip.is_private()); // stable
-    out
+    out.sort_by_key(|(ip, tether)| (!tether, !ip.is_private())); // stable
+    out.into_iter().map(|(ip, _)| ip).collect()
+}
+
+/// The tethering adapter that carries this PC's default route (`default_ip` is the source
+/// address Windows picks for the internet, [`default_route_ip`]), when another network could
+/// carry it instead: then the PC's internet traffic goes through the tablet, over the cable the
+/// stream uses (section 17, R3). `None` when the tablet is the only network: that is the
+/// owner's choice.
+pub fn route_thief(nics: &[Nic], default_ip: Option<Ipv4Addr>) -> Option<&Nic> {
+    let ip = default_ip?;
+    let thief = nics
+        .iter()
+        .find(|n| n.ip == ip && is_tether(n) && reachable(n))?;
+    let other = nics.iter().any(|n| reachable(n) && !is_tether(n));
+    other.then_some(thief)
 }
 
 /// The machine's interfaces now (IPv4 only).
-pub fn interfaces() -> std::io::Result<Vec<Nic>> {
-    Ok(if_addrs::get_if_addrs()?
-        .into_iter()
-        .filter_map(|i| match i.addr {
-            IfAddr::V4(ref a) => Some(Nic {
+pub fn interfaces() -> Vec<Nic> {
+    let mut out = Vec::new();
+    for i in netdev::get_interfaces() {
+        let name = i.friendly_name.clone().unwrap_or_else(|| i.name.clone());
+        for net in &i.ipv4 {
+            out.push(Nic {
+                name: name.clone(),
+                description: i.description.clone().unwrap_or_default(),
+                index: i.index,
+                ip: net.addr(),
                 up: i.is_oper_up(),
-                ip: a.ip,
-                name: i.name,
-            }),
-            IfAddr::V6(_) => None,
-        })
-        .collect())
+            });
+        }
+    }
+    out
 }
 
 /// [`suitable`] over the machine's interfaces now.
 pub fn lan_ipv4s() -> Vec<Ipv4Addr> {
-    interfaces().map(|n| suitable(&n)).unwrap_or_default()
+    suitable(&interfaces())
+}
+
+/// The source address of this PC's default IPv4 route now: a UDP socket "connected" to a
+/// documentation address (no packet is sent) is given the address the routing table picks.
+/// `None` without a default route.
+pub fn default_route_ip() -> Option<Ipv4Addr> {
+    let s = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    s.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
+    match s.local_addr().ok()?.ip() {
+        IpAddr::V4(ip) if !ip.is_unspecified() => Some(ip),
+        _ => None,
+    }
+}
+
+/// One log line per USB tethering adapter now, and a warning when it carries the default
+/// route (R3) with the one-time administrator fix of `docs/it/GUIDA.md`. Cold path.
+pub fn tether_report() -> Vec<String> {
+    let nics = interfaces();
+    let mut out: Vec<String> = nics
+        .iter()
+        .filter(|n| is_tether(n) && reachable(n))
+        .map(|n| format!("USB tethering on {} ({}, {})", n.name, n.description, n.ip))
+        .collect();
+    if let Some(n) = route_thief(&nics, default_route_ip()) {
+        out.push(format!(
+            "USB tethering on {} carries this PC's default route, so its internet goes through \
+             the tablet; one-time fix in an administrator PowerShell (docs/it/GUIDA.md, \
+             \"Tethering USB\"): Set-NetIPInterface -InterfaceIndex {} -InterfaceMetric 500",
+            n.name, n.index
+        ));
+    }
+    out
 }
 
 /// The addresses to advertise, and the first of them goes into the pairing URI, for a socket
@@ -105,15 +176,24 @@ pub fn dial_addrs(bound: SocketAddr, lan: &[Ipv4Addr]) -> Vec<Ipv4Addr> {
     }
 }
 
-/// The address for the pairing URI's `a=`: the bound address when the owner chose one with
-/// `--bind` (even loopback, for a test client on the same machine); for the IPv4 wildcard
-/// `0.0.0.0` the first of `lan`; `None` when there is none. `[::]` gets `None` too: on Windows
-/// an IPv6 socket is v6-only, so no IPv4 address would reach it.
-pub fn pair_ip(bound: SocketAddr, lan: &[Ipv4Addr]) -> Option<IpAddr> {
+/// At most this many addresses go into the pairing URI, so the QR stays easy to scan.
+const PAIR_ADDRS: usize = 4;
+
+/// The addresses for the pairing URI's `a=`, best first: the bound address when the owner
+/// chose one with `--bind` (even loopback, for a test client on the same machine); for the
+/// IPv4 wildcard `0.0.0.0` the first [`PAIR_ADDRS`] of `lan` (tethering first, [`suitable`]),
+/// of which the tablet dials the first one on one of its own networks; empty when there is
+/// none. `[::]` gets none too: on Windows an IPv6 socket is v6-only, so no IPv4 address would
+/// reach it.
+pub fn pair_ips(bound: SocketAddr, lan: &[Ipv4Addr]) -> Vec<String> {
     match bound.ip() {
-        IpAddr::V4(Ipv4Addr::UNSPECIFIED) => lan.first().map(|ip| IpAddr::V4(*ip)),
-        IpAddr::V6(ip) if ip.is_unspecified() => None,
-        ip => Some(ip),
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED) => lan
+            .iter()
+            .take(PAIR_ADDRS)
+            .map(ToString::to_string)
+            .collect(),
+        IpAddr::V6(ip) if ip.is_unspecified() => Vec::new(),
+        ip => vec![ip.to_string()],
     }
 }
 
@@ -209,9 +289,102 @@ mod tests {
     fn nic(name: &str, ip: &str, up: bool) -> Nic {
         Nic {
             name: name.into(),
+            description: String::new(),
+            index: 9,
             ip: ip.parse().unwrap(),
             up,
         }
+    }
+
+    /// A USB tethering adapter as Windows names it: "Ethernet N", driver in the description.
+    fn tether(description: &str, ip: &str, index: u32) -> Nic {
+        Nic {
+            name: format!("Ethernet {index}"),
+            description: description.into(),
+            index,
+            ip: ip.parse().unwrap(),
+            up: true,
+        }
+    }
+
+    const RNDIS: &str = "Remote NDIS based Internet Sharing Device";
+
+    #[test]
+    fn tethering_is_recognised_by_driver_as_run_hil_does() {
+        // The same names as tools/hil/run-hil.ps1 -SelfTest ($TetherDriver).
+        for d in [
+            RNDIS,
+            "SAMSUNG Mobile USB Remote NDIS Network Device",
+            "UsbNcm Host Device",
+            "remote ndis compatible device",
+        ] {
+            assert!(is_tether(&tether(d, "192.168.42.10", 21)), "{d}");
+        }
+        for d in [
+            "Intel(R) Wi-Fi 6E AX211 160MHz",
+            "Realtek USB GbE Family Controller", // a USB Ethernet dongle is no tablet
+            "Hyper-V Virtual Ethernet Adapter",
+            "",
+        ] {
+            assert!(!is_tether(&tether(d, "192.168.42.10", 21)), "{d}");
+        }
+    }
+
+    #[test]
+    fn tethering_comes_first() {
+        let nics = [
+            nic("Wi-Fi", "192.168.1.20", true),
+            nic("Ethernet 3", "100.64.0.9", true),
+            tether(RNDIS, "10.42.0.7", 21), // Android 11+ picks a random private subnet
+            tether("UsbNcm Host Device", "169.254.3.4", 22), // on, no DHCP answer yet
+        ];
+        let ips: Vec<String> = suitable(&nics).iter().map(ToString::to_string).collect();
+        assert_eq!(ips, ["10.42.0.7", "192.168.1.20", "100.64.0.9"]);
+    }
+
+    #[test]
+    fn tethering_that_holds_the_default_route_is_reported() {
+        let wifi = nic("Wi-Fi", "192.168.1.20", true);
+        let usb = tether(RNDIS, "192.168.42.10", 21);
+        let ip = |s: &str| Some(s.parse().unwrap());
+        let both = [wifi.clone(), usb.clone()];
+        assert_eq!(route_thief(&both, ip("192.168.42.10")), Some(&usb));
+        assert_eq!(
+            route_thief(&both, ip("192.168.1.20")),
+            None,
+            "Wi-Fi keeps it"
+        );
+        assert_eq!(route_thief(&both, None), None, "no default route at all");
+        // The tablet is this PC's only network: its route is the owner's choice, not R3.
+        assert_eq!(
+            route_thief(std::slice::from_ref(&usb), ip("192.168.42.10")),
+            None
+        );
+        let down = Nic { up: false, ..usb };
+        assert_eq!(route_thief(&[wifi, down], ip("192.168.42.10")), None);
+    }
+
+    #[test]
+    fn pair_uri_lists_the_bind_or_the_lan_addresses_tethering_first() {
+        let lan: Vec<Ipv4Addr> = [
+            "10.42.0.7",
+            "192.168.1.20",
+            "10.0.0.5",
+            "10.0.0.6",
+            "10.0.0.8",
+        ]
+        .iter()
+        .map(|s| s.parse().unwrap())
+        .collect();
+        let at = |s: &str, lan: &[Ipv4Addr]| pair_ips(s.parse().unwrap(), lan).join(",");
+        assert_eq!(
+            at("0.0.0.0:47800", &lan),
+            "10.42.0.7,192.168.1.20,10.0.0.5,10.0.0.6"
+        );
+        assert_eq!(at("192.168.1.20:47800", &lan), "192.168.1.20");
+        assert_eq!(at("127.0.0.1:1", &lan), "127.0.0.1");
+        assert_eq!(at("[::]:47800", &lan), "", "v6-only socket on Windows");
+        assert_eq!(at("0.0.0.0:47800", &[]), "", "no interface: refuse");
     }
 
     #[test]
@@ -238,11 +411,7 @@ mod tests {
             nic("Ethernet 3", "100.64.0.9", true), // CGNAT range, still a real adapter
             nic("Wi-Fi", "192.168.1.20", true),
             nic("Wi-Fi", "192.168.1.20", true),
-            nic(
-                "Remote NDIS based Internet Sharing Device",
-                "192.168.42.129",
-                true,
-            ),
+            nic("Ethernet 4", "192.168.42.129", true), // tethering by name only: no driver given
             nic("Local Area Connection", "10.0.0.5", true), // starts with "lo", is not "lo"
         ];
         let ips: Vec<String> = suitable(&nics).iter().map(ToString::to_string).collect();
@@ -262,20 +431,6 @@ mod tests {
         assert!(at("172.16.0.9:47800").is_empty()); // not an interface address we know
         assert!(at("[::]:47800").is_empty());
         assert!(dial_addrs("0.0.0.0:1".parse().unwrap(), &[]).is_empty());
-    }
-
-    #[test]
-    fn pair_uri_address_is_the_bind_or_the_first_lan_address() {
-        let lan: Vec<Ipv4Addr> = vec!["192.168.1.20".parse().unwrap(), "10.0.0.5".parse().unwrap()];
-        let at = |s: &str, lan: &[Ipv4Addr]| pair_ip(s.parse().unwrap(), lan);
-        assert_eq!(
-            at("0.0.0.0:47800", &lan),
-            Some("192.168.1.20".parse().unwrap())
-        );
-        assert_eq!(at("[::]:47800", &lan), None, "v6-only socket on Windows");
-        assert_eq!(at("10.0.0.5:1", &lan), Some("10.0.0.5".parse().unwrap()));
-        assert_eq!(at("127.0.0.1:1", &lan), Some("127.0.0.1".parse().unwrap()));
-        assert_eq!(at("0.0.0.0:47800", &[]), None, "no interface: refuse");
     }
 
     #[test]

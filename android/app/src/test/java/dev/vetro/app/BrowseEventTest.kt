@@ -40,17 +40,36 @@ class BrowseEventTest {
     @Test fun refreshMatchesOnlyAStoredPin() {
         val fp = PairUri.hex(fpHex, 32)!!
         val other = PairedHost(ByteArray(32) { 9 }, "10.0.0.2", 47800)
-        assertNull(parseFound().refresh(listOf(other)))
-        assertNull(parseFound().refresh(emptyList()))
+        assertNull(parseFound().refresh(listOf(other), emptyList()))
+        assertNull(parseFound().refresh(emptyList(), emptyList()))
 
         // Seen at a new address: the stored pin with the advertised address and port.
         val moved = PairedHost(fp, "192.168.0.50", 47801)
-        val r = parseFound().refresh(listOf(other, moved))!!
+        val r = parseFound().refresh(listOf(other, moved), emptyList())!!
         assertEquals(PairedHost(fp, "10.0.0.2", 47800), r)
         assertSame("the pin is the stored array, not the advertised one", moved.fingerprint, r.fingerprint)
 
         // Still advertised at the stored address: kept, so nothing to save.
         val same = PairedHost(fp, "192.168.1.9", 47800)
-        assertEquals(same, parseFound().refresh(listOf(same)))
+        assertEquals(same, parseFound().refresh(listOf(same), emptyList()))
+    }
+
+    @Test fun refreshKeepsTheStoredAddressOnlyOnOneOfTheTabletsNetworks() {
+        val fp = PairUri.hex(fpHex, 32)!!
+        val f = parseFound() // advertised at 10.0.0.2 and 192.168.1.9
+        val wifi = "192.168.1.33" to 24
+        val usb = "10.0.0.1" to 24
+        val atWifi = PairedHost(fp, "192.168.1.9", 47800)
+        val atUsb = PairedHost(fp, "10.0.0.2", 47800)
+        assertEquals("stored and on-link: kept", atWifi, f.refresh(listOf(atWifi), listOf(wifi, usb)))
+        assertEquals("stored and on-link: kept", atUsb, f.refresh(listOf(atUsb), listOf(wifi, usb)))
+        // Cable unplugged, its address still advertised (stale record): Wi-Fi, not the dead link.
+        assertEquals(atWifi, f.refresh(listOf(atUsb), listOf(wifi)))
+        // Stored at an old tethering subnet (Android randomises it): the advertised on-link address.
+        val oldUsb = PairedHost(fp, "172.20.5.9", 47800)
+        assertEquals(atWifi, f.refresh(listOf(oldUsb), listOf(wifi)))
+        // Nothing advertised is on-link (routed LAN): the stored address while advertised, as before.
+        assertEquals(atUsb, f.refresh(listOf(atUsb), listOf("172.16.0.2" to 24)))
+        assertEquals(atUsb, f.refresh(listOf(oldUsb), emptyList()))
     }
 }

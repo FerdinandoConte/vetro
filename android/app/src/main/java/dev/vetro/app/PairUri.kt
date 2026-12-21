@@ -10,6 +10,15 @@ class PairUri(
     // The token must not leak through a log line that prints the object.
     override fun toString() = "PairUri(addresses=$addresses, port=$port)"
 
+    /**
+     * The address to dial: the first of [addresses] on one of the tablet's own IPv4 networks
+     * ([local]: address and prefix length of each). The engine lists USB tethering first, so the
+     * cable wins when it is on, and a PC network the tablet is not on (a phone tethered to the PC)
+     * is skipped. With no match (a routed LAN) the first address.
+     */
+    fun dialAddress(local: List<Pair<String, Int>>): String =
+        addresses.firstOrNull { onLink(it, local) } ?: addresses.first()
+
     companion object {
         private const val PREFIX = "vetro://pair?"
         private val FIELDS = setOf("fp", "t", "a", "p")
@@ -39,6 +48,21 @@ class PairUri(
         }
 
         private fun isIp(s: String) = IPV4.matches(s) || (s.count { it == ':' } >= 2 && IPV6.matches(s))
+
+        private fun v4(s: String): Long? =
+            if (IPV4.matches(s)) s.split('.').fold(0L) { n, o -> n * 256 + o.toInt() } else null
+
+        /** Whether [a] is in one of the tablet's IPv4 networks [local] (address, prefix length). */
+        fun onLink(a: String, local: List<Pair<String, Int>>) = local.any { (l, p) -> sameNet(a, l, p) }
+
+        /** Whether IPv4 [a] is in the network of [local]/[prefix]; IPv6 never is. */
+        private fun sameNet(a: String, local: String, prefix: Int): Boolean {
+            val x = v4(a) ?: return false
+            val y = v4(local) ?: return false
+            if (prefix !in 0..32) return false
+            val shift = 32 - prefix
+            return x shr shift == y shr shift
+        }
 
         /** [s] as exactly [len] bytes of hex (either case), else null. */
         fun hex(s: String?, len: Int): ByteArray? {

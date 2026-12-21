@@ -20,6 +20,8 @@ pub mod datagram;
 pub mod discovery;
 mod error;
 mod fragment;
+#[cfg(any(test, kani))]
+mod invariants;
 pub mod messages;
 mod reassembly;
 pub mod version;

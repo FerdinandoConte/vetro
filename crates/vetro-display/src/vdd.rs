@@ -967,11 +967,14 @@ impl VirtualDisplay for Vdd {
 }
 
 #[cfg(test)]
+mod invariants;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    const VDD: u32 = 100;
-    const M60: Mode = Mode {
+    pub(super) const VDD: u32 = 100;
+    pub(super) const M60: Mode = Mode {
         width: 2960,
         height: 1848,
         refresh_hz: 60,
@@ -980,7 +983,7 @@ mod tests {
     /// `(target id, source id, x, y, width, height)`; paths with the same source id share its
     /// mode, as Windows returns a duplicated screen. Target modes come first, so every index
     /// moves when a path goes.
-    fn layout(monitors: &[(u32, u32, i32, i32, u32, u32)]) -> Layout {
+    pub(super) fn layout(monitors: &[(u32, u32, i32, i32, u32, u32)]) -> Layout {
         let mut l = Layout {
             paths: Vec::new(),
             modes: Vec::new(),
@@ -1020,7 +1023,7 @@ mod tests {
     }
 
     /// Back to the tuples, checking that every index points at its own monitor's mode.
-    fn monitors(l: &Layout) -> Vec<(u32, u32, i32, i32, u32, u32)> {
+    pub(super) fn monitors(l: &Layout) -> Vec<(u32, u32, i32, i32, u32, u32)> {
         l.paths
             .iter()
             .map(|p| {
@@ -1042,7 +1045,7 @@ mod tests {
             .collect()
     }
 
-    fn vdd(p: &DISPLAYCONFIG_PATH_INFO) -> bool {
+    pub(super) fn vdd(p: &DISPLAYCONFIG_PATH_INFO) -> bool {
         p.targetInfo.id == VDD
     }
 

@@ -19,6 +19,8 @@ mod cc;
 mod channel;
 mod endpoint;
 mod identity;
+#[cfg(test)]
+mod invariants;
 mod pairing;
 mod verify;
 

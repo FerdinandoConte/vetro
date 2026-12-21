@@ -16,3 +16,7 @@ serde = { version = "1.0.229", default-features = false, features = ["derive", "
 [dev-dependencies]
 proptest = { version = "1.11.0", default-features = false, features = ["std"] }
 proptest-derive = "0.8.0"
+
+[lints.rust]
+# `cargo kani` sets cfg(kani) for the proofs in `invariants` (docs/quality/invariants.md).
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

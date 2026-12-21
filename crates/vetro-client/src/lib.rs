@@ -28,6 +28,8 @@ mod decoder;
 pub mod discovery;
 mod feedback;
 pub mod input;
+#[cfg(test)]
+mod invariants;
 pub mod overlay;
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 mod release;

@@ -1,8 +1,9 @@
 //! From parsed files to the numbers of the summary: per-stage percentiles (ARCHITECTURE section
-//! 4), clock alignment, the extra measurements M1-11 owes, and the performance gate (ADR-0012).
+//! 4), clock alignment, the extra measurements M1-11 owes, the performance gate and the
+//! five-run baseline (ADR-0012, amended by ADR-0018).
 
-use crate::parse::{Bench, ClockSample, Guard, HostFrame, Telemetry};
-use serde_json::{Value, json};
+use crate::parse::{Bench, ClockSample, Guard, HostFrame, Setup, Telemetry};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
 /// Nearest-rank percentiles (the method of `bench/m0-baseline.md`), in the input's unit.
@@ -89,9 +90,9 @@ const CLIENT_WINDOW: usize = 8;
 /// A drift is fitted only over at least this span.
 const MIN_FIT_SPAN_US: u64 = 5_000_000;
 
-/// The offline clock alignment of one session: a line through the low-RTT samples, so drift is
-/// corrected. Its own error is at most `min_rtt_us / 2` (path asymmetry, as for any NTP-style
-/// estimate).
+/// The offline clock alignment of one session: a line through the low-RTT samples (RTT at most
+/// 2 × min RTT + 50 µs), so drift is corrected. Each kept sample is off by at most its RTT / 2,
+/// so the fit is within min RTT + 25 µs in the worst case (ADR-0018 point 4).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClockFit {
     offset0_us: f64,
@@ -157,6 +158,8 @@ pub fn fit_clock(samples: &[ClockSample]) -> Option<ClockFit> {
 pub struct ClockSummary {
     pub samples: usize,
     pub min_rtt_us: u64,
+    /// The largest per-session min RTT: R of ADR-0018's clock-aligned floor.
+    pub max_min_rtt_us: u64,
     /// Of the session with the most samples.
     pub drift_ppm: Option<f64>,
     pub live_error_us: Option<Pct>,
@@ -195,6 +198,13 @@ pub struct Analysis {
     pub client_frames: usize,
     /// Host frames with a client record.
     pub matched: usize,
+    /// Host frames, and those with a client record, captured after the warm-up: what the
+    /// stages can hold (ADR-0018 completeness).
+    pub measured_host: usize,
+    pub measured_matched: usize,
+    /// Host frames per second after the warm-up.
+    pub fps: Option<f64>,
+    pub drops: Drops,
     pub skipped_lines: usize,
     pub seconds: f64,
     pub clock: Option<ClockSummary>,
@@ -204,6 +214,20 @@ pub struct Analysis {
     pub keyframes: Keyframes,
     pub rate: Option<Rate>,
     pub silence: Silence,
+}
+
+/// Telemetry records the engine and the client could not queue (ADR-0018). `None`: no counter
+/// in the file (the engine, or the client of some session, is older than ADR-0018).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Drops {
+    pub host: Option<u64>,
+    pub client: Option<u64>,
+}
+
+impl Drops {
+    pub fn total(&self) -> Option<u64> {
+        Some(self.host? + self.client?)
+    }
 }
 
 fn ms(from_us: f64, to_us: f64) -> f64 {
@@ -231,6 +255,7 @@ pub fn analyze(t: &Telemetry, warmup_us: u64) -> Analysis {
     let mut v: [Vec<f64>; 8] = Default::default();
     let (mut t_key, mut t_other) = (Vec::new(), Vec::new());
     let (mut matched, mut seconds, mut measured_seconds) = (0, 0.0, 0.0);
+    let (mut measured_host, mut measured_matched) = (0, 0);
     let (mut keyframes, mut changes) = (0, 0);
     let (mut key_bytes, mut other_bytes) = (Vec::new(), Vec::new());
     for (session, frames) in &sessions {
@@ -258,7 +283,9 @@ pub fn analyze(t: &Telemetry, warmup_us: u64) -> Analysis {
             v[0].push(ms(us(h.capture_us), us(h.encode_start_us)));
             v[1].push(ms(us(h.encode_start_us), us(h.encode_end_us)));
             v[2].push(ms(us(h.encode_end_us), us(h.send_us)));
+            measured_host += 1;
             let Some(c) = c else { continue };
+            measured_matched += 1;
             v[4].push(ms(us(c.received_us), us(c.decode_in_us)));
             if c.decode_out_us > 0 {
                 v[5].push(ms(us(c.decode_in_us), us(c.decode_out_us)));
@@ -313,6 +340,17 @@ pub fn analyze(t: &Telemetry, warmup_us: u64) -> Analysis {
         host_frames: t.host.len(),
         client_frames: t.client.len(),
         matched,
+        measured_host,
+        measured_matched,
+        fps: (measured_seconds > 0.0).then(|| measured_host as f64 / measured_seconds),
+        drops: Drops {
+            host: t.host_drops,
+            // Every session that sent frames must have its client's count.
+            client: sessions
+                .keys()
+                .map(|s| t.client_drops.get(s).copied())
+                .sum(),
+        },
         skipped_lines: t.skipped,
         seconds,
         clock: clock_summary(&fits),
@@ -484,7 +522,7 @@ pub fn scripted(t: &Telemetry, warmup_us: u64) -> Scripted {
             client: t.client.clone(),
             clock: t.clock.clone(),
             link: Vec::new(),
-            skipped: 0,
+            ..Telemetry::default()
         };
         Phase {
             seconds: secs[p],
@@ -511,6 +549,7 @@ fn clock_summary(fits: &BTreeMap<u32, ClockFit>) -> Option<ClockSummary> {
     Some(ClockSummary {
         samples: fits.values().map(|f| f.samples).sum(),
         min_rtt_us: fits.values().map(|f| f.min_rtt_us).min()?,
+        max_min_rtt_us: fits.values().map(|f| f.min_rtt_us).max()?,
         drift_ppm: main.drift_ppm,
         live_error_us: percentiles(&mut errors),
     })
@@ -602,115 +641,510 @@ pub fn valid(guards: &[Guard]) -> bool {
     !guards.is_empty() && guards.iter().all(|g| g.policy.bench_ok)
 }
 
-/// ADR-0012 / ARCHITECTURE section 4: a p99 that worsens by more than 10 % or by more than 1 ms
-/// fails (either one is enough).
-pub fn regressed(base_p99: f64, run_p99: f64) -> bool {
-    // 1 ns of slack, so float rounding never turns "exactly at the limit" into a failure.
-    const EPS: f64 = 1e-6;
-    let d = run_p99 - base_p99;
-    d > 1.0 + EPS || d > 0.10 * base_p99 + EPS
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Verdict {
-    Pass,
-    Fail,
-    /// Not valid (idle/AC/CPU): never gates.
-    Noisy,
-    /// No stage has a measured baseline yet: nothing to gate.
-    NoBaseline,
-    /// Another pattern than [`GATED_PATTERN`]: not comparable with the baseline.
-    OtherPattern,
-}
-
 /// The baseline is measured, and the gate applied, on this pattern only (still phases change
 /// what the stages hold).
 pub const GATED_PATTERN: &str = "gpu-bars";
 
-/// `verdict` for a run of `pattern`: a pass or a failure of another pattern is not gated.
-pub fn for_pattern(verdict: Verdict, pattern: &str) -> Verdict {
-    match verdict {
-        Verdict::Pass | Verdict::Fail if pattern != GATED_PATTERN => Verdict::OtherPattern,
-        v => v,
+/// ADR-0018 check B floor F for the host-only and client-only stages (ms). Provisional until
+/// the first baseline (ADR-0018 Decision).
+pub const FLOOR_MS: f64 = 0.25;
+/// Clock-aligned stages: F = max(this, R_base + R_run + [`CLOCK_TERM_US`]) in ms.
+pub const CLOCK_FLOOR_MS: f64 = 1.0;
+/// Each session's offset error is at most its min RTT + 25 µs, so two runs differ by up to
+/// R_base + R_run + 50 µs with no change at all (ADR-0018 point 4).
+pub const CLOCK_TERM_US: u64 = 50;
+/// Completeness ratio (provisional, ADR-0018 Decision).
+pub const COMPLETE: f64 = 0.98;
+/// Runs a baseline is made of, back to back on one commit.
+pub const BASELINE_RUNS: usize = 5;
+/// M1 gates Wi-Fi only until M1-14 lands the USB network profile; USB runs are reported.
+pub const USB_GATES: bool = false;
+
+/// ADR-0012's glass-to-glass SLOs, applied to `total` (check A): (p50, p99) caps in ms.
+pub fn slo_cap_ms(t: Transport) -> (f64, f64) {
+    match t {
+        Transport::Usb => (20.0, 40.0),
+        Transport::Wifi => (30.0, 80.0),
     }
 }
 
+/// Stages that put client times on the host clock (their floor includes the clock error).
+fn clock_aligned(stage: &str) -> bool {
+    matches!(stage, "transport" | "total")
+}
+
+/// Stages whose every value comes from the host frame record alone.
+fn host_only(stage: &str) -> bool {
+    matches!(stage, "capture" | "encode" | "send")
+}
+
+/// One stage of a baseline: the medians over its five runs, the smallest n and the spread S
+/// (max − min) of the five p99s. ms.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BaseStage {
+    pub n: usize,
+    pub p50: f64,
+    pub p95: f64,
+    pub p99: f64,
+    pub p99_spread: f64,
+}
+
+/// One of a baseline's runs, with its conditions (ADR-0018 Baseline, per run).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BaseRun {
+    pub date: String,
+    pub commit: String,
+    pub seconds: f64,
+    pub fps: f64,
+    pub max_min_rtt_us: u64,
+    pub guards: Vec<Guard>,
+    pub setup: Setup,
+}
+
+/// The baseline of one transport.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TransportBaseline {
+    pub commit: String,
+    /// Median host frame rate of the runs.
+    pub fps: f64,
+    /// R_base: the largest per-session min RTT over the runs (µs).
+    pub r_base_us: u64,
+    /// `null`: missing in some run, never gated.
+    pub stages: BTreeMap<String, Option<BaseStage>>,
+    pub runs: Vec<BaseRun>,
+}
+
+impl TransportBaseline {
+    pub fn stage(&self, name: &str) -> Option<BaseStage> {
+        self.stages.get(name).copied().flatten()
+    }
+
+    /// The setup the runs shared (the writer refuses runs whose keys differ).
+    pub fn setup(&self) -> Setup {
+        self.runs
+            .first()
+            .map(|r| r.setup.clone())
+            .unwrap_or_default()
+    }
+}
+
+/// `bench/baseline.json`, schema 2 (ADR-0018). Schema 1 is refused, never migrated.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BaselineFile {
+    pub schema: u32,
+    pub about: String,
+    pub usb: Option<TransportBaseline>,
+    pub wifi: Option<TransportBaseline>,
+}
+
+pub const BASELINE_SCHEMA: u32 = 2;
+
+impl BaselineFile {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let text = text.trim_start_matches('\u{feff}');
+        let schema =
+            serde_json::from_str::<serde_json::Value>(text).map_err(|e| e.to_string())?["schema"]
+                .as_u64();
+        if schema != Some(u64::from(BASELINE_SCHEMA)) {
+            return Err(format!(
+                "schema {BASELINE_SCHEMA} expected (schema 1 is replaced, never migrated)"
+            ));
+        }
+        serde_json::from_str(text).map_err(|e| e.to_string())
+    }
+
+    pub fn get(&self, t: Transport) -> Option<&TransportBaseline> {
+        match t {
+            Transport::Usb => self.usb.as_ref(),
+            Transport::Wifi => self.wifi.as_ref(),
+        }
+    }
+
+    pub fn set(&mut self, t: Transport, b: TransportBaseline) {
+        *match t {
+            Transport::Usb => &mut self.usb,
+            Transport::Wifi => &mut self.wifi,
+        } = Some(b);
+    }
+}
+
+/// ADR-0018 check B: T = max(10 % × baseline p99, F, 2 × S), ms. `r_base_us` and `r_run_us`:
+/// the largest per-session min RTT of the baseline and of the run.
+pub fn threshold(stage: &str, base: &BaseStage, r_base_us: u64, r_run_us: u64) -> f64 {
+    let floor = if clock_aligned(stage) {
+        let r = r_base_us
+            .saturating_add(r_run_us)
+            .saturating_add(CLOCK_TERM_US);
+        CLOCK_FLOOR_MS.max(r as f64 / 1000.0)
+    } else {
+        FLOOR_MS
+    };
+    (0.10 * base.p99).max(floor).max(2.0 * base.p99_spread)
+}
+
+/// The run's p99 is worse than the baseline's by more than `t` (ms).
+pub fn regressed(base_p99: f64, run_p99: f64, t: f64) -> bool {
+    // 1 ns of slack, so float rounding never turns "exactly at the limit" into a failure.
+    const EPS: f64 = 1e-6;
+    run_p99 - base_p99 > t + EPS
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// Check A and check B pass.
+    Pass,
+    /// The confirming rerun failed the same stage or cap again: blocks the PR.
+    Fail,
+    /// A first failure on this commit: rerun once with the confirmation file.
+    Unconfirmed,
+    /// The rerun passed, or failed only other stages: reported, does not block.
+    Flaky,
+    /// Not valid (idle/AC/CPU): never gates.
+    Noisy,
+    /// No five-run baseline for this transport yet: only check A ran, and passed.
+    NoBaseline,
+    /// Another pattern than [`GATED_PATTERN`]: not comparable with the baseline.
+    OtherPattern,
+    /// A USB run before M1-14 ([`USB_GATES`]): reported only.
+    UngatedTransport,
+    /// Frames, records or drop counts fall short: neither passes nor fails, rerun.
+    Incomplete,
+    /// A setup key differs from the baseline's: not gated, the baseline needs a refresh.
+    StaleBaseline,
+}
+
+/// One stage's check B.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GateRow {
     pub stage: &'static str,
-    pub base_p99: Option<f64>,
+    pub base: Option<BaseStage>,
     pub run_p99: Option<f64>,
-    /// Gated stages only: a baseline exists and this run is worse, or has no value at all.
+    /// T, for stages with a baseline.
+    pub threshold: Option<f64>,
+    /// A baseline exists and this run is worse by more than T, or has no value at all.
     pub regressed: bool,
 }
 
-pub fn baseline_p99(baseline: &Value, t: Transport, stage: &str) -> Option<f64> {
-    baseline[t.key()]["stages"][stage]["p99"].as_f64()
+/// One of check A's two caps on `total`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CapRow {
+    /// `cap:p50` or `cap:p99`, as named in the confirmation file.
+    pub name: &'static str,
+    pub cap_ms: f64,
+    pub value: Option<f64>,
+    /// Above the cap, or `total` missing.
+    pub over: bool,
 }
 
-pub fn gate(
-    valid: bool,
-    stages: &[(&'static str, Option<Pct>)],
-    baseline: &Value,
-    t: Transport,
-) -> (Verdict, Vec<GateRow>) {
-    let rows: Vec<GateRow> = stages
+/// What [`gate`] needs besides the analysis.
+pub struct Context<'a> {
+    pub valid: bool,
+    pub pattern: &'a str,
+    pub transport: Transport,
+    pub setup: &'a Setup,
+    pub baseline: Option<&'a TransportBaseline>,
+    /// The stages and caps the first failure on this commit named (`--confirm`).
+    pub confirm: Option<&'a [String]>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Gate {
+    pub verdict: Verdict,
+    pub rows: Vec<GateRow>,
+    pub caps: Vec<CapRow>,
+    /// Why the run is not complete (empty: complete).
+    pub incomplete: Vec<String>,
+    /// Setup keys that differ from the baseline's.
+    pub stale: Vec<String>,
+    /// Information fields that differ from the baseline's (shown, never stale).
+    pub info_changed: Vec<String>,
+    /// The caps and stages that failed, in the confirmation file's names.
+    pub failed: Vec<String>,
+    /// The baseline's host frame rate.
+    pub fps_base: Option<f64>,
+}
+
+fn stage_pct(a: &Analysis, name: &str) -> Option<Pct> {
+    a.stages
+        .iter()
+        .find(|(n, _)| *n == name)
+        .and_then(|(_, p)| *p)
+}
+
+/// ADR-0018 completeness: why the run cannot be compared (empty: complete). `fps_base`: the
+/// baseline's frame rate; `gated`: the stages whose n is checked.
+pub fn incomplete(
+    a: &Analysis,
+    fps_base: Option<f64>,
+    gated: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let mut why = Vec::new();
+    match a.drops.total() {
+        None => {
+            why.push("no telemetry drop counter (engine or app older than ADR-0018)".to_string())
+        }
+        Some(0) => {}
+        Some(n) => why.push(format!(
+            "{n} telemetry records dropped (engine {}, app {})",
+            a.drops.host.unwrap_or(0),
+            a.drops.client.unwrap_or(0)
+        )),
+    }
+    if a.measured_host == 0 {
+        why.push("no frames after the warm-up".into());
+        return why;
+    }
+    if let (Some(base), Some(fps)) = (fps_base, a.fps)
+        && fps < COMPLETE * base
+    {
+        why.push(format!(
+            "host frame rate {fps:.1} fps is under 98 % of the baseline's {base:.1}"
+        ));
+    }
+    let short = |n: usize, of: usize| (n as f64) < COMPLETE * of as f64;
+    if short(a.measured_matched, a.measured_host) {
+        why.push(format!(
+            "client records for {} of {} host frames (under 98 %)",
+            a.measured_matched, a.measured_host
+        ));
+    }
+    for (name, p) in &a.stages {
+        let of = if host_only(name) {
+            a.measured_host
+        } else {
+            a.measured_matched
+        };
+        if let Some(p) = p
+            && gated(name)
+            && short(p.n, of)
+        {
+            why.push(format!("{name}: n {} of {of} frames (under 98 %)", p.n));
+        }
+    }
+    why
+}
+
+/// Setup keys, and information fields, whose values differ between `base` and `run`.
+fn setup_diff(base: &Setup, run: &Setup) -> (Vec<String>, Vec<String>) {
+    let diff = |b: &BTreeMap<String, String>, r: &BTreeMap<String, String>| {
+        let mut names: Vec<String> = b
+            .keys()
+            .chain(r.keys())
+            .filter(|k| b.get(*k) != r.get(*k))
+            .cloned()
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    };
+    (diff(&base.keys, &run.keys), diff(&base.info, &run.info))
+}
+
+/// ADR-0018: check A (the SLO cap on `total`), check B (each stage against the five-run
+/// baseline), completeness, a stale setup and the confirming rerun.
+pub fn gate(a: &Analysis, cx: &Context) -> Gate {
+    let r_base = cx.baseline.map_or(0, |b| b.r_base_us);
+    let r_run = a.clock.as_ref().map_or(0, |c| c.max_min_rtt_us);
+    let rows: Vec<GateRow> = a
+        .stages
         .iter()
         .map(|(stage, p)| {
-            let base_p99 = baseline_p99(baseline, t, stage);
+            let base = cx.baseline.and_then(|b| b.stage(stage));
             let run_p99 = p.map(|p| p.p99);
-            let regressed = match (base_p99, run_p99) {
-                (Some(b), Some(r)) => regressed(b, r),
+            let threshold = base.map(|b| threshold(stage, &b, r_base, r_run));
+            let regressed = match (base, run_p99, threshold) {
+                (Some(b), Some(r), Some(t)) => regressed(b.p99, r, t),
                 // A stage that was measured before and is missing now must not pass silently.
-                (Some(_), None) => true,
-                (None, _) => false,
+                (Some(_), None, _) => true,
+                _ => false,
             };
             GateRow {
                 stage,
-                base_p99,
+                base,
                 run_p99,
+                threshold,
                 regressed,
             }
         })
         .collect();
-    let verdict = if !valid {
-        Verdict::Noisy
-    } else if rows.iter().all(|r| r.base_p99.is_none()) {
-        Verdict::NoBaseline
-    } else if rows.iter().any(|r| r.regressed) {
-        Verdict::Fail
-    } else {
-        Verdict::Pass
+    let (cap50, cap99) = slo_cap_ms(cx.transport);
+    let total = stage_pct(a, "total");
+    let cap = |name, cap_ms, value: Option<f64>| CapRow {
+        name,
+        cap_ms,
+        value,
+        over: value.is_none_or(|v| v > cap_ms),
     };
-    (verdict, rows)
+    let caps = vec![
+        cap("cap:p50", cap50, total.map(|p| p.p50)),
+        cap("cap:p99", cap99, total.map(|p| p.p99)),
+    ];
+    // `total` is always gated, by the cap.
+    let gated = |s: &str| s == "total" || cx.baseline.and_then(|b| b.stage(s)).is_some();
+    let incomplete = incomplete(a, cx.baseline.map(|b| b.fps), gated);
+    let (stale, info_changed) = cx
+        .baseline
+        .map(|b| setup_diff(&b.setup(), cx.setup))
+        .unwrap_or_default();
+    let failed: Vec<String> = caps
+        .iter()
+        .filter(|c| c.over)
+        .map(|c| c.name.to_string())
+        .chain(
+            rows.iter()
+                .filter(|r| r.regressed)
+                .map(|r| r.stage.to_string()),
+        )
+        .collect();
+    let verdict = if !cx.valid {
+        Verdict::Noisy
+    } else if cx.pattern != GATED_PATTERN {
+        Verdict::OtherPattern
+    } else if cx.transport == Transport::Usb && !USB_GATES {
+        Verdict::UngatedTransport
+    } else if a.drops.total().is_none() {
+        // A run without the counter can neither gate nor refresh the baseline: rerun on new code.
+        Verdict::Incomplete
+    } else if !stale.is_empty() {
+        // Before the other completeness checks: they compare against a baseline that no longer
+        // applies, and the fix is a new baseline, not a rerun.
+        Verdict::StaleBaseline
+    } else if !incomplete.is_empty() {
+        Verdict::Incomplete
+    } else {
+        match (cx.confirm, failed.is_empty()) {
+            (None, true) if cx.baseline.is_none() => Verdict::NoBaseline,
+            (None, true) => Verdict::Pass,
+            (None, false) => Verdict::Unconfirmed,
+            (Some(first), _) if failed.iter().any(|f| first.contains(f)) => Verdict::Fail,
+            (Some(_), _) => Verdict::Flaky,
+        }
+    };
+    Gate {
+        verdict,
+        rows,
+        caps,
+        incomplete,
+        stale,
+        info_changed,
+        failed,
+        fps_base: cx.baseline.map(|b| b.fps),
+    }
 }
 
-/// `baseline` with this run's percentiles as the new values for `t`.
-pub fn updated_baseline(
-    mut baseline: Value,
-    t: Transport,
-    stages: &[(&'static str, Option<Pct>)],
-    date: &str,
-    commit: &str,
-) -> Value {
+/// One run offered to [`baseline_from`].
+pub struct BaselineRun<'a> {
+    /// The run folder's name, for messages.
+    pub name: &'a str,
+    pub info: &'a crate::parse::RunInfo,
+    pub analysis: &'a Analysis,
+    pub guards: &'a [Guard],
+}
+
+/// ADR-0018 Baseline: five valid, complete `gpu-bars` runs of one clean commit and transport,
+/// with the same setup keys. `Err`: every reason a run is refused. `Ok(None)`: fewer than five
+/// runs, and they all qualify (nothing to write yet).
+pub fn baseline_from(runs: &[BaselineRun]) -> Result<Option<TransportBaseline>, Vec<String>> {
+    let Some(first) = runs.first() else {
+        return Err(vec!["no runs".into()]);
+    };
+    let mut why = Vec::new();
+    if runs.len() > BASELINE_RUNS {
+        why.push(format!(
+            "{BASELINE_RUNS} runs make a baseline, not {}",
+            runs.len()
+        ));
+    }
+    for r in runs {
+        let mut no = |reason: String| why.push(format!("{}: {reason}", r.name));
+        if !valid(r.guards) {
+            no("NOISY (an idle-guard check was not bench_ok)".into());
+        }
+        if r.info.pattern != GATED_PATTERN {
+            no(format!(
+                "pattern {}, a baseline is {GATED_PATTERN} only",
+                r.info.pattern
+            ));
+        }
+        if r.info.transport != first.info.transport {
+            no(format!(
+                "transport {}, the first run's is {}",
+                r.info.transport, first.info.transport
+            ));
+        }
+        if r.info.commit != first.info.commit {
+            no(format!(
+                "commit {}, the first run's is {}: runs are never mixed across commits",
+                r.info.commit, first.info.commit
+            ));
+        }
+        if r.info.commit.ends_with("-dirty") {
+            no(format!("commit {} has uncommitted changes", r.info.commit));
+        }
+        if r.info.setup.keys != first.info.setup.keys {
+            no("setup keys differ from the first run's".into());
+        }
+        for reason in incomplete(r.analysis, None, |_| true) {
+            no(reason);
+        }
+    }
+    if !why.is_empty() {
+        return Err(why);
+    }
+    if runs.len() < BASELINE_RUNS {
+        return Ok(None);
+    }
     let round = |x: f64| (x * 1000.0).round() / 1000.0;
-    let entries: serde_json::Map<String, Value> = stages
+    let med = |mut v: Vec<f64>| median(&mut v).unwrap_or(0.0);
+    let stages = STAGES
         .iter()
-        .map(|(name, p)| {
-            let v = p.map_or(Value::Null, |p| {
-                json!({ "n": p.n, "p50": round(p.p50), "p95": round(p.p95), "p99": round(p.p99) })
+        .map(|name| {
+            let all: Option<Vec<Pct>> = runs.iter().map(|r| stage_pct(r.analysis, name)).collect();
+            let stage = all.map(|ps| {
+                let of = |f: fn(&Pct) -> f64| ps.iter().map(f).collect::<Vec<f64>>();
+                let p99s = of(|p| p.p99);
+                let spread = p99s.iter().copied().fold(f64::MIN, f64::max)
+                    - p99s.iter().copied().fold(f64::MAX, f64::min);
+                BaseStage {
+                    n: ps.iter().map(|p| p.n).min().unwrap_or(0),
+                    p50: round(med(of(|p| p.p50))),
+                    p95: round(med(of(|p| p.p95))),
+                    p99: round(med(p99s)),
+                    p99_spread: round(spread),
+                }
             });
-            ((*name).to_string(), v)
+            ((*name).to_string(), stage)
         })
         .collect();
-    baseline[t.key()] = json!({ "run": { "date": date, "commit": commit }, "stages": entries });
-    baseline
+    let rtt = |a: &Analysis| a.clock.as_ref().map_or(0, |c| c.max_min_rtt_us);
+    Ok(Some(TransportBaseline {
+        commit: first.info.commit.clone(),
+        fps: round(med(runs.iter().filter_map(|r| r.analysis.fps).collect())),
+        r_base_us: runs.iter().map(|r| rtt(r.analysis)).max().unwrap_or(0),
+        stages,
+        runs: runs
+            .iter()
+            .map(|r| BaseRun {
+                date: r.info.date.clone(),
+                commit: r.info.commit.clone(),
+                seconds: round(r.analysis.seconds),
+                fps: round(r.analysis.fps.unwrap_or(0.0)),
+                max_min_rtt_us: rtt(r.analysis),
+                guards: r.guards.to_vec(),
+                setup: r.info.setup.clone(),
+            })
+            .collect(),
+    }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parse::{ClientFrame, LinkReport, Policy};
+    use crate::parse::{ClientFrame, LinkReport, Policy, RunInfo};
     use proptest::prelude::*;
 
     fn host(session: u32, frame_id: u32, capture_us: u64) -> HostFrame {
@@ -775,6 +1209,7 @@ mod tests {
             }],
             host,
             skipped: 1,
+            ..Telemetry::default()
         }
     }
 
@@ -1081,6 +1516,7 @@ mod tests {
             idle_minutes: 30.0,
             on_ac: true,
             cpu_load_pct: 3.0,
+            free_ram_gb: 6.0,
             policy: Policy { bench_ok },
         }
     }
@@ -1092,80 +1528,445 @@ mod tests {
         assert!(!valid(&[]));
     }
 
-    #[test]
-    fn regression_rule_is_ten_percent_or_one_ms() {
-        assert!(!regressed(20.0, 21.0), "+1 ms exactly and 5 %");
-        assert!(regressed(20.0, 21.01), "over 1 ms");
-        assert!(!regressed(2.0, 2.2), "+10 % exactly");
-        assert!(regressed(2.0, 2.21), "over 10 %");
-        assert!(!regressed(2.0, 1.0), "faster");
+    /// [`run`] with both drop counters at 0, every encode (and so every total) `extra_us`
+    /// longer.
+    fn counted(extra_us: u64) -> Telemetry {
+        let mut t = run();
+        for h in &mut t.host {
+            h.encode_end_us += extra_us;
+            h.send_us += extra_us;
+        }
+        t.client = t.host.iter().map(|h| client(h, BEHIND)).collect();
+        t.host_drops = Some(0);
+        t.client_drops = BTreeMap::from([(0, 0)]);
+        t
     }
 
-    fn pct(p99: f64) -> Option<Pct> {
+    fn info(commit: &str) -> RunInfo {
+        RunInfo {
+            date: "2026-12-21 03:00".into(),
+            commit: commit.into(),
+            transport: "wifi".into(),
+            pattern: GATED_PATTERN.into(),
+            device: "SM-X906B".into(),
+            setup: Setup {
+                keys: BTreeMap::from([("android_version".into(), "16".into())]),
+                info: BTreeMap::from([("gpu_driver".into(), "31.0.101.5592".into())]),
+            },
+        }
+    }
+
+    /// The baseline of five runs whose encode is 0, 0.1, … 0.4 ms longer than [`run`]'s.
+    fn baseline() -> TransportBaseline {
+        let a: Vec<Analysis> = (0..5).map(|k| analyze(&counted(k * 100), 0)).collect();
+        let i = info("abc1234");
+        let g = [guard(true), guard(true)];
+        let runs: Vec<BaselineRun> = a
+            .iter()
+            .map(|a| BaselineRun {
+                name: "r",
+                info: &i,
+                analysis: a,
+                guards: &g,
+            })
+            .collect();
+        baseline_from(&runs).unwrap().unwrap()
+    }
+
+    fn cx<'a>(
+        setup: &'a Setup,
+        baseline: Option<&'a TransportBaseline>,
+        confirm: Option<&'a [String]>,
+    ) -> Context<'a> {
+        Context {
+            valid: true,
+            pattern: GATED_PATTERN,
+            transport: Transport::Wifi,
+            setup,
+            baseline,
+            confirm,
+        }
+    }
+
+    fn set(a: &mut Analysis, name: &str, p: Option<Pct>) {
+        a.stages.iter_mut().find(|(n, _)| *n == name).unwrap().1 = p;
+    }
+
+    fn pct(p50: f64, p99: f64) -> Option<Pct> {
         Some(Pct {
-            n: 100,
-            p50: p99,
+            n: 1000,
+            p50,
             p95: p99,
             p99,
             max: p99,
         })
     }
 
-    #[test]
-    fn gate_verdicts() {
-        let base: Value = serde_json::from_str(
-            r#"{"schema":1,"usb":{"run":null,"stages":{"encode":{"p99":4.0},"decode":null}},"wifi":{"run":null,"stages":{}}}"#,
-        )
-        .unwrap();
-        let ok = [("encode", pct(4.2)), ("decode", pct(9.0))];
-        assert_eq!(gate(true, &ok, &base, Transport::Usb).0, Verdict::Pass);
-        let bad = [("encode", pct(4.5)), ("decode", pct(9.0))];
-        let (v, rows) = gate(true, &bad, &base, Transport::Usb);
-        assert_eq!(v, Verdict::Fail);
-        assert!(rows[0].regressed && !rows[1].regressed);
-        assert_eq!(
-            gate(false, &bad, &base, Transport::Usb).0,
-            Verdict::Noisy,
-            "noisy never gates"
-        );
-        assert_eq!(
-            gate(true, &bad, &base, Transport::Wifi).0,
-            Verdict::NoBaseline
-        );
-        let missing = [("encode", None), ("decode", pct(9.0))];
-        assert_eq!(gate(true, &missing, &base, Transport::Usb).0, Verdict::Fail);
-    }
-
-    #[test]
-    fn only_the_gated_pattern_gates() {
-        for v in [Verdict::Pass, Verdict::Fail] {
-            assert_eq!(for_pattern(v, "gpu-bars"), v);
-            assert_eq!(for_pattern(v, "scripted"), Verdict::OtherPattern);
-        }
-        for v in [Verdict::Noisy, Verdict::NoBaseline] {
-            assert_eq!(for_pattern(v, "scripted"), v);
+    fn base(p99: f64, p99_spread: f64) -> BaseStage {
+        BaseStage {
+            n: 14_000,
+            p50: p99,
+            p95: p99,
+            p99,
+            p99_spread,
         }
     }
 
     #[test]
-    fn baseline_update_round_trips_through_the_gate() {
-        let base: Value =
-            serde_json::from_str(include_str!("../../../bench/baseline.json")).unwrap();
-        assert_eq!(base["schema"], 1);
-        let stages = [("encode", pct(4.0)), ("decode", None)];
+    fn rule_table_threshold_is_the_largest_of_ten_percent_floor_and_twice_the_spread() {
+        // (stage, base p99, S, R_base, R_run, T)
+        for (stage, p99, s, rb, rr, t) in [
+            ("send", 0.1, 0.0, 0, 0, 0.25),              // floor, not 10 µs
+            ("decode", 1.0, 0.0, 0, 0, 0.25),            // floor beats 10 %
+            ("encode", 10.0, 0.3, 0, 0, 1.0),            // 10 %
+            ("encode", 10.0, 0.8, 0, 0, 1.6),            // 2 × S
+            ("transport", 5.0, 0.0, 100, 100, 1.0),      // clock floor 1 ms
+            ("transport", 5.0, 0.0, 3_000, 2_000, 5.05), // R_base + R_run + 50 µs
+            ("total", 30.0, 1.0, 400, 400, 3.0),         // 10 %
+            ("total", 30.0, 1.0, 3_000, 2_000, 5.05),
+        ] {
+            let got = threshold(stage, &base(p99, s), rb, rr);
+            assert!((got - t).abs() < 1e-9, "{stage} {p99} {s}: {got} != {t}");
+            assert!(
+                !regressed(p99, p99 + t, got),
+                "{stage}: exactly at T passes"
+            );
+            assert!(regressed(p99, p99 + t + 0.01, got), "{stage}: past T fails");
+            assert!(!regressed(p99, p99 - 5.0, got), "{stage}: faster passes");
+        }
+    }
+
+    #[test]
+    fn the_slo_cap_gates_total_whatever_the_baseline() {
+        let s = Setup::default();
+        let mut a = analyze(&counted(0), 0);
+        assert_eq!(gate(&a, &cx(&s, None, None)).verdict, Verdict::NoBaseline);
+        assert_eq!(slo_cap_ms(Transport::Usb), (20.0, 40.0));
+        set(&mut a, "total", pct(30.0, 80.0));
         assert_eq!(
-            gate(true, &stages, &base, Transport::Usb).0,
-            Verdict::NoBaseline
+            gate(&a, &cx(&s, None, None)).verdict,
+            Verdict::NoBaseline,
+            "at the caps"
         );
-        let new = updated_baseline(base, Transport::Usb, &stages, "2026-12-01", "abc1234");
-        assert_eq!(new["usb"]["run"]["commit"], "abc1234");
-        assert_eq!(new["usb"]["stages"]["decode"], Value::Null);
-        assert_eq!(gate(true, &stages, &new, Transport::Usb).0, Verdict::Pass);
+        set(&mut a, "total", pct(30.0, 80.01));
+        let g = gate(&a, &cx(&s, None, None));
         assert_eq!(
-            new["wifi"]["run"],
-            Value::Null,
+            (g.verdict, g.failed.clone()),
+            (Verdict::Unconfirmed, vec!["cap:p99".to_string()])
+        );
+        set(&mut a, "total", pct(30.01, 40.0));
+        assert_eq!(gate(&a, &cx(&s, None, None)).failed, ["cap:p50"]);
+        // A baseline that already breaks the SLO does not excuse it.
+        let b = baseline();
+        let mut ok = analyze(&counted(200), 0);
+        set(&mut ok, "total", pct(31.0, 79.0));
+        assert_eq!(
+            gate(&ok, &cx(&s, Some(&b), None)).failed,
+            ["cap:p50", "total"]
+        );
+        set(&mut a, "total", None);
+        assert_eq!(
+            gate(&a, &cx(&s, None, None)).failed,
+            ["cap:p50", "cap:p99"],
+            "a missing total fails the cap"
+        );
+        // USB gates after M1-14.
+        let usb = Context {
+            transport: Transport::Usb,
+            ..cx(&s, None, None)
+        };
+        assert_eq!(gate(&a, &usb).verdict, Verdict::UngatedTransport);
+    }
+
+    #[test]
+    fn check_b_against_a_five_run_baseline_and_a_missing_stage() {
+        let b = baseline();
+        let s = b.setup();
+        let enc = b.stage("encode").unwrap();
+        assert!(
+            (enc.p99 - 3.2).abs() < 1e-9 && (enc.p99_spread - 0.4).abs() < 1e-9,
+            "{enc:?}"
+        );
+        // encode T = max(0.32, 0.25, 0.8) = 0.8 ms.
+        let g = gate(&analyze(&counted(1_000), 0), &cx(&s, Some(&b), None));
+        assert_eq!(
+            (g.verdict, g.failed.len()),
+            (Verdict::Pass, 0),
+            "+0.8 ms is at T: {g:?}"
+        );
+        let g = gate(&analyze(&counted(1_100), 0), &cx(&s, Some(&b), None));
+        assert_eq!(g.verdict, Verdict::Unconfirmed);
+        assert_eq!(g.failed, ["encode"], "total's 10 % is 1.15 ms: {g:?}");
+        let row = g.rows.iter().find(|r| r.stage == "encode").unwrap();
+        assert!((row.threshold.unwrap() - 0.8).abs() < 1e-9 && row.regressed);
+        // A gated stage the run lacks fails.
+        let mut a = analyze(&counted(200), 0);
+        set(&mut a, "decode", None);
+        assert_eq!(gate(&a, &cx(&s, Some(&b), None)).failed, ["decode"]);
+    }
+
+    #[test]
+    fn completeness_needs_the_counters_at_zero_and_98_percent_of_the_frames() {
+        let s = Setup::default();
+        let v = |t: &Telemetry, fps: Option<f64>| {
+            let mut b = baseline();
+            if let Some(f) = fps {
+                b.fps = f;
+            }
+            let s = b.setup();
+            gate(&analyze(t, 0), &cx(&s, Some(&b), None))
+        };
+        let mut t = counted(200);
+        assert_eq!(v(&t, None).verdict, Verdict::Pass);
+        t.host_drops = None;
+        let g = gate(&analyze(&t, 0), &cx(&s, None, None));
+        assert_eq!(g.verdict, Verdict::Incomplete);
+        assert!(
+            g.incomplete[0].contains("no telemetry drop counter"),
+            "{g:?}"
+        );
+        t.host_drops = Some(1);
+        assert!(
+            v(&t, None).incomplete[0].contains("1 telemetry records dropped (engine 1, app 0)")
+        );
+        let mut t = counted(200);
+        t.client_drops.clear();
+        assert!(v(&t, None).incomplete[0].contains("no telemetry drop counter"));
+        // 1000 frames in 9.99 s: 100.1 fps against 98 % of the baseline's rate.
+        let t = counted(200);
+        assert_eq!(v(&t, Some(102.1)).verdict, Verdict::Pass);
+        assert!(v(&t, Some(102.2)).incomplete[0].contains("host frame rate 100.1 fps"));
+        // 98 % of the host frames with client records is complete, one less is not.
+        let mut t = counted(200);
+        t.client.truncate(980);
+        assert_eq!(v(&t, None).verdict, Verdict::Pass);
+        t.client.truncate(979);
+        let g = v(&t, None);
+        assert_eq!(g.verdict, Verdict::Incomplete);
+        assert!(
+            g.incomplete[0].contains("client records for 979 of 1000"),
+            "{g:?}"
+        );
+        // A gated stage with too few values: 979 decodes of 1000 matched frames.
+        let mut t = counted(200);
+        for c in &mut t.client[..21] {
+            c.decode_out_us = 0;
+        }
+        let g = v(&t, None);
+        assert!(
+            g.incomplete
+                .iter()
+                .any(|w| w.starts_with("decode: n 979 of 1000")),
+            "{g:?}"
+        );
+        assert_eq!(
+            gate(&analyze(&t, 0), &cx(&s, None, None)).verdict,
+            Verdict::NoBaseline,
+            "not gated without a baseline"
+        );
+    }
+
+    #[test]
+    fn a_first_failure_is_confirmed_only_by_the_same_stage_or_cap() {
+        let b = baseline();
+        let s = b.setup();
+        let slow = analyze(&counted(1_100), 0);
+        let fine = analyze(&counted(200), 0);
+        let first = gate(&slow, &cx(&s, Some(&b), None));
+        assert_eq!(first.verdict, Verdict::Unconfirmed);
+        let named = first.failed.clone();
+        assert_eq!(
+            gate(&slow, &cx(&s, Some(&b), Some(&named))).verdict,
+            Verdict::Fail
+        );
+        assert_eq!(
+            gate(&fine, &cx(&s, Some(&b), Some(&named))).verdict,
+            Verdict::Flaky
+        );
+        let mut other = fine.clone();
+        set(&mut other, "decode", pct(4.0, 9.0));
+        let g = gate(&other, &cx(&s, Some(&b), Some(&named)));
+        assert_eq!(
+            (g.verdict, g.failed.clone()),
+            (Verdict::Flaky, vec!["decode".to_string()])
+        );
+        let cap = ["cap:p99".to_string()];
+        let mut over = fine.clone();
+        set(&mut over, "total", pct(20.0, 90.0));
+        assert_eq!(
+            gate(&over, &cx(&s, Some(&b), Some(&cap))).verdict,
+            Verdict::Fail
+        );
+    }
+
+    #[test]
+    fn a_changed_key_makes_the_baseline_stale_and_a_changed_information_field_does_not() {
+        let b = baseline();
+        let a = analyze(&counted(200), 0);
+        let mut s = b.setup();
+        s.info.insert("gpu_driver".into(), "32.0.101.6000".into());
+        let g = gate(&a, &cx(&s, Some(&b), None));
+        assert_eq!(
+            (g.verdict, g.info_changed.clone()),
+            (Verdict::Pass, vec!["gpu_driver".to_string()])
+        );
+        s.keys.insert("android_version".into(), "17".into());
+        let g = gate(&a, &cx(&s, Some(&b), None));
+        assert_eq!(
+            (g.verdict, g.stale.clone()),
+            (Verdict::StaleBaseline, vec!["android_version".to_string()])
+        );
+        s.keys.clear();
+        assert_eq!(
+            gate(&a, &cx(&s, Some(&b), None)).stale,
+            ["android_version"],
+            "a key gone is a change"
+        );
+    }
+
+    #[test]
+    fn a_changed_band_is_stale_before_a_short_frame_rate_but_no_counter_is_incomplete() {
+        let b = baseline();
+        let mut s = b.setup();
+        s.keys.insert("wifi_band".into(), "6 GHz".into());
+        let mut slow = baseline();
+        slow.fps = 1000.0; // this run's ~100 fps is far under 98 % of it
+        let a = analyze(&counted(200), 0);
+        let g = gate(&a, &cx(&s, Some(&slow), None));
+        assert_eq!(g.verdict, Verdict::StaleBaseline, "{g:?}");
+        assert!(!g.incomplete.is_empty(), "the shortfall is still reported");
+        let mut t = counted(200);
+        t.host_drops = None;
+        let g = gate(&analyze(&t, 0), &cx(&s, Some(&b), None));
+        assert_eq!(g.verdict, Verdict::Incomplete, "{g:?}");
+    }
+
+    #[test]
+    fn noisy_and_other_patterns_never_gate() {
+        let s = Setup::default();
+        let mut t = counted(0);
+        t.host_drops = Some(9);
+        let a = analyze(&t, 0);
+        let noisy = Context {
+            valid: false,
+            ..cx(&s, None, None)
+        };
+        assert_eq!(gate(&a, &noisy).verdict, Verdict::Noisy);
+        let scripted = Context {
+            pattern: "scripted",
+            ..cx(&s, None, None)
+        };
+        assert_eq!(gate(&a, &scripted).verdict, Verdict::OtherPattern);
+    }
+
+    #[test]
+    fn a_five_run_baseline_round_trips_through_the_file_and_the_gate() {
+        let b = baseline();
+        assert_eq!(
+            (b.commit.as_str(), b.runs.len(), b.r_base_us),
+            ("abc1234", 5, 400)
+        );
+        let total = b.stage("total").unwrap();
+        assert!(
+            (total.p50 - (11.3 + 0.2)).abs() < 1e-9 && total.n == 1000,
+            "{total:?}"
+        );
+        assert!((b.fps - 100.1).abs() < 0.01, "{}", b.fps);
+        assert_eq!(b.runs[0].guards.len(), 2);
+        let mut file = BaselineFile::parse(include_str!("../../../bench/baseline.json")).unwrap();
+        assert_eq!((file.usb.is_none(), file.wifi.is_none()), (true, true));
+        file.set(Transport::Wifi, b.clone());
+        let back = BaselineFile::parse(&serde_json::to_string_pretty(&file).unwrap()).unwrap();
+        assert_eq!(back.get(Transport::Wifi), Some(&b));
+        assert_eq!(
+            back.get(Transport::Usb),
+            None,
             "the other transport is untouched"
         );
+        let s = b.setup();
+        let g = gate(
+            &analyze(&counted(200), 0),
+            &cx(&s, back.get(Transport::Wifi), None),
+        );
+        assert_eq!(g.verdict, Verdict::Pass);
+        assert!(
+            BaselineFile::parse(r#"{"schema":1,"usb":null,"wifi":null}"#)
+                .unwrap_err()
+                .contains("schema 2")
+        );
+        // A stage missing in one of the five runs is null.
+        let a: Vec<Analysis> = (0..5)
+            .map(|k| {
+                let mut a = analyze(&counted(k * 100), 0);
+                if k == 3 {
+                    set(&mut a, "present", None);
+                }
+                a
+            })
+            .collect();
+        let i = info("abc1234");
+        let g2 = [guard(true), guard(true)];
+        let runs: Vec<_> = a
+            .iter()
+            .map(|a| BaselineRun {
+                name: "r",
+                info: &i,
+                analysis: a,
+                guards: &g2,
+            })
+            .collect();
+        let b = baseline_from(&runs).unwrap().unwrap();
+        assert_eq!((b.stage("present"), b.stages["present"]), (None, None));
+    }
+
+    #[test]
+    fn a_baseline_refuses_noisy_dropping_mixed_or_dirty_runs() {
+        let ok = analyze(&counted(0), 0);
+        let mut dropping = counted(0);
+        dropping.client_drops.insert(0, 4);
+        let dropping = analyze(&dropping, 0);
+        let mut uncounted = counted(0);
+        uncounted.host_drops = None;
+        let uncounted = analyze(&uncounted, 0);
+        let (good, bad) = ([guard(true), guard(true)], [guard(true), guard(false)]);
+        let clean = info("abc1234");
+        let other = info("def5678");
+        let dirty = info("abc1234-dirty");
+        let scripted = RunInfo {
+            pattern: "scripted".into(),
+            ..info("abc1234")
+        };
+        let mut keyed = info("abc1234");
+        keyed.setup.keys.insert("wifi_band".into(), "5 GHz".into());
+        let run = |info, analysis, guards| BaselineRun {
+            name: "r9",
+            info,
+            analysis,
+            guards,
+        };
+        let refused = |last: BaselineRun| {
+            let mut v: Vec<BaselineRun> = (0..4).map(|_| run(&clean, &ok, &good)).collect();
+            v.push(last);
+            baseline_from(&v).unwrap_err().join("\n")
+        };
+        assert!(refused(run(&clean, &ok, &bad)).contains("r9: NOISY"));
+        assert!(refused(run(&clean, &dropping, &good)).contains("r9: 4 telemetry records dropped"));
+        assert!(refused(run(&clean, &uncounted, &good)).contains("r9: no telemetry drop counter"));
+        assert!(
+            refused(run(&other, &ok, &good)).contains("commit def5678, the first run's is abc1234")
+        );
+        assert!(refused(run(&dirty, &ok, &good)).contains("uncommitted changes"));
+        assert!(refused(run(&scripted, &ok, &good)).contains("pattern scripted"));
+        assert!(refused(run(&keyed, &ok, &good)).contains("setup keys differ"));
+        let four: Vec<_> = (0..4).map(|_| run(&clean, &ok, &good)).collect();
+        assert_eq!(
+            baseline_from(&four),
+            Ok(None),
+            "four good runs: nothing yet"
+        );
+        let six: Vec<_> = (0..6).map(|_| run(&clean, &ok, &good)).collect();
+        assert!(baseline_from(&six).unwrap_err()[0].contains("5 runs make a baseline, not 6"));
+        assert!(baseline_from(&[]).is_err());
     }
 
     proptest! {
@@ -1181,6 +1982,19 @@ mod tests {
             let at_or_below = |x: f64| v.iter().filter(|y| **y <= x).count() * 100;
             prop_assert!(at_or_below(p.p99) >= 99 * v.len());
             prop_assert!(at_or_below(p.p50) >= 50 * v.len());
+        }
+
+        #[test]
+        fn the_threshold_is_never_below_any_of_its_three_terms(
+            stage in prop::sample::select(STAGES.to_vec()),
+            p99 in 0.0f64..500.0, spread in 0.0f64..100.0, rb in 0u64..100_000, rr in 0u64..100_000,
+        ) {
+            let t = threshold(stage, &base(p99, spread), rb, rr);
+            let floor = if clock_aligned(stage) { 1.0f64.max((rb + rr + 50) as f64 / 1000.0) } else { 0.25 };
+            for term in [0.10 * p99, floor, 2.0 * spread] {
+                prop_assert!(t >= term, "{} < {}", t, term);
+            }
+            prop_assert!([0.10 * p99, floor, 2.0 * spread].contains(&t), "T is one of its terms");
         }
 
         #[test]

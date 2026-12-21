@@ -474,6 +474,9 @@ pub enum TelemetryMessage {
     /// Tag 3, minor 1. Client → host: one accepted clock-sync sample, for the HIL harness
     /// (ARCHITECTURE section 11), sent once per accepted `ClockSyncResponse`.
     ClockSample(ClockSample),
+    /// Tag 4, minor 3. Client → host: telemetry records the client could not queue since the
+    /// session started (ADR-0018), sent when the count changes, and once at the start.
+    Drops(TelemetryDrops),
 }
 
 impl sealed::Sealed for TelemetryMessage {}
@@ -520,6 +523,13 @@ pub struct ClockSample {
     pub client_us: u64,
     pub offset_us: i64,
     pub rtt_us: u64,
+}
+
+/// The client's count of telemetry records it dropped (queue full) in this session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(proptest_derive::Arbitrary))]
+pub struct TelemetryDrops {
+    pub dropped: u64,
 }
 
 /// How often the client sends [`LinkFeedback`] (ARCHITECTURE section 7). The host's rate
@@ -644,6 +654,7 @@ mod tests {
                 offset_us: 0,
                 rtt_us: 0,
             }),
+            TelemetryMessage::Drops(TelemetryDrops { dropped: 0 }),
         ];
         for (tag, msg) in telemetry.iter().enumerate() {
             assert_eq!(

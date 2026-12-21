@@ -2,10 +2,12 @@
 //! labels only: no paths, addresses, serial numbers or names.
 
 use crate::analyze::{
-    Analysis, Check, ENCODER_SWAP_US, GateRow, MOTION_START_US, Pct, QUIC_BUDGET_MS, QuicOverhead,
-    SCRIPT_PHASE_US, SILENCE_US, Scripted, Transport, Verdict, budget_p50_ms,
+    Analysis, BASELINE_RUNS, Check, ENCODER_SWAP_US, Gate, MOTION_START_US, Pct, QUIC_BUDGET_MS,
+    QuicOverhead, SCRIPT_PHASE_US, SILENCE_US, Scripted, Transport, TransportBaseline, Verdict,
+    budget_p50_ms, threshold,
 };
-use crate::parse::Guard;
+use crate::parse::{Guard, Setup};
+use std::collections::BTreeMap;
 use std::fmt::Write;
 
 /// What the run was, as given on the command line.
@@ -15,6 +17,7 @@ pub struct Run<'a> {
     pub commit: &'a str,
     pub device: &'a str,
     pub pattern: &'a str,
+    pub setup: &'a Setup,
 }
 
 /// Short free text from the command line, reduced to characters that cannot break the Markdown.
@@ -25,6 +28,37 @@ pub fn label(s: &str) -> String {
         .take(40)
         .collect();
     if s.trim().is_empty() { "?".into() } else { s }
+}
+
+/// A setup value (a build number, a fingerprint, a GPU name), reduced the same way.
+fn value(s: &str) -> String {
+    let s: String = s
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || " ._:-/()+,;".contains(*c))
+        .take(100)
+        .collect();
+    if s.trim().is_empty() { "?".into() } else { s }
+}
+
+fn entries(m: &BTreeMap<String, String>) -> String {
+    if m.is_empty() {
+        return "–".into();
+    }
+    m.iter()
+        .map(|(k, v)| format!("{} {}", label(k), value(v)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn names(v: &[String]) -> String {
+    v.iter().map(|s| label(s)).collect::<Vec<_>>().join(", ")
+}
+
+fn transport_name(t: Transport) -> &'static str {
+    match t {
+        Transport::Usb => "USB",
+        Transport::Wifi => "Wi-Fi",
+    }
 }
 
 fn f2(x: Option<f64>) -> String {
@@ -42,17 +76,17 @@ pub fn render(
     guards: &[Guard],
     a: &Analysis,
     scripted: Option<&Scripted>,
-    verdict: Verdict,
-    rows: &[GateRow],
+    g: &Gate,
     quic: &QuicOverhead,
 ) -> String {
     let mut m = String::new();
-    let transport = match run.transport {
-        Transport::Usb => "USB",
-        Transport::Wifi => "Wi-Fi",
-    };
+    let transport = transport_name(run.transport);
+    let verdict = g.verdict;
     let valid = verdict != Verdict::Noisy;
-    let gated = valid && verdict != Verdict::OtherPattern;
+    let gated = matches!(
+        verdict,
+        Verdict::Pass | Verdict::Fail | Verdict::Unconfirmed | Verdict::Flaky | Verdict::NoBaseline
+    );
     let _ = writeln!(
         m,
         "## HIL run {} · {transport} · `{}` · {}\n",
@@ -64,29 +98,53 @@ pub fn render(
         m,
         "**Gate: {}**\n",
         match verdict {
-            Verdict::Pass => "PASS",
-            Verdict::Fail => "FAIL (p99 regression above 10 % or 1 ms, or a gated stage missing)",
+            Verdict::Pass => "PASS (SLO cap and every stage within its threshold T)".into(),
+            Verdict::Fail => format!(
+                "FAIL, confirmed by the rerun: {} (blocks the PR)",
+                names(&g.failed)
+            ),
+            Verdict::Unconfirmed => format!(
+                "FIRST FAILURE, rerun needed: {} (run-hil.ps1 -Confirm, same commit)",
+                names(&g.failed)
+            ),
+            Verdict::Flaky => format!(
+                "FLAKY: the rerun did not fail the same way ({}); reported, does not block",
+                if g.failed.is_empty() {
+                    "it passes".into()
+                } else {
+                    format!("now: {}", names(&g.failed))
+                }
+            ),
             Verdict::Noisy =>
-                "not gated (noisy run: ADR-0012 needs idle ≥ 10 min, AC power, CPU < 20 %)",
-            Verdict::NoBaseline => "not gated (no measured baseline for this transport yet)",
+                "not gated (noisy run: ADR-0012 needs idle ≥ 10 min, AC power, CPU < 20 %)".into(),
+            Verdict::NoBaseline =>
+                "SLO cap passed; stages not gated (no five-run baseline for this transport yet)"
+                    .into(),
             Verdict::OtherPattern =>
-                "not gated (only gpu-bars runs are compared with the baseline)",
+                "not gated (only gpu-bars runs are compared with the baseline)".into(),
+            Verdict::UngatedTransport => "not gated (USB runs gate after M1-14, ADR-0018)".into(),
+            Verdict::Incomplete => format!("INCOMPLETE, rerun needed: {}", g.incomplete.join("; ")),
+            Verdict::StaleBaseline => format!(
+                "STALE BASELINE, not gated: {} changed since the baseline; refresh it",
+                names(&g.stale)
+            ),
         }
     );
     for (i, g) in guards.iter().enumerate() {
         let _ = writeln!(
             m,
-            "- Check {}: idle {:.1} min, {}, CPU {:.0} % → {}",
+            "- Check {}: idle {:.1} min, {}, CPU {:.0} %, free RAM {:.1} GB → {}",
             i + 1,
             g.idle_minutes,
             if g.on_ac { "AC" } else { "battery" },
             g.cpu_load_pct,
+            g.free_ram_gb,
             if g.policy.bench_ok { "ok" } else { "noisy" }
         );
     }
     let _ = writeln!(
         m,
-        "- Device {} · pattern {} · {:.0} s · host frames {} · client records {} (matched {}) · skipped lines {}\n",
+        "- Device {} · pattern {} · {:.0} s · host frames {} · client records {} (matched {}) · skipped lines {}",
         label(run.device),
         label(run.pattern),
         a.seconds,
@@ -95,15 +153,60 @@ pub fn render(
         a.matched,
         a.skipped_lines
     );
+    let pct = |n: usize, of: usize| {
+        if of > 0 {
+            format!("{:.1} %", 100.0 * n as f64 / of as f64)
+        } else {
+            "–".into()
+        }
+    };
+    let drops = |x: Option<u64>| x.map_or("no counter".into(), |n| n.to_string());
+    let _ = writeln!(
+        m,
+        "- Completeness (after warm-up, ADR-0018 needs 98 %): host {} fps{}, client records {} of host frames · telemetry drops: engine {}, app {}",
+        a.fps.map_or("–".into(), |f| format!("{f:.1}")),
+        g.fps_base
+            .map_or(String::new(), |b| format!(" (baseline {b:.1})")),
+        pct(a.measured_matched, a.measured_host),
+        drops(a.drops.host),
+        drops(a.drops.client),
+    );
+    let _ = writeln!(
+        m,
+        "- Setup keys: {} · information: {}{}",
+        entries(&run.setup.keys),
+        entries(&run.setup.info),
+        if g.info_changed.is_empty() {
+            String::new()
+        } else {
+            format!(" · changed since baseline: {}", names(&g.info_changed))
+        }
+    );
+    let cap = |i: usize| {
+        let c = &g.caps[i];
+        format!(
+            "{} {} ms (cap {:.0}){}",
+            &c.name[4..],
+            f2(c.value),
+            c.cap_ms,
+            if c.over { " **OVER**" } else { "" }
+        )
+    };
+    let _ = writeln!(
+        m,
+        "- SLO cap on total (check A, ADR-0012 SLOs; total is a lower bound of glass-to-glass): {} · {}\n",
+        cap(0),
+        cap(1)
+    );
 
     let _ = writeln!(
         m,
-        "| Stage (ms) | n | p50 | p95 | p99 | budget p50 (§4) | baseline p99 | gate |\n|---|---|---|---|---|---|---|---|"
+        "| Stage (ms) | n | p50 | p95 | p99 | budget p50 (§4) | baseline p99 | S | T | gate |\n|---|---|---|---|---|---|---|---|---|---|"
     );
-    for ((name, p), row) in a.stages.iter().zip(rows) {
+    for ((name, p), row) in a.stages.iter().zip(&g.rows) {
         let budget = budget_p50_ms(run.transport, name);
         let over = matches!((p, budget), (Some(p), Some(b)) if p.p50 > b);
-        let gate = match (row.base_p99, row.run_p99, gated) {
+        let gate = match (row.base, row.run_p99, gated) {
             (None, ..) => "–",
             (Some(_), None, true) => "MISSING",
             (Some(_), None, false) => "missing (not gated)",
@@ -113,14 +216,16 @@ pub fn render(
         };
         let _ = writeln!(
             m,
-            "| {name} | {} | {} | {} | {} | {}{} | {} | {gate} |",
+            "| {name} | {} | {} | {} | {} | {}{} | {} | {} | {} | {gate} |",
             p.map_or(0, |p| p.n),
             f2(p.map(|p| p.p50)),
             f2(p.map(|p| p.p95)),
             f2(p.map(|p| p.p99)),
             f2(budget),
             if over { " (over)" } else { "" },
-            f2(row.base_p99),
+            f2(row.base.map(|b| b.p99)),
+            f2(row.base.map(|b| b.p99_spread)),
+            f2(row.threshold),
         );
     }
     let _ = writeln!(
@@ -140,10 +245,10 @@ pub fn render(
             let err = |f: fn(&Pct) -> f64| usec(c.live_error_us.as_ref().map(f));
             let _ = writeln!(
                 m,
-                "- {} samples, min RTT {} µs (the offline alignment is within {} µs)\n- drift {} ppm\n- live estimate error p50 {} / p99 {} / max {} µs (target < {CLOCK_TARGET_US:.0} µs on USB, §11){}\n",
+                "- {} samples, min RTT {} µs, largest per session {} µs (each session's offline alignment is within its min RTT + 25 µs, worst case)\n- drift {} ppm\n- live estimate error p50 {} / p99 {} / max {} µs (target < {CLOCK_TARGET_US:.0} µs on USB, §11){}\n",
                 c.samples,
                 c.min_rtt_us,
-                c.min_rtt_us / 2,
+                c.max_min_rtt_us,
                 c.drift_ppm
                     .map_or("– (run too short)".into(), |d| format!("{d:.1}")),
                 err(|p| p.p50),
@@ -279,10 +384,105 @@ pub fn render(
     m
 }
 
+/// The summary of a new baseline: per stage the medians, n and spread S, against the previous
+/// baseline. A stage whose p99 rose by more than the previous T needs the owner's approval in
+/// the PR (ADR-0018 Refresh), so the baseline cannot ratchet up unseen.
+pub fn baseline_summary(
+    t: Transport,
+    b: &TransportBaseline,
+    old: Option<&TransportBaseline>,
+) -> String {
+    let mut m = String::new();
+    let _ = writeln!(
+        m,
+        "## HIL baseline · {} · `{}` · {BASELINE_RUNS} runs\n\n- Host frame rate {:.1} fps (median) · R_base {} µs (largest per-session min RTT)\n- Setup keys: {} · information (first run): {}\n",
+        transport_name(t),
+        label(&b.commit),
+        b.fps,
+        b.r_base_us,
+        b.runs
+            .first()
+            .map_or("–".into(), |r| entries(&r.setup.keys)),
+        b.runs
+            .first()
+            .map_or("–".into(), |r| entries(&r.setup.info)),
+    );
+    let _ = writeln!(
+        m,
+        "| Stage (ms) | n | p50 | p95 | p99 | S | previous p99 | previous T | change |\n|---|---|---|---|---|---|---|---|---|"
+    );
+    let mut raised = Vec::new();
+    for name in crate::analyze::STAGES {
+        let new = b.stage(name);
+        let prev = old.and_then(|o| o.stage(name));
+        let prev_t = prev
+            .zip(old)
+            .map(|(p, o)| threshold(name, &p, o.r_base_us, b.r_base_us));
+        let change = match (new, prev, prev_t) {
+            (Some(n), Some(p), Some(t)) if crate::analyze::regressed(p.p99, n.p99, t) => {
+                raised.push(name);
+                "**RAISED by more than T**"
+            }
+            (Some(_), Some(_), _) => "within T",
+            (None, Some(_), _) => "**now null**",
+            (Some(_), None, _) => "new",
+            (None, None, _) => "–",
+        };
+        let _ = writeln!(
+            m,
+            "| {name} | {} | {} | {} | {} | {} | {} | {} | {change} |",
+            new.map_or(0, |s| s.n),
+            f2(new.map(|s| s.p50)),
+            f2(new.map(|s| s.p95)),
+            f2(new.map(|s| s.p99)),
+            f2(new.map(|s| s.p99_spread)),
+            f2(prev.map(|s| s.p99)),
+            f2(prev_t),
+        );
+    }
+    let _ = writeln!(m);
+    for r in &b.runs {
+        let _ = writeln!(
+            m,
+            "- Run {}: {:.0} s, {:.1} fps, largest min RTT {} µs, idle {} min, CPU {} %",
+            label(&r.date),
+            r.seconds,
+            r.fps,
+            r.max_min_rtt_us,
+            r.guards
+                .iter()
+                .map(|g| format!("{:.0}", g.idle_minutes))
+                .collect::<Vec<_>>()
+                .join("/"),
+            r.guards
+                .iter()
+                .map(|g| format!("{:.0}", g.cpu_load_pct))
+                .collect::<Vec<_>>()
+                .join("/"),
+        );
+    }
+    if b.stages.values().any(Option::is_none) {
+        let _ = writeln!(
+            m,
+            "\n`null` stages were missing in at least one run and are never gated: the baseline PR says why."
+        );
+    }
+    if !raised.is_empty() {
+        let _ = writeln!(
+            m,
+            "\n**Owner approval needed in the PR:** {} rose by more than the previous threshold (ADR-0018, a deliberate slowdown).",
+            raised.join(", ")
+        );
+    }
+    m
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::analyze::{Keyframes, Phase, Silence, quic_overhead};
+    use crate::analyze::{
+        BaseRun, BaseStage, CapRow, Drops, GateRow, Keyframes, Phase, Silence, quic_overhead,
+    };
     use crate::parse::Policy;
 
     fn analysis() -> Analysis {
@@ -301,6 +501,13 @@ mod tests {
             host_frames: 10,
             client_frames: 9,
             matched: 9,
+            measured_host: 10,
+            measured_matched: 9,
+            fps: Some(119.84),
+            drops: Drops {
+                host: Some(0),
+                client: None,
+            },
             skipped_lines: 1,
             seconds: 60.0,
             clock: None,
@@ -328,81 +535,176 @@ mod tests {
             idle_minutes: 12.0,
             on_ac: true,
             cpu_load_pct: 4.0,
+            free_ram_gb: 5.5,
             policy: Policy { bench_ok },
         }
     }
 
-    fn rows() -> Vec<GateRow> {
-        vec![
-            GateRow {
-                stage: "capture",
-                base_p99: Some(1.0),
-                run_p99: Some(3.0),
-                regressed: true,
-            },
-            GateRow {
-                stage: "transport",
-                base_p99: None,
-                run_p99: None,
-                regressed: false,
-            },
-        ]
+    fn base(p99: f64, p99_spread: f64) -> BaseStage {
+        BaseStage {
+            n: 14_000,
+            p50: p99,
+            p95: p99,
+            p99,
+            p99_spread,
+        }
     }
 
-    fn run<'a>() -> Run<'a> {
+    fn gate(verdict: Verdict) -> Gate {
+        Gate {
+            verdict,
+            rows: vec![
+                GateRow {
+                    stage: "capture",
+                    base: Some(base(1.0, 0.2)),
+                    run_p99: Some(3.0),
+                    threshold: Some(0.4),
+                    regressed: true,
+                },
+                GateRow {
+                    stage: "transport",
+                    base: None,
+                    run_p99: None,
+                    threshold: None,
+                    regressed: false,
+                },
+            ],
+            caps: vec![
+                CapRow {
+                    name: "cap:p50",
+                    cap_ms: 20.0,
+                    value: Some(12.5),
+                    over: false,
+                },
+                CapRow {
+                    name: "cap:p99",
+                    cap_ms: 40.0,
+                    value: Some(41.0),
+                    over: true,
+                },
+            ],
+            incomplete: vec!["no telemetry drop counter".into()],
+            stale: vec!["android_version".into()],
+            info_changed: vec!["gpu_driver".into()],
+            failed: vec!["cap:p99".into(), "capture".into()],
+            fps_base: Some(120.0),
+        }
+    }
+
+    fn setup() -> Setup {
+        Setup {
+            keys: BTreeMap::from([("windows_build".into(), "10.0.26300".into())]),
+            info: BTreeMap::from([(
+                "gpu_driver".into(),
+                "Intel(R) Iris(R) Xe Graphics 31.0.101.5592|x".into(),
+            )]),
+        }
+    }
+
+    fn run(setup: &Setup) -> Run<'_> {
         Run {
             transport: Transport::Usb,
             date: "2026-12-01",
             commit: "abc1234",
             device: "SM-X906B",
             pattern: "gpu-bars",
+            setup,
         }
     }
 
-    #[test]
-    fn a_failing_valid_run_shows_the_regression_and_budget() {
-        let md = render(
-            &run(),
-            &[guard(true)],
+    fn md(verdict: Verdict, guards: &[Guard]) -> String {
+        let s = setup();
+        render(
+            &run(&s),
+            guards,
             &analysis(),
             None,
-            Verdict::Fail,
-            &rows(),
+            &gate(verdict),
             &quic_overhead(&[]),
-        );
+        )
+    }
+
+    #[test]
+    fn a_failing_valid_run_shows_the_regression_threshold_and_cap() {
+        let md = md(Verdict::Fail, &[guard(true)]);
         assert!(
             md.starts_with("## HIL run 2026-12-01 · USB · `abc1234` · VALID\n"),
             "{md}"
         );
-        assert!(md.contains("**Gate: FAIL"));
         assert!(
-            md.contains("| capture | 10 | 2.00 | 2.00 | 3.00 | 1.50 (over) | 1.00 | REGRESSED |"),
+            md.contains("**Gate: FAIL, confirmed by the rerun: cap:p99, capture"),
             "{md}"
         );
         assert!(
-            md.contains("| transport | 0 | – | – | – | 1.50 | – | – |"),
+            md.contains(
+                "| capture | 10 | 2.00 | 2.00 | 3.00 | 1.50 (over) | 1.00 | 0.20 | 0.40 | REGRESSED |"
+            ),
+            "{md}"
+        );
+        assert!(
+            md.contains("| transport | 0 | – | – | – | 1.50 | – | – | – | – |"),
+            "{md}"
+        );
+        assert!(
+            md.contains("p50 12.50 ms (cap 20) · p99 41.00 ms (cap 40) **OVER**"),
+            "{md}"
+        );
+        assert!(md.contains("host 119.8 fps (baseline 120.0), client records 90.0 % of host frames · telemetry drops: engine 0, app no counter"), "{md}");
+        assert!(md.contains("CPU 4 %, free RAM 5.5 GB → ok"), "{md}");
+        assert!(
+            md.contains("Setup keys: windows_build 10.0.26300 · information: gpu_driver Intel(R) Iris(R) Xe Graphics 31.0.101.5592x · changed since baseline: gpu_driver"),
             "{md}"
         );
         assert!(md.contains("No clock samples"));
         assert!(md.contains("8.5/min"));
-        assert!(md.contains("INCOMPLETE"));
+        assert!(md.contains("INCOMPLETE: PC or tablet bench missing"));
+    }
+
+    #[test]
+    fn every_rerun_verdict_says_what_to_do() {
+        for (v, want) in [
+            (
+                Verdict::Unconfirmed,
+                "**Gate: FIRST FAILURE, rerun needed: cap:p99, capture (run-hil.ps1 -Confirm",
+            ),
+            (
+                Verdict::Flaky,
+                "**Gate: FLAKY: the rerun did not fail the same way (now: cap:p99, capture)",
+            ),
+            (
+                Verdict::Incomplete,
+                "**Gate: INCOMPLETE, rerun needed: no telemetry drop counter**",
+            ),
+            (
+                Verdict::StaleBaseline,
+                "**Gate: STALE BASELINE, not gated: android_version changed",
+            ),
+            (
+                Verdict::UngatedTransport,
+                "**Gate: not gated (USB runs gate after M1-14",
+            ),
+            (
+                Verdict::NoBaseline,
+                "**Gate: SLO cap passed; stages not gated",
+            ),
+        ] {
+            let md = md(v, &[guard(true)]);
+            assert!(md.contains(want), "{v:?}: {md}");
+        }
+        let md = md(Verdict::StaleBaseline, &[guard(true)]);
+        assert!(
+            md.contains("worse (not gated)") && !md.contains("REGRESSED"),
+            "{md}"
+        );
     }
 
     #[test]
     fn a_noisy_run_says_so_and_is_not_gated() {
-        let md = render(
-            &run(),
-            &[guard(true), guard(false)],
-            &analysis(),
-            None,
-            Verdict::Noisy,
-            &rows(),
-            &quic_overhead(&[]),
-        );
+        let md = md(Verdict::Noisy, &[guard(true), guard(false)]);
         assert!(md.contains("· NOISY\n"));
         assert!(md.contains("**Gate: not gated (noisy run"));
-        assert!(md.contains("Check 2: idle 12.0 min, AC, CPU 4 % → noisy"));
-        assert!(md.contains("| 1.00 | worse (not gated) |"), "{md}");
+        assert!(md.contains("Check 2: idle 12.0 min, AC, CPU 4 %, free RAM 5.5 GB → noisy"));
+        assert!(md.contains("| 0.40 | worse (not gated) |"), "{md}");
         assert!(!md.contains("REGRESSED"));
     }
 
@@ -422,15 +724,9 @@ mod tests {
             motion_start_cuts: 1,
         };
         let q = quic_overhead(&[]);
-        let md = render(
-            &run(),
-            &[],
-            &a,
-            Some(&s),
-            Verdict::OtherPattern,
-            &rows(),
-            &q,
-        );
+        let st = setup();
+        let g = gate(Verdict::OtherPattern);
+        let md = render(&run(&st), &[], &a, Some(&s), &g, &q);
         assert!(md.contains("**Gate: not gated (only gpu-bars"), "{md}");
         assert!(
             md.contains("· VALID\n")
@@ -450,8 +746,61 @@ mod tests {
             "{md}"
         );
         assert!(md.contains("transitions 2, bitrate cuts within 1 s after one 1 "));
-        let plain = render(&run(), &[], &a, None, Verdict::Noisy, &rows(), &q);
+        let plain = render(&run(&st), &[], &a, None, &gate(Verdict::Noisy), &q);
         assert!(plain.contains("### Feedback silence") && !plain.contains("Scripted"));
+    }
+
+    #[test]
+    fn a_baseline_summary_flags_a_rise_past_the_previous_threshold() {
+        let tb = |encode: Option<BaseStage>, decode: Option<BaseStage>| TransportBaseline {
+            commit: "abc1234".into(),
+            fps: 119.9,
+            r_base_us: 2_000,
+            stages: BTreeMap::from([("encode".into(), encode), ("decode".into(), decode)]),
+            runs: vec![BaseRun {
+                date: "2026-12-21 03:00".into(),
+                commit: "abc1234".into(),
+                seconds: 120.0,
+                fps: 119.9,
+                max_min_rtt_us: 2_000,
+                guards: vec![guard(true), guard(true)],
+                setup: setup(),
+            }],
+        };
+        let old = tb(Some(base(10.0, 0.5)), Some(base(6.0, 0.1)));
+        // encode: T = max(1.0, 0.25, 1.0) = 1.0; +1.5 is past it. decode: +0.2 is within 0.6.
+        let new = tb(Some(base(11.5, 0.4)), Some(base(6.2, 0.1)));
+        let md = baseline_summary(Transport::Wifi, &new, Some(&old));
+        assert!(
+            md.starts_with("## HIL baseline · Wi-Fi · `abc1234` · 5 runs\n"),
+            "{md}"
+        );
+        assert!(
+            md.contains("| encode | 14000 | 11.50 | 11.50 | 11.50 | 0.40 | 10.00 | 1.00 | **RAISED by more than T** |"),
+            "{md}"
+        );
+        assert!(
+            md.contains("| decode | 14000 | 6.20 | 6.20 | 6.20 | 0.10 | 6.00 | 0.60 | within T |"),
+            "{md}"
+        );
+        assert!(
+            md.contains("| capture | 0 | – | – | – | – | – | – | – |"),
+            "{md}"
+        );
+        assert!(
+            md.contains("**Owner approval needed in the PR:** encode"),
+            "{md}"
+        );
+        assert!(md.contains("- Run 2026-12-21 03:00: 120 s, 119.9 fps, largest min RTT 2000 µs, idle 12/12 min, CPU 4/4 %"), "{md}");
+        let first = baseline_summary(Transport::Wifi, &tb(Some(base(1.0, 0.0)), None), None);
+        assert!(
+            first.contains("| encode | 14000 | 1.00 | 1.00 | 1.00 | 0.00 | – | – | new |"),
+            "{first}"
+        );
+        assert!(
+            first.contains("`null` stages") && !first.contains("Owner approval"),
+            "{first}"
+        );
     }
 
     #[test]
@@ -460,5 +809,6 @@ mod tests {
         assert_eq!(label("a|b`c<d>[e](f)\n"), "abcdef");
         assert_eq!(label("|||"), "?");
         assert_eq!(label(&"x".repeat(100)).len(), 40);
+        assert_eq!(value("a/b (c)|`[d]"), "a/b (c)d");
     }
 }

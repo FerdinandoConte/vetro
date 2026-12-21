@@ -45,18 +45,18 @@ An **unsigned installer** (engine, tray, driver files and FFmpeg libraries, per 
 To check an install by hand, follow [docs/manual-tests/m1.md](docs/manual-tests/m1.md).
 
 ## Measured latency
-Source: a HIL run on the reference hardware (real tablet, real PC) of 2026-12-20, six valid runs on a quiet PC, as posted on the [M1 tracking issue #14](https://github.com/FerdinandoConte/vetro/issues/14) and in [this comparison](https://github.com/FerdinandoConte/vetro/pull/119#issuecomment-7897573056). Conditions: **Wi-Fi**, test pattern `gpu-bars` (bars always moving), 2960×1848 at 120 Hz, 120 s per run, PC on AC power and idle (ADR-0012 validity rule).
+Source: a HIL run on the reference hardware (real tablet, real PC) of 2026-12-20, four valid runs on a quiet PC (two on `main` be5418e, two on the build with the drop counter, now merged), as posted on the [M1 tracking issue #14](https://github.com/FerdinandoConte/vetro/issues/14) and in [this comparison](https://github.com/FerdinandoConte/vetro/pull/119#issuecomment-7897573056). Conditions: **Wi-Fi**, test pattern `gpu-bars` (bars always moving), 2960×1848 at 120 Hz, 120 s per run, PC on AC power and idle (ADR-0012 validity rule).
 
 | Stage (ms) | p50 | p99 |
 |---|---|---|
-| Encode (GPU) | 6.8 – 7.0 | 20.4 – 22.4 |
+| Encode (GPU) | 6.9 – 7.0 | 20.4 – 20.7 |
 | Transport (Wi-Fi) | 4.6 – 5.2 | 10.6 – 33.5 |
 | Decode (tablet) | 6.9 – 7.2 | 10.5 – 12.2 |
 | **Total, capture to the tablet's render call** | **≈ 19 – 20** | **36 – 52** |
 
 **This is not glass-to-glass.** "Total" runs from the start of capture to the moment the tablet hands the frame to its display; it leaves out the panel's own vsync wait and scan-out, so real glass-to-glass latency is higher (ARCHITECTURE R12). The glass-to-glass SLO for Wi-Fi is p50 ≤ 30 ms and p99 ≤ 80 ms ([ADR-0012](docs/adr/0012-latency-slo-measurement.md)); it is checked with a high-speed camera, and that camera measurement of Vetro has not been done yet. The p99 moves from run to run with the Wi-Fi tail. There are no valid USB numbers yet: the earlier runs labelled USB went over Wi-Fi.
 
-Also measured live on the real desktop (2026-12-20, [#23](https://github.com/FerdinandoConte/vetro/issues/23)): a still desktop produces 0 frames, a moving window about 109 frames/s (lid closed, virtual monitor the only screen), capture p50 0.4 ms. Touch/pen injection on the PC takes p50 0.6 ms ([#24](https://github.com/FerdinandoConte/vetro/issues/24)).
+Also measured live on the real desktop (2026-12-20, [#23](https://github.com/FerdinandoConte/vetro/issues/23)): a still desktop produces 0 frames, a moving window about 109 frames/s (lid closed, virtual monitor the only screen), capture p50 0.4 ms. Touch/pen injection on the PC takes p50 0.80 ms, p99 6.87 ms (last probe run on the PR head, [#24](https://github.com/FerdinandoConte/vetro/issues/24)).
 
 ## Known limitations
 - **Administrator windows ignore touch and pen** (Task Manager, installers, UAC prompts): Windows blocks input from a normal program into them (UIPI). A privileged service lifts this later ([ADR-0009](docs/adr/0009-input-injection.md)).

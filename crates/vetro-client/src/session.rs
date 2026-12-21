@@ -24,7 +24,7 @@ use vetro_protocol::messages::{
     Display, KeyframeRequest, MAX_CODECS, PairToken, Profile, StreamMessage, TelemetryDrops,
     TelemetryMessage,
 };
-use vetro_protocol::{PushOutcome, Reassembler, ReassemblerConfig};
+use vetro_protocol::{PushOutcome, Reassembler, ReassemblerConfig, warm_up_fec};
 use vetro_transport::{Client, ClientLink, MsgSender, close_code};
 
 /// What the session needs to know about the host and this device.
@@ -269,7 +269,7 @@ async fn run_session<D: Decoder>(
         let mut cursor_seq: Option<u32> = None;
         let mut sync_tick = tokio::time::interval(CLOCK_SYNC_INTERVAL);
         sync_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        // Replaced by one frame interval on `Configure`.
+        // Replaced by the reassembler's expire period (half a frame interval) on `Configure`.
         let mut expire_tick = tokio::time::interval(Duration::from_secs(1));
         let mut feedback_tick = tokio::time::interval(feedback::INTERVAL);
         feedback_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -297,7 +297,7 @@ async fn run_session<D: Decoder>(
                         decoder.configure(&c, events).map_err(Error::Decoder)?;
                         let mut v = Video::new(&c, clock.now_us());
                         feedback_tick.reset();
-                        expire_tick = tokio::time::interval(Duration::from_micros(v.keys.interval_us));
+                        expire_tick = tokio::time::interval(Duration::from_micros(v.reassembler.expire_period_us()));
                         expire_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
                         if let Some(id) = early.take() {
                             v.keys.want(id, false);
@@ -500,6 +500,9 @@ struct Video {
 
 impl Video {
     fn new(c: &Configure, now_us: u64) -> Self {
+        // Session start, not the first lost fragment (#77).
+        // No logging here; on an error the first FEC use builds the tables, as before #77.
+        let _ = warm_up_fec();
         let cfg = ReassemblerConfig::for_refresh(c.refresh_mhz);
         Self {
             keys: Keys::new(cfg.frame_timeout_us.max(1)),

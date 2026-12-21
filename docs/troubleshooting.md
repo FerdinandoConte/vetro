@@ -11,7 +11,7 @@ The first time the engine runs (and again for every copy of it started from a ne
 1. **Before answering**, make sure your Wi-Fi is a **Private** network: Settings, Network & internet, Wi-Fi, your network, **Network profile type: Private**. Windows often marks a new network as Public, and then the firewall blocks the tablet.
 2. In the prompt, tick **Private networks** only and clear **Public networks**, then press **Allow access**. The tablet then reaches the PC at home, but not on café, train or campus networks.
 3. If you closed the prompt or pressed Cancel, Windows blocks that copy of the engine and the tablet shows "Connection failed". Open Windows Security, Firewall & network protection, **Allow an app through firewall**, press **Change settings** (administrator prompt), find `vetro-engine` and tick **Private** only. If it is not listed, start the engine again and answer the prompt.
-4. USB tethering has the same rule: the cable network must be Private (the one-time step is in GUIDA section 14 quater, which arrives with [#28](https://github.com/FerdinandoConte/vetro/issues/28)).
+4. USB tethering is different: Windows makes the cable a new Public network at every tethering session, so the cable gets its own firewall rule instead (engine only, UDP only, Public only, the tethering adapter only, local subnet only), created once by the owner (GUIDA section 14 quater, [ADR-0023](adr/0023-tethering-firewall-rule.md)). A `-Transport usb` HIL run prints the exact line when the rule is missing.
 
 ## The tablet shows "Connection failed"
 

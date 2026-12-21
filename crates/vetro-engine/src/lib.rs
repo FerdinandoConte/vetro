@@ -77,6 +77,26 @@ pub(crate) fn log(args: fmt::Arguments<'_>) {
     eprintln!("vetro-engine: {args}");
 }
 
+/// Registers the calling hot-path thread with MMCSS (section 10) until the guard drops. Called
+/// once at thread start, before the loop. A failure is logged once per process and the thread
+/// runs on at normal priority.
+#[cfg(windows)]
+fn mmcss() -> Option<vetro_encode::mmcss::Mmcss> {
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    vetro_encode::mmcss::Mmcss::register(vetro_encode::mmcss::TASK)
+        .inspect_err(|e| {
+            if !LOGGED.swap(true, Ordering::Relaxed) {
+                log(format_args!("{e}; hot-path threads run at normal priority"));
+            }
+        })
+        .ok()
+}
+
+#[cfg(not(windows))]
+fn mmcss() -> Option<()> {
+    None
+}
+
 /// A running stream: the source thread and the rate controller that retargets it.
 struct Stream {
     pump: Pump,

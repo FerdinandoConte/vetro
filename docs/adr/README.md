@@ -25,3 +25,4 @@ One file per decision. Format: Status · Context · Decision · Consequences · 
 | [0020](0020-own-minimal-ffmpeg-build.md) | Own minimal, reproducible LGPL FFmpeg build in CI, full linked closure in the notices (refines 0005, 0014) |
 | [0021](0021-vdd-control-through-windows.md) | Control the virtual monitor through the Windows display configuration (amends 0003, 0017) |
 | [0022](0022-tethering-route-owner-step.md) | The engine reports a stolen default route; the owner fixes it once (amends 0007) |
+| [0023](0023-tethering-firewall-rule.md) | A firewall rule scoped to the tethering adapter replaces the Private profile step (amends 0022) |

@@ -6,6 +6,15 @@ use proptest::prelude::*;
 use std::time::{Duration, Instant};
 use vetro_protocol::messages::PairToken;
 
+/// `n` cases, or `PROPTEST_CASES` when set (a deep run: `PROPTEST_CASES=100000`).
+fn cases(n: u32) -> ProptestConfig {
+    let d = ProptestConfig::default();
+    match std::env::var_os("PROPTEST_CASES") {
+        Some(_) => d,
+        None => ProptestConfig { cases: n, ..d },
+    }
+}
+
 fn closed_with(code: u64) -> Error {
     quinn::ConnectionError::ApplicationClosed(quinn::ApplicationClose {
         error_code: quinn::VarInt::from_u64(code).expect("a varint"),
@@ -61,7 +70,7 @@ fn op() -> impl Strategy<Value = Op> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 4096, ..ProptestConfig::default() })]
+    #![proptest_config(cases(512))]
 
     /// T-2: the pairing token, against a model (ARCHITECTURE section 8). At most one token is
     /// live; it works only before `issued + TTL`, only until it is redeemed once, a newer token

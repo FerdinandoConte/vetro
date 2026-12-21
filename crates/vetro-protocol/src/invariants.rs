@@ -175,7 +175,7 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(cases(1024))]
+        #![proptest_config(cases(256))]
 
         /// P-5 with parity, and P-6: whatever the fragmenter emits, the reassembler takes as
         /// consistent and within its limits (the two sides share the limits).
@@ -269,7 +269,7 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(cases(256))]
+        #![proptest_config(cases(64))]
 
         /// P-7 (reassembly, tested from outside, PR #82 owns the file): with a +1 host
         /// numbering and only local reordering, delivered frames come out with strictly

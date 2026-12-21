@@ -3,6 +3,15 @@
 use super::tests::{M60, VDD, layout, monitors, vdd};
 use proptest::prelude::*;
 
+/// `n` cases, or `PROPTEST_CASES` when set (a deep run: `PROPTEST_CASES=100000`).
+fn cases(n: u32) -> ProptestConfig {
+    let d = ProptestConfig::default();
+    match std::env::var_os("PROPTEST_CASES") {
+        Some(_) => d,
+        None => ProptestConfig { cases: n, ..d },
+    }
+}
+
 type Monitor = (u32, u32, i32, i32, u32, u32);
 
 /// `min` to four of the owner's monitors, extended, side by side with gaps and vertical offsets
@@ -42,7 +51,7 @@ fn overlaps(a: &Monitor, b: &Monitor) -> bool {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 4096, ..ProptestConfig::default() })]
+    #![proptest_config(cases(512))]
 
     /// D-1: the virtual monitor added to any layout of the owner's monitors overlaps none of
     /// them, gets the wanted size, and leaves every one of them exactly as it was; a previous

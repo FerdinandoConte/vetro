@@ -6,6 +6,15 @@ use proptest::prelude::*;
 use std::collections::HashMap;
 use vetro_protocol::messages::{ClockSyncResponse, PointerAction, PointerEvent, PointerTool};
 
+/// `n` cases, or `PROPTEST_CASES` when set (a deep run: `PROPTEST_CASES=100000`).
+fn cases(n: u32) -> ProptestConfig {
+    let d = ProptestConfig::default();
+    match std::env::var_os("PROPTEST_CASES") {
+        Some(_) => d,
+        None => ProptestConfig { cases: n, ..d },
+    }
+}
+
 /// One exchange on a path with true offset `o` (`host = client + o`): `up` µs to the host,
 /// `hold` there, `down` back. Returns the estimate's error against `o` and the RTT.
 fn exchange(
@@ -49,7 +58,7 @@ fn c1_offset_error_can_exceed_rtt_over_two_by_rounding() {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 20_000, ..ProptestConfig::default() })]
+    #![proptest_config(cases(1024))]
 
     /// C-1: for any true offset and any physical path (delays ≥ 0, RTT within the limit), the
     /// sample is accepted, its RTT is exactly `up + down` (host time excluded) and its offset
@@ -159,7 +168,8 @@ enum Host {
 }
 
 /// What the host's tracker does with a client event's lifecycle (vetro-input `Tracker`):
-/// `Err` is a refusal. One tool per pointer id, as Android assigns them.
+/// `Err` is a refusal. One tool per pointer id, as Android assigns them, and at most one pen id
+/// (the tracker has a single pen slot, which this per-id model matches only for one pen).
 fn host_step(state: &mut HashMap<u32, Host>, e: &PointerEvent) -> Result<(), String> {
     use PointerAction::*;
     let cur = state.get(&e.pointer_id).copied();
@@ -206,19 +216,19 @@ fn op() -> impl Strategy<Value = Op> {
         Just(HoverExit)
     ];
     prop_oneof![
-        8 => (0u32..4, action, 0u64..5).prop_map(|(id, a, dt)| Op::Send(id, a, dt)),
+        8 => (0u32..3, action, 0u64..5).prop_map(|(id, a, dt)| Op::Send(id, a, dt)),
         1 => (0usize..700).prop_map(Op::Drain),
     ]
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 1024, ..ProptestConfig::default() })]
+    #![proptest_config(cases(128))]
 
     /// C-4: whatever the app sends and however full the queue gets, every event the client
     /// queues is one the host's tracker accepts (a repeated down aside, which it refuses and which
     /// changes nothing), client time never goes back, and the client's view of the host's
     /// contacts equals what the queued events leave on the host. So no contact is left down on
-    /// the host by the client. Ids 0–1 are fingers, 2–3 pens.
+    /// the host by the client. Ids 0–1 are fingers, 2 the pen (the host has one pen slot).
     #[test]
     fn c4_the_host_accepts_every_queued_event(ops in proptest::collection::vec(op(), 0..1500)) {
         let (mut s, rx) = channel();

@@ -7,13 +7,14 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use vetro_client::clock::Clock;
 use vetro_client::session::{self, Config, End, Error};
-use vetro_client::telemetry::Stats;
+use vetro_client::telemetry::{Stats, StatsSnapshot};
 use vetro_client::{Decoder, DecoderError, DecoderEvent, DecoderEvents};
 use vetro_protocol::Fragmenter;
 use vetro_protocol::datagram::{FrameFlags, FrameInfo};
 use vetro_protocol::messages::{
     Bye, ByeReason, ClientFrameTimes, ClockSyncResponse, Configure, ControlMessage, Display,
-    LINK_FEEDBACK_INTERVAL_US, PairToken, Profile, TelemetryMessage,
+    InputMessage, LINK_FEEDBACK_INTERVAL_US, PairToken, PointerAction, PointerEvent, PointerTool,
+    Profile, TelemetryMessage,
 };
 use vetro_transport::{
     Client, Error as TransportError, Fingerprint, Host, HostSession, Identity, MsgReceiver,
@@ -113,6 +114,7 @@ impl Rig {
             pair_token,
             display: DISPLAY,
             clock: self.clock,
+            input: None,
         }
     }
 
@@ -376,6 +378,52 @@ async fn frames_arrive_in_order_with_telemetry_and_clock_sync_then_stop() {
     assert_eq!(close_code_of(h.closed().await), Some(close_code::NORMAL));
 }
 
+#[tokio::test]
+async fn touches_reach_the_host_in_order_and_stale_ones_do_not() {
+    let rig = Rig::new(true);
+    let (mut input, rx) = vetro_client::input::channel();
+    let touch = |ts, action| PointerEvent {
+        client_ts_us: ts,
+        pointer_id: 4,
+        tool: PointerTool::Finger,
+        action,
+        x: 1,
+        y: 2,
+        pressure: 0,
+        tilt_x: 0,
+        tilt_y: 0,
+        rotation_deg: 0,
+        buttons: 0,
+    };
+    // Before the connection: stale by the time it exists.
+    input.send(touch(1, PointerAction::Down));
+    let cfg = Config {
+        input: Some(rx),
+        ..rig.config(None)
+    };
+    let run = spawn(&rig, cfg, vec![], None, false);
+    let h = configured(&rig, &run).await;
+    input.send(touch(10, PointerAction::Down));
+    input.send(touch(11, PointerAction::Move));
+    input.send(touch(12, PointerAction::Up));
+    let mut rx = loop {
+        if let PeerStream::Input(rx) = within(h.accept_stream()).await.unwrap() {
+            break rx;
+        }
+    };
+    let mut got = Vec::new();
+    while got.len() < 3 {
+        let Some(InputMessage::Batch(b)) = within(rx.recv()).await.unwrap() else {
+            panic!("input stream ended");
+        };
+        got.extend(b.into_iter().map(|e| (e.client_ts_us, e.action)));
+    }
+    use PointerAction::*;
+    assert_eq!(got, [(10, Down), (11, Move), (12, Up)]);
+    run.stop.send(()).unwrap();
+    assert_eq!(within(run.task).await.unwrap().unwrap(), End::Stopped);
+}
+
 /// The client's telemetry stream (input comes first, section 7.1).
 async fn client_telemetry(h: &mut HostSession) -> MsgReceiver<TelemetryMessage> {
     for _ in 0..2 {
@@ -510,6 +558,70 @@ async fn retries_that_fail_before_configure_use_up_the_back_off_then_end_as_a_ho
         "{:?}",
         t.elapsed()
     );
+}
+
+/// The host closes the first session with `code` once the client's `Capabilities` arrived, as
+/// the engine does when the virtual monitor cannot be made; then it accepts nothing more. The
+/// client's result, and how long it took.
+async fn closed_at_setup(code: u32) -> (Result<End, Error>, Duration) {
+    let rig = Rig::new(true);
+    let run = spawn(&rig, rig.config(None), vec![], None, true);
+    let mut h = within(async { rig.host.accept().await.unwrap().establish().await })
+        .await
+        .unwrap();
+    assert!(matches!(
+        within(h.control_rx.recv()).await.unwrap(),
+        Some(ControlMessage::Capabilities(_))
+    ));
+    let t = std::time::Instant::now();
+    h.close(code);
+    let r = within(run.task).await.unwrap();
+    assert!(!run.stats.snapshot().reconnecting, "{r:?}");
+    (r, t.elapsed())
+}
+
+#[tokio::test]
+async fn a_code_5_close_ends_at_once_without_a_retry() {
+    // The PC's virtual display driver is missing or lacks the mode (#88): retrying cannot help.
+    let (r, took) = closed_at_setup(close_code::HOST_SETUP).await;
+    assert!(matches!(r, Err(Error::HostSetup)), "{r:?}");
+    assert!(took < session::Reconnect::FIRST_WAIT, "{took:?}");
+}
+
+#[tokio::test]
+async fn a_code_5_close_during_the_retries_ends_them() {
+    // Code 4, then the retry finds the driver gone: no more attempts.
+    let rig = Rig::new(true);
+    let run = spawn(&rig, rig.config(None), vec![], None, true);
+    let h = configured(&rig, &run).await;
+    h.close(close_code::HOST_ERROR);
+    let mut h = within(async { rig.host.accept().await.unwrap().establish().await })
+        .await
+        .unwrap();
+    assert!(matches!(
+        within(h.control_rx.recv()).await.unwrap(),
+        Some(ControlMessage::Capabilities(_))
+    ));
+    h.close(close_code::HOST_SETUP);
+    let r = within(run.task).await.unwrap();
+    assert!(matches!(r, Err(Error::HostSetup)), "{r:?}");
+}
+
+#[tokio::test]
+async fn an_unknown_close_code_ends_cleanly_without_a_retry() {
+    // What a client built before code 5 sees from a newer host (any code it does not know): a
+    // plain connection end, reported as "failed", with no reconnect.
+    let (r, took) = closed_at_setup(close_code::HOST_SETUP + 1).await;
+    assert!(
+        matches!(
+            &r,
+            Err(Error::Transport(TransportError::Connection(
+                quinn::ConnectionError::ApplicationClosed(_)
+            )))
+        ),
+        "{r:?}"
+    );
+    assert!(took < session::Reconnect::FIRST_WAIT, "{took:?}");
 }
 
 #[tokio::test]
@@ -821,4 +933,282 @@ async fn a_stream_that_does_not_start_with_a_keyframe_requests_one() {
     send(&h, &mut frag, 5, 0);
     expect_frames(&mut run, [5]).await;
     assert_eq!(keyframe_request(&rig, &mut h).await, 4);
+}
+
+/// A session with any decoder; its `frames` stay empty. As in the app it has a thread and a runtime
+/// of its own, so a decoder that blocks does not block the test.
+fn spawn_decoder(rig: &Rig, mut dec: impl Decoder + 'static) -> Running {
+    let (stop, stop_rx) = oneshot::channel::<()>();
+    let stats = Arc::new(Stats::default());
+    let (client, cfg, st) = (rig.client.clone(), rig.config(None), stats.clone());
+    let task = tokio::task::spawn_blocking(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let stop = async {
+                let _ = stop_rx.await;
+            };
+            session::run(&client, &cfg, &mut dec, &st, stop).await
+        })
+    });
+    Running {
+        task,
+        stop,
+        frames: mpsc::unbounded_channel().1,
+        stats,
+    }
+}
+
+async fn until(stats: &Stats, ready: impl Fn(&StatsSnapshot) -> bool) {
+    within(async {
+        while !ready(&stats.snapshot()) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+}
+
+/// Takes every access unit and never puts a frame out, like a codec that hangs (#91). When it is
+/// configured again, the codec it replaces reports a frame and an error, as a teardown may.
+struct SilentDecoder {
+    events: Option<DecoderEvents>,
+    configured: mpsc::UnboundedSender<()>,
+}
+
+impl SilentDecoder {
+    fn new() -> (Self, mpsc::UnboundedReceiver<()>) {
+        let (configured, rx) = mpsc::unbounded_channel();
+        let events = None;
+        (Self { events, configured }, rx)
+    }
+}
+
+impl Decoder for SilentDecoder {
+    fn profiles(&self) -> Vec<Profile> {
+        vec![Profile::HevcMain, Profile::H264High]
+    }
+
+    fn configure(&mut self, _: &Configure, events: DecoderEvents) -> Result<(), DecoderError> {
+        if let Some(old) = self.events.replace(events) {
+            old.send(DecoderEvent::Decoded {
+                frame_id: 0,
+                at_us: old.now_us(),
+                render_pending: false,
+            });
+            old.send(DecoderEvent::Error(DecoderError {
+                what: "replaced codec",
+                code: -1,
+            }));
+        }
+        let _ = self.configured.send(());
+        Ok(())
+    }
+
+    fn decode(&mut self, _: &FrameInfo, _: &[u8]) -> Result<bool, DecoderError> {
+        Ok(true)
+    }
+}
+
+#[tokio::test]
+async fn a_decoder_that_puts_nothing_out_is_a_stall_and_an_idle_stream_is_not() {
+    let rig = Rig::new(true);
+    let (dec, _) = SilentDecoder::new();
+    let run = spawn_decoder(&rig, dec);
+    let h = configured(&rig, &run).await;
+
+    // No frames, as with a still picture: the loop keeps giving signs of life.
+    let first = run.stats.snapshot().alive_us;
+    until(&run.stats, |s| s.alive_us != first).await;
+    assert!(!run.stats.snapshot().stalled(rig.clock.now_us()));
+
+    // A few frames, then a still picture.
+    let mut frag = Fragmenter::new();
+    for id in 0..30 {
+        send(&h, &mut frag, id, 0);
+    }
+    until(&run.stats, |s| s.frames_complete == 30).await;
+    assert!(!run.stats.snapshot().stalled(rig.clock.now_us()));
+    until(&run.stats, |s| s.stalled(rig.clock.now_us())).await;
+    let alive_us = run.stats.snapshot().alive_us;
+    assert!(rig.clock.now_us() - alive_us < StatsSnapshot::STALL_US);
+
+    run.stop.send(()).unwrap();
+    assert!(matches!(within(run.task).await.unwrap(), Ok(End::Stopped)));
+}
+
+#[tokio::test]
+async fn what_a_replaced_codec_reports_does_not_reach_the_new_stream() {
+    let rig = Rig::new(true);
+    let (dec, mut dec_configured) = SilentDecoder::new();
+    let run = spawn_decoder(&rig, dec);
+    let mut h = configured(&rig, &run).await;
+    within(dec_configured.recv()).await.unwrap();
+    configure(&mut h).await;
+    within(dec_configured.recv()).await.unwrap();
+
+    // The loop goes on, past anything the old codec left in the queue.
+    let mut frag = Fragmenter::new();
+    send(&h, &mut frag, 0, 0);
+    until(&run.stats, |s| {
+        s.frames_complete == 1 || run.task.is_finished()
+    })
+    .await;
+    let alive_us = run.stats.snapshot().alive_us;
+    until(&run.stats, |s| {
+        s.alive_us != alive_us || run.task.is_finished()
+    })
+    .await;
+    assert!(!run.task.is_finished(), "the old codec's error is ignored");
+    assert_eq!(
+        run.stats.snapshot().frames_decoded,
+        0,
+        "and so is its frame"
+    );
+}
+
+/// Blocks in `profiles` or `configure` until the gate opens, then fails to configure.
+struct BlockedDecoder {
+    in_profiles: bool,
+    gate: std::sync::mpsc::Receiver<()>,
+}
+
+impl BlockedDecoder {
+    fn new(in_profiles: bool) -> (Self, std::sync::mpsc::Sender<()>) {
+        let (open, gate) = std::sync::mpsc::channel();
+        (Self { in_profiles, gate }, open)
+    }
+
+    fn wait(&self) {
+        let _ = self.gate.recv_timeout(TIMEOUT);
+    }
+}
+
+impl Decoder for BlockedDecoder {
+    fn profiles(&self) -> Vec<Profile> {
+        if self.in_profiles {
+            self.wait();
+        }
+        vec![Profile::HevcMain, Profile::H264High]
+    }
+
+    fn configure(&mut self, _: &Configure, _: DecoderEvents) -> Result<(), DecoderError> {
+        self.wait();
+        Err(DecoderError {
+            what: "configure",
+            code: -7,
+        })
+    }
+
+    fn decode(&mut self, _: &FrameInfo, _: &[u8]) -> Result<bool, DecoderError> {
+        unreachable!("never configured")
+    }
+}
+
+/// True if the session thread stands still and reads as stalled 2 s after its last sign of life.
+async fn stuck(stats: &Stats) -> bool {
+    let a = stats.snapshot();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let b = stats.snapshot();
+    let limit = b.alive_us + StatsSnapshot::STALL_US;
+    a.alive_us == b.alive_us && !b.stalled(limit) && b.stalled(limit + 1)
+}
+
+#[tokio::test]
+async fn a_hang_in_configure_is_a_stall_and_the_pairing_counts_even_if_it_then_fails() {
+    let rig = Rig::new(true);
+    let (dec, open) = BlockedDecoder::new(false);
+    let run = spawn_decoder(&rig, dec);
+    // Returns only once `streaming` is set, which is what `nativePaired` reads.
+    let _h = configured(&rig, &run).await;
+    assert!(stuck(&run.stats).await);
+
+    open.send(()).unwrap();
+    match within(run.task).await.unwrap() {
+        Err(Error::Decoder(e)) => assert_eq!(e.code, -7),
+        other => panic!("expected a decoder error, got {other:?}"),
+    }
+    let s = run.stats.snapshot();
+    assert!(s.streaming && !s.reconnecting);
+}
+
+#[tokio::test]
+async fn a_hang_while_probing_the_codecs_is_a_stall() {
+    let rig = Rig::new(true);
+    let (dec, _open) = BlockedDecoder::new(true);
+    let run = spawn_decoder(&rig, dec);
+    // Not awaited first: the blocked thread may still have to finish the host's setup.
+    let host = async {
+        let _h = rig.host.accept().await.unwrap().establish().await;
+        std::future::pending::<()>().await
+    };
+    let probe = async {
+        until(&run.stats, |s| s.alive_us != 0).await;
+        stuck(&run.stats).await
+    };
+    tokio::select! {
+        () = host => unreachable!(),
+        stuck = probe => assert!(stuck),
+    }
+    assert!(!run.stats.snapshot().streaming);
+}
+
+/// The pointer and the secure-desktop state reach the overlay the app polls (M1-9): positions
+/// by datagram, newest first; the shape and `CaptureState` on the control stream.
+#[tokio::test]
+async fn cursor_and_secure_desktop_reach_the_overlay() {
+    use vetro_protocol::datagram::CursorPosition;
+    use vetro_protocol::messages::{CaptureState, CursorShape};
+
+    let rig = Rig::new(true);
+    let run = start(&rig, None, vec![]);
+    let mut h = configured(&rig, &run).await;
+    let overlay = || run.stats.overlay.word();
+    assert_eq!(overlay(), 0, "nothing yet");
+    let shape = CursorShape {
+        width: 2,
+        height: 1,
+        hotspot_x: 1,
+        hotspot_y: 0,
+        rgba: vec![9; 8],
+    };
+    h.control_tx
+        .send(&ControlMessage::CursorShape(shape.clone()))
+        .await
+        .unwrap();
+    h.control_tx
+        .send(&ControlMessage::CaptureState(CaptureState::SecureDesktop))
+        .await
+        .unwrap();
+    for (seq, x) in [(1, 10), (3, 30), (2, 20)] {
+        let pos = CursorPosition {
+            seq,
+            x,
+            y: -4,
+            visible: true,
+        };
+        h.send_cursor(&pos).unwrap();
+    }
+    // Shape generation 1, secure, known and visible, at (30, -4): seq 2 came late.
+    let want = 1 << 40 | 1 << 34 | 0b11 << 32 | u64::from(-4i16 as u16) << 16 | 30;
+    within(async {
+        while overlay() != want {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+    assert_eq!(run.stats.overlay.shape().as_deref(), Some(&shape));
+    h.control_tx
+        .send(&ControlMessage::CaptureState(CaptureState::Live))
+        .await
+        .unwrap();
+    within(async {
+        while overlay() & 1 << 34 != 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+    run.stop.send(()).unwrap();
+    within(run.task).await.unwrap().unwrap();
 }

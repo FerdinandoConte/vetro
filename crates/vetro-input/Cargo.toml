@@ -1,0 +1,35 @@
+[package]
+name = "vetro-input"
+description = "Vetro input injection: contact tracking and the Windows synthetic pointer backend"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+vetro-protocol = { path = "../vetro-protocol" }
+
+# The same crate and version as vetro-display and vetro-encode.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Threading",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_Pointer",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+proptest = { version = "1.11.0", default-features = false, features = ["std"] }
+
+# The inject_probe example: its own window on the virtual monitor records what Windows delivers.
+[target.'cfg(windows)'.dev-dependencies]
+vetro-display = { path = "../vetro-display" }
+windows = { version = "0.62.2", features = [
+    "Win32_System_LibraryLoader",
+    "Win32_System_Performance",
+] }

@@ -31,6 +31,13 @@ impl<M: StreamMessage> MsgSender<M> {
         Ok(())
     }
 
+    /// Queues bytes as given, unchecked. Tests only: a peer that breaks the framing.
+    #[cfg(feature = "test-util")]
+    pub async fn send_raw(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        self.stream.write_all(bytes).await?;
+        Ok(())
+    }
+
     /// Ends the stream cleanly after everything queued.
     pub fn finish(&mut self) -> Result<(), Error> {
         self.stream

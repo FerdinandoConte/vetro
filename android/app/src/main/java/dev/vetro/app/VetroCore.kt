@@ -11,6 +11,8 @@ object VetroCore {
     const val STATE_FAILED = 4
     const val STATE_HOST_ERROR = 5
     const val STATE_RECONNECTING = 6
+    const val STATE_STALLED = 7
+    const val STATE_HOST_SETUP = 8
 
     init {
         System.loadLibrary("vetro_client")
@@ -35,8 +37,23 @@ object VetroCore {
 
     @JvmStatic external fun nativePaired(handle: Long): Boolean
 
-    /** Once per handle, before the surface is destroyed. */
+    /** Once per handle, before the surface is destroyed. Returns within about 500 ms. */
     @JvmStatic external fun nativeStop(handle: Long)
+
+    /**
+     * Queues [count] touch/pen records of [InputMapper.RECORD] longs from [events] (built by
+     * [InputMapper]); [nowNanos] is System.nanoTime() read just before. UI thread only; never blocks.
+     */
+    @JvmStatic external fun nativeInput(handle: Long, nowNanos: Long, events: LongArray, count: Int)
+
+    /** The PC's pointer and the secure-desktop flag, for [OverlayState.parse]. Cheap: poll it once per vsync. */
+    @JvmStatic external fun nativeOverlay(handle: Long): Long
+
+    /**
+     * The newest pointer shape: width, height, hotspot x, hotspot y, then width × height ARGB colours
+     * row by row; null before the first. Call it when [OverlayState.shapeGeneration] changes.
+     */
+    @JvmStatic external fun nativeCursorShape(handle: Long): IntArray?
 
     // mDNS browse (ARCHITECTURE section 6.2, JNI browse). Hold the WifiManager.MulticastLock
     // from before nativeBrowseStart until after nativeBrowseStop, or nothing is found.

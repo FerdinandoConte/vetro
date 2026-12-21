@@ -1,7 +1,10 @@
 package dev.vetro.app
 
 import android.app.Activity
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.os.Build
 import android.os.Bundle
@@ -9,6 +12,7 @@ import android.os.Handler
 import android.os.Looper
 import android.view.Choreographer
 import android.view.Gravity
+import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.SurfaceHolder
@@ -19,14 +23,19 @@ import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.TextView
+import android.widget.Toast
 import kotlin.math.roundToInt
 
 /**
  * Full-screen stream: an immersive SurfaceView the Rust client decodes into, held at the panel's
  * highest refresh rate, screen kept on, with a small HUD (state and the vsync rate this window
- * really gets; per-stage latency arrives with the telemetry JNI of M1-11). A three-finger tap
- * shows or hides the HUD (ARCHITECTURE section 6.1).
+ * really gets; per-stage latency arrives with the telemetry JNI of M1-11). Touch and pen on the
+ * picture go to the PC ([InputMapper], unbuffered: every sample as the panel reports it); a
+ * three-finger tap also shows or hides the HUD (ARCHITECTURE section 6.1). The PC's pointer is drawn
+ * over the picture (it travels apart from the video), and a banner says when the PC shows its secure
+ * desktop (M1-9).
  */
 class StreamActivity : Activity(), SurfaceHolder.Callback {
     companion object {
@@ -47,6 +56,19 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
     private var vsyncCount = 0
     private var vsyncFps = 0
     private var message = "Connecting..."
+    private var streamW = 0 // the size sent to the host: the panel mode, landscape; the picture keeps this ratio in any window
+    private var streamH = 0
+    private lateinit var root: FrameLayout
+    private val input = InputMapper { records, count ->
+        if (handle != 0L) VetroCore.nativeInput(handle, System.nanoTime(), records, count)
+    }
+    private lateinit var cursor: ImageView
+    private lateinit var blank: View // black cover over the SurfaceView: hiding the SurfaceView itself would destroy its Surface and stop the session
+    private var showPicture = true
+    private lateinit var banner: TextView
+    private var shapeGeneration = 0
+    private var hotspotX = 0
+    private var hotspotY = 0
 
     // The Rust session thread is the only writer of state; reading it here is cheap, so poll.
     private val poll = object : Runnable {
@@ -58,6 +80,7 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
     private val vsync = object : Choreographer.FrameCallback {
         override fun doFrame(frameTimeNanos: Long) {
             vsyncCount++
+            drawOverlay()
             Choreographer.getInstance().postFrameCallback(this)
         }
     }
@@ -72,6 +95,12 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Restored from Recents after the permission was revoked: MainActivity's gate was not passed.
+        if (LocalNetwork.access(Build.VERSION.SDK_INT, checkSelfPermission(LocalNetwork.PERMISSION) == PackageManager.PERMISSION_GRANTED, false) != LocalNetwork.Access.Allowed) {
+            Toast.makeText(this, "Allow local network access in the Vetro app, then connect again.", Toast.LENGTH_LONG).show()
+            finish()
+            return
+        }
         val fp = PairUri.hex(intent.getStringExtra(EXTRA_FP), 32)
         val addr = intent.getStringExtra(EXTRA_HOST)
         val port = intent.getIntExtra(EXTRA_PORT, 0)
@@ -83,15 +112,16 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
         token = PairUri.hex(intent.getStringExtra(EXTRA_TOKEN), 16)
         store = HostStore(this)
 
+        val mode = display?.let { bestMode(it) }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.attributes = window.attributes.also {
             it.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
-            display?.let { d -> it.preferredDisplayModeId = bestMode(d).modeId }
+            mode?.let { m -> it.preferredDisplayModeId = m.modeId }
         }
         // From API 35 (our target) windows are edge-to-edge already and the call is deprecated.
         if (Build.VERSION.SDK_INT < 35) window.setDecorFitsSystemWindows(false)
-        hideSystemBars()
 
+        mode?.let { setStreamSize(it) }
         val surfaceView = SurfaceView(this)
         surfaceView.holder.addCallback(this)
         hud = TextView(this).apply {
@@ -101,13 +131,52 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
             textSize = 14f
             setPadding(24, 12, 24, 12)
         }
-        setContentView(
-            FrameLayout(this).apply {
-                setBackgroundColor(Color.BLACK)
-                addView(surfaceView, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-                addView(hud, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START))
-            },
-        )
+        cursor = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_XY
+            pivotX = 0f
+            pivotY = 0f
+            visibility = View.GONE
+        }
+        blank = View(this).apply {
+            setBackgroundColor(Color.BLACK)
+            visibility = View.GONE
+        }
+        banner = TextView(this).apply {
+            text = "The PC shows its sign-in prompt or a Windows permission prompt, which Vetro cannot show. The picture comes back when it closes."
+            setTextColor(Color.WHITE)
+            setBackgroundColor(0xCC202020.toInt())
+            textSize = 16f
+            gravity = Gravity.CENTER
+            setPadding(32, 20, 32, 20)
+            visibility = View.GONE
+        }
+        root = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            addView(surfaceView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER))
+            addView(blank, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            addView(cursor, FrameLayout.LayoutParams(0, 0, Gravity.TOP or Gravity.START))
+            addView(banner, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
+            addView(hud, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START))
+            // MediaCodec scales to the whole surface, so the surface itself takes the stream's shape.
+            addOnLayoutChangeListener { _, l, t, r, b, _, _, _, _ ->
+                val p = Letterbox.fit(r - l, b - t, streamW, streamH)
+                input.picture = p // the same rectangle the picture is drawn in
+                // Edge swipes over the picture are input, not system gestures (Android caps how much it honours).
+                systemGestureExclusionRects = listOf(Rect(p.left, p.top, p.left + p.width, p.top + p.height))
+                val lp = surfaceView.layoutParams
+                if (p.width > 0 && (lp.width != p.width || lp.height != p.height)) {
+                    lp.width = p.width
+                    lp.height = p.height
+                    surfaceView.layoutParams = lp
+                }
+            }
+        }
+        // Touches start on the SurfaceView, which does not take them, so they come back to root.
+        root.setOnTouchListener { _, ev -> onPointer(ev) }
+        root.setOnHoverListener { _, ev -> input.onMotion(ev) }
+        setContentView(root)
+        root.requestUnbufferedDispatch(InputDevice.SOURCE_CLASS_POINTER) // once attached to the window
+        hideSystemBars() // after setContentView: before it there is no decor view and the platform getter throws (issue #20)
         showHud()
     }
 
@@ -129,7 +198,8 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
         super.onPause()
     }
 
-    override fun onTouchEvent(event: MotionEvent): Boolean {
+    private fun onPointer(event: MotionEvent): Boolean {
+        input.onMotion(event)
         if (event.actionMasked == MotionEvent.ACTION_POINTER_DOWN && event.pointerCount == 3) {
             hudVisible = !hudVisible
             showHud()
@@ -142,6 +212,16 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
             it.hide(WindowInsets.Type.systemBars())
             it.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         }
+    }
+
+    /** The stream is the panel mode in landscape, whatever the window's shape. Returns true when the size changed. */
+    private fun setStreamSize(m: android.view.Display.Mode): Boolean {
+        val w = maxOf(m.physicalWidth, m.physicalHeight)
+        val h = minOf(m.physicalWidth, m.physicalHeight)
+        val changed = w != streamW || h != streamH
+        streamW = w
+        streamH = h
+        return changed
     }
 
     /** The highest refresh rate the panel offers at its current resolution. */
@@ -158,6 +238,7 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
         if (handle != 0L) return
         val d = display ?: return
         val mode = bestMode(d)
+        if (setStreamSize(mode)) root.requestLayout() // the mode changed while the activity was away
         // Ask the compositor to hold the panel at the stream rate. API 30 has no strategy argument;
         // from API 31 CHANGE_FRAME_RATE_ALWAYS also lets it switch modes (even with a visible seam) to get there.
         if (Build.VERSION.SDK_INT >= 31) {
@@ -169,8 +250,6 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
         } else {
             holder.surface.setFrameRate(mode.refreshRate, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
         }
-        val w = maxOf(mode.physicalWidth, mode.physicalHeight)
-        val h = minOf(mode.physicalWidth, mode.physicalHeight) // the activity is landscape
         handle = VetroCore.nativeStart(
             holder.surface,
             host.address,
@@ -178,20 +257,29 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
             host.fingerprint,
             token,
             filesDir.resolve("identity.bin").path,
-            w,
-            h,
+            streamW,
+            streamH,
             (mode.refreshRate * 1000).roundToInt(),
             resources.displayMetrics.densityDpi,
         )
+        input.reset() // the new session's host has no pointers
+        showPicture = true
+        blank.visibility = View.GONE
         message = if (handle == 0L) "Invalid connection settings." else "Connecting to ${host.address}:${host.port}..."
         if (handle != 0L) ui.post(poll)
         showHud()
     }
 
-    /** Stops the session first: the Surface must outlive the Rust decoder that writes into it. */
+    /**
+     * Stops the session first, so the Rust decoder normally ends before its Surface does. That waits
+     * at most 500 ms; after that the session thread's own window reference keeps the window valid.
+     */
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         ui.removeCallbacks(poll)
         if (handle == 0L) return
+        cursor.visibility = View.GONE
+        banner.visibility = View.GONE
+        shapeGeneration = 0 // the next session sends its own shape
         savePairing()
         VetroCore.nativeStop(handle)
         handle = 0L
@@ -211,21 +299,52 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
 
     private fun refresh() {
         savePairing()
-        message = when (VetroCore.nativeState(handle)) {
+        val state = VetroCore.nativeState(handle)
+        showPicture = PictureGate.show(state)
+        blank.visibility = if (showPicture) View.GONE else View.VISIBLE
+        message = when (state) {
             VetroCore.STATE_CONNECTING -> "Connecting to ${host.address}:${host.port}..."
             VetroCore.STATE_STREAMING -> "Streaming"
             VetroCore.STATE_ENDED -> "The session ended."
             VetroCore.STATE_NOT_PAIRED -> "Not paired: the code was wrong, used or expired. Go back and pair again."
-            VetroCore.STATE_HOST_ERROR -> "PC error: the PC could not keep encoding the video. Go back and connect again."
+            VetroCore.STATE_HOST_ERROR -> "PC error: the PC could not start or keep the stream. Open Vetro on the PC to see why, then connect again."
             VetroCore.STATE_RECONNECTING -> "PC error: reconnecting..."
+            VetroCore.STATE_STALLED -> "No picture: the stream is stuck. Go back and connect again."
+            VetroCore.STATE_HOST_SETUP -> "The PC is not ready for this tablet: its virtual monitor is missing or does not offer this screen mode. Look at Vetro on the PC to fix it, then connect again."
             else -> "Connection failed. Check the Wi-Fi, the address and that the PC engine is running."
         }
         showHud()
     }
 
+    /** Once per vsync: the PC's pointer over the picture, and the secure-desktop banner. */
+    private fun drawOverlay() {
+        if (handle == 0L) return
+        val o = OverlayState.parse(VetroCore.nativeOverlay(handle))
+        banner.visibility = if (o.secureDesktop && showPicture) View.VISIBLE else View.GONE
+        if (o.shapeGeneration != shapeGeneration) {
+            shapeGeneration = o.shapeGeneration
+            VetroCore.nativeCursorShape(handle)?.let { s ->
+                val (w, h) = s[0] to s[1]
+                hotspotX = s[2]
+                hotspotY = s[3]
+                cursor.setImageBitmap(Bitmap.createBitmap(s, 4, w, w, h, Bitmap.Config.ARGB_8888))
+                cursor.layoutParams = cursor.layoutParams.also { it.width = w; it.height = h }
+            }
+        }
+        val show = showPicture && o.known && o.visible && shapeGeneration != 0
+        cursor.visibility = if (show) View.VISIBLE else View.GONE
+        if (!show) return
+        val picture = Letterbox.fit(root.width, root.height, streamW, streamH)
+        val p = CursorMap.place(picture, streamW, o.x, o.y, hotspotX, hotspotY)
+        cursor.translationX = p.left
+        cursor.translationY = p.top
+        cursor.scaleX = p.scale
+        cursor.scaleY = p.scale
+    }
+
     private fun showHud() {
         // Problems stay on screen even with the HUD switched off.
-        val problem = message.startsWith("Not paired") || message.startsWith("PC error") || message.startsWith("Connection failed") || message.startsWith("Invalid")
+        val problem = message.startsWith("Not paired") || message.startsWith("PC error") || message.startsWith("Connection failed") || message.startsWith("No picture") || message.startsWith("Invalid")
         hud.visibility = if (hudVisible || problem) View.VISIBLE else View.GONE
         val rate = display?.refreshRate?.roundToInt() ?: 0
         hud.text = "$message\npanel $rate Hz, vsync $vsyncFps/s"

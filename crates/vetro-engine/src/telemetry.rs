@@ -9,6 +9,7 @@
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel};
 use std::thread::JoinHandle;
@@ -83,6 +84,25 @@ pub enum Record {
         host_us: u64,
         fb: LinkFeedback,
     },
+    /// One input batch (section 5.4).
+    Input(InputRecord),
+}
+
+/// One injected input batch. `client_us` is its newest event's time (client clock); the other
+/// times are the host clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InputRecord {
+    pub session: u32,
+    pub client_us: u64,
+    /// The batch was decoded.
+    pub recv_us: u64,
+    /// Its last injection call returned.
+    pub inject_us: u64,
+    pub events: u32,
+    /// `vetro_input::Counts` of the batch.
+    pub frames: u32,
+    pub rejected: u32,
+    pub errors: u32,
 }
 
 impl From<FrameRecord> for Record {
@@ -124,23 +144,54 @@ impl Record {
                 fb.received_kbps,
                 fb.frames_lost,
             ),
+            Self::Input(r) => writeln!(
+                w,
+                r#"{{"type":"input","session":{},"client_us":{},"recv_us":{},"inject_us":{},"events":{},"frames":{},"rejected":{},"errors":{}}}"#,
+                r.session,
+                r.client_us,
+                r.recv_us,
+                r.inject_us,
+                r.events,
+                r.frames,
+                r.rejected,
+                r.errors,
+            ),
         }
     }
 }
 
 /// The JSONL sink; [`Telemetry::disabled`] when no `--telemetry-out` was given.
 pub struct Telemetry {
-    tx: Option<SyncSender<Record>>,
+    rec: Recorder,
     writer: Option<JoinHandle<io::Result<()>>>,
-    dropped: AtomicU64,
+}
+
+/// A handle that records into the same sink from another thread (the input thread).
+#[derive(Clone)]
+pub struct Recorder {
+    tx: Option<SyncSender<Record>>,
+    dropped: Arc<AtomicU64>,
+}
+
+impl Recorder {
+    /// Never blocks, never allocates, takes no lock (the writer polls, see [`write_all`]).
+    pub fn record(&self, r: impl Into<Record>) {
+        if let Some(tx) = &self.tx
+            && let Err(TrySendError::Full(_)) = tx.try_send(r.into())
+        {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 impl Telemetry {
     pub fn disabled() -> Self {
         Self {
-            tx: None,
+            rec: Recorder {
+                tx: None,
+                dropped: Arc::default(),
+            },
             writer: None,
-            dropped: AtomicU64::new(0),
         }
     }
 
@@ -152,29 +203,33 @@ impl Telemetry {
             .name("vetro-telemetry".into())
             .spawn(move || write_all(&rx, BufWriter::new(file)))?;
         Ok(Self {
-            tx: Some(tx),
+            rec: Recorder {
+                tx: Some(tx),
+                dropped: Arc::default(),
+            },
             writer: Some(writer),
-            dropped: AtomicU64::new(0),
         })
     }
 
-    /// Never blocks, never allocates, takes no lock (the writer polls, see [`write_all`]).
+    /// See [`Recorder::record`].
     pub fn record(&self, r: impl Into<Record>) {
-        if let Some(tx) = &self.tx
-            && let Err(TrySendError::Full(_)) = tx.try_send(r.into())
-        {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
-        }
+        self.rec.record(r);
+    }
+
+    /// A handle for another thread. The file is finished once [`Telemetry::finish`] ran and
+    /// every handle is gone.
+    pub fn recorder(&self) -> Recorder {
+        self.rec.clone()
     }
 
     /// Records dropped because the writer fell behind.
     pub fn dropped(&self) -> u64 {
-        self.dropped.load(Ordering::Relaxed)
+        self.rec.dropped.load(Ordering::Relaxed)
     }
 
     /// Writes out everything recorded, flushes and stops the writer.
     pub fn finish(mut self) -> io::Result<()> {
-        drop(self.tx.take());
+        drop(self.rec.tx.take());
         match self.writer.take().map(JoinHandle::join) {
             Some(Ok(res)) => res,
             Some(Err(_)) => Err(io::Error::other("telemetry writer panicked")),
@@ -313,6 +368,36 @@ mod tests {
         for (i, l) in lines.iter().enumerate() {
             assert!(l.contains(&format!("\"frame_id\":{i},")), "{l}");
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_input_record_from_another_thread_reaches_the_file() {
+        let dir = std::env::temp_dir().join(format!("vetro-tele-in-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.jsonl");
+        let t = Telemetry::to_file(&path).unwrap();
+        let r = t.recorder();
+        std::thread::spawn(move || {
+            r.record(Record::Input(InputRecord {
+                session: 2,
+                client_us: 10,
+                recv_us: 20,
+                inject_us: 21,
+                events: 3,
+                frames: 2,
+                rejected: 1,
+                errors: 0,
+            }))
+        })
+        .join()
+        .unwrap();
+        t.finish().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "{\"type\":\"input\",\"session\":2,\"client_us\":10,\"recv_us\":20,\"inject_us\":21,\
+             \"events\":3,\"frames\":2,\"rejected\":1,\"errors\":0}\n"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

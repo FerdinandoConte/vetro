@@ -3,9 +3,12 @@
 //! M1-4 skeleton: command line, identity path, one session at a time, a synthetic
 //! [`source::VideoSource`] on its own thread, the per-frame send path and JSONL telemetry.
 //! M1-12: the tray's [`Control`] handle (served over the pipe by [`ipc`]) and the paired
-//! devices on disk ([`paired`]). Capture (M1-9), the virtual display (M1-8) and input
-//! injection (M1-10) slot in later. `--test-pattern gpu-bars` already runs the real encoder
-//! (M1-7): bars drawn on the GPU, encoded zero-copy by the GPU's FFmpeg hardware encoder.
+//! devices on disk ([`paired`]). M1-8: a virtual monitor per session ([`Engine::with_display`]).
+//! M1-9: that monitor's desktop is the stream ([`TestPattern::Desktop`], the command line's
+//! default with a virtual monitor), encoded only when it changes, with the pointer sent apart
+//! ([`overlay`]). M1-10: touch and pen from the input stream are injected into that monitor
+//! ([`Engine::with_input`], [`input`]). `--test-pattern gpu-bars` runs the same encoder (M1-7)
+//! on bars drawn on the GPU.
 //!
 //! Session flow (section 7): the client's `Capabilities` (with its display mode) starts the
 //! stream: the engine negotiates the codec (AV1 > HEVC > H.264), answers `Configure` and starts
@@ -19,7 +22,11 @@
 
 pub mod config;
 pub mod discovery;
+mod display;
+pub mod input;
 pub mod ipc;
+mod marker;
+pub mod overlay;
 pub mod paired;
 mod pump;
 pub mod source;
@@ -27,6 +34,8 @@ pub mod telemetry;
 
 pub use config::{Config, TestPattern};
 
+use display::{Display, Lease};
+use overlay::{Changes, Overlay};
 use pump::{EncodedFrame, Pump};
 use source::{Clock, MovingBars, VideoSource};
 use std::fmt;
@@ -38,13 +47,15 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 use telemetry::{FrameRecord, Record, Telemetry};
 use tokio::sync::{mpsc, watch};
+use vetro_display::{Error as DisplayError, Mode, Monitor, VirtualDisplay};
 use vetro_encode::backend;
 use vetro_encode::rate::RateController;
 use vetro_ipc::{Device, PairingStarted, Settings, Status};
 use vetro_protocol::Fragmenter;
+use vetro_protocol::datagram::CursorPosition;
 use vetro_protocol::messages::{
-    Capabilities, ClockSyncResponse, Configure, ControlMessage, LINK_FEEDBACK_INTERVAL_US,
-    PairToken, Profile, TelemetryMessage,
+    Capabilities, CaptureState, ClockSyncResponse, Configure, ControlMessage,
+    LINK_FEEDBACK_INTERVAL_US, PairToken, Profile, TelemetryMessage,
 };
 use vetro_transport::{
     Error, Fingerprint, Host, HostSession, Identity, MsgReceiver, PAIR_TOKEN_TTL, PeerStream,
@@ -71,6 +82,14 @@ struct Stream {
     pump: Pump,
     rate: RateController,
     sent: Sent,
+    /// The virtual monitor's name, for input mapping.
+    monitor: Option<String>,
+    /// The pointer and capture state, when the source captures a screen.
+    overlay: Option<Arc<Overlay>>,
+    /// Sequence number of the last cursor position sent.
+    cursor_seq: u32,
+    /// Last, so the source has stopped when the monitor's grace period starts.
+    _monitor: Option<Lease>,
 }
 
 impl Stream {
@@ -121,6 +140,8 @@ pub struct Engine {
     clock: Clock,
     cfg: Config,
     telemetry: Telemetry,
+    display: Option<Display>,
+    input: Option<input::InjectorFactory>,
     /// The other end of `Shared::kick`; moved into the session loop by [`Engine::run`].
     kick: Option<mpsc::Receiver<()>>,
 }
@@ -191,6 +212,7 @@ impl Engine {
             listen: bind.to_string(),
             pairing: false,
             session: None,
+            problem: None,
             devices: devices(&host.paired()),
         };
         let (kick, kick_rx) = mpsc::channel(1);
@@ -210,8 +232,37 @@ impl Engine {
             clock: Clock::new(),
             cfg: cfg.clone(),
             telemetry,
+            display: None,
+            input: None,
             kick: Some(kick_rx),
         })
+    }
+
+    /// Gives each session a virtual monitor in the client's mode. The engine owns that monitor:
+    /// [`Engine::run`] removes it when it stops, and when it starts if a crashed engine left it
+    /// (`Config::vdd_marker`).
+    pub fn with_display(mut self, vdd: Box<dyn VirtualDisplay>) -> Self {
+        self.display = Some(Display::new(
+            vdd,
+            self.cfg.vdd_grace,
+            self.cfg.vdd_marker.clone(),
+        ));
+        self
+    }
+
+    /// Injects each session's touch and pen into its virtual monitor through injectors from
+    /// `factory` (one per session, made on the input thread). Without it, or without a virtual
+    /// monitor, input is read and dropped.
+    pub fn with_input(mut self, factory: input::InjectorFactory) -> Self {
+        self.input = Some(factory);
+        self
+    }
+
+    /// Runs `f` on the virtual monitor, if there is one, off the async workers (it blocks).
+    async fn with_monitor(&self, f: fn(&Display)) {
+        if let Some(d) = self.display.clone() {
+            let _ = tokio::task::spawn_blocking(move || f(&d)).await;
+        }
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr, Error> {
@@ -245,6 +296,7 @@ impl Engine {
     /// telemetry.
     pub async fn run(mut self, shutdown: impl Future<Output = ()>) -> Result<(), Error> {
         let mut kick = self.kick.take().expect("`run` consumes self");
+        self.with_monitor(Display::recover).await;
         let advertiser = self.advertise();
         let (tx, mut sessions) = mpsc::channel::<HostSession>(1);
         let shared = self.shared.clone();
@@ -295,6 +347,7 @@ impl Engine {
         }
 
         acceptor.abort();
+        self.with_monitor(Display::remove_now).await;
         if let Some(a) = advertiser {
             // Withdraw first, so no tablet is sent to an engine that is going away. The goodbye
             // waits on a thread: not on an async worker.
@@ -365,7 +418,9 @@ impl Engine {
         shared.publish(|st| st.session = Some(peer));
         let streams = s.stream_acceptor();
         let mut accepted = 0;
-        let mut input = None;
+        let mut input: Option<input::Input> = None;
+        let (target, target_rx) = watch::channel(None::<String>);
+        let (input_failed_tx, mut input_failed) = mpsc::channel(1);
         let mut client_telemetry = None;
         let mut stream: Option<Stream> = None;
         let mut fragmenter = Fragmenter::new();
@@ -381,31 +436,58 @@ impl Engine {
                 },
                 msg = s.control_rx.recv() => match msg {
                     Ok(Some(m)) => match self.on_control(&mut s, m, &mut stream).await {
-                        Ok(true) => {}
+                        Ok(true) => {
+                            let m = stream.as_ref().and_then(|st| st.monitor.clone());
+                            target.send_if_modified(|t| {
+                                let changed = *t != m;
+                                *t = m;
+                                changed
+                            });
+                        }
                         Ok(false) => break (End::Closed, close_code::NORMAL, "client said bye".into()),
                         // No encoder opened (e.g. during a GPU reset): reconnecting may succeed.
                         Err(Error::HostError) => break (End::Closed, close_code::HOST_ERROR, "video source did not open".into()),
+                        // The driver is missing or lacks the mode: a retry cannot fix it (#88).
+                        Err(Error::HostSetup) => break (End::Closed, close_code::HOST_SETUP, "virtual monitor not available".into()),
                         Err(e) => break (End::Closed, close_code::PROTOCOL_ERROR, e.to_string()),
                     },
                     Ok(None) => break (End::Closed, close_code::NORMAL, "control stream finished".into()),
                     Err(e) => break (End::Closed, close_code::PROTOCOL_ERROR, e.to_string()),
                 },
                 st = streams.accept(), if accepted < 2 => match st {
-                    Ok(PeerStream::Input(r)) => (accepted, input) = (accepted + 1, Some(r)),
+                    Ok(PeerStream::Input(r)) => {
+                        accepted += 1;
+                        let cx = input::Context {
+                            factory: self.input.clone(),
+                            target: target_rx.clone(),
+                            failed: input_failed_tx.clone(),
+                            session: session_no,
+                            clock: self.clock,
+                            rec: self.telemetry.recorder(),
+                        };
+                        match input::Input::start(r, cx) {
+                            Ok(i) => input = Some(i),
+                            Err(e) => break (End::Closed, close_code::HOST_ERROR, format!("input thread: {e}")),
+                        }
+                    }
                     Ok(PeerStream::Telemetry(r)) => {
                         (accepted, client_telemetry) = (accepted + 1, Some(r));
                     }
                     Err(e) => break (End::Closed, close_code::PROTOCOL_ERROR, e.to_string()),
                 },
-                // shortcut: input is read and discarded until injection (M1-10); reading keeps
-                // flow-control credit moving (section 8).
-                m = next_msg(&mut input) => if let Err(e) = m {
-                    break (End::Closed, close_code::PROTOCOL_ERROR, e.to_string());
-                },
+                Some(e) = input_failed.recv() => break (End::Closed, close_code::PROTOCOL_ERROR, e.to_string()),
                 m = next_msg(&mut client_telemetry) => match m {
                     Ok(m) => self.on_telemetry(session_no, &mut stream, m),
                     Err(e) => break (End::Closed, close_code::PROTOCOL_ERROR, e.to_string()),
                 },
+                changes = next_changes(stream.as_ref()) => {
+                    if let Some(st) = &mut stream
+                        && let Err(e) = send_changes(&mut s, st, changes).await
+                    {
+                        // As for a failed control reply (`on_control`).
+                        break (End::Closed, close_code::PROTOCOL_ERROR, e.to_string());
+                    }
+                }
                 frame = next_frame(stream.as_ref().map(|st| &st.pump)) => {
                     // `next_frame` only yields while a stream runs.
                     let Some(frame) = frame else {
@@ -424,10 +506,19 @@ impl Engine {
             }
         };
         s.close(code);
-        shared.publish(|st| st.session = None);
+        shared.publish(|st| {
+            st.session = None;
+            // The tablet is told only "PC error" (close code 4): the reason is for the tray.
+            if code == close_code::HOST_ERROR && st.problem.is_none() {
+                st.problem = Some(format!("{why} (no working hardware video encoder?)"));
+            }
+        });
         drop(streams);
-        // Joining the source thread blocks up to `source::MAX_BLOCK`: not on an async worker.
-        let _ = tokio::task::spawn_blocking(move || drop(stream)).await;
+        // Ends the input thread, which cancels whatever is still down.
+        drop(target);
+        // Joining the source and input threads blocks (the source up to `source::MAX_BLOCK`):
+        // not on an async worker.
+        let _ = tokio::task::spawn_blocking(move || drop((input, stream))).await;
         log(format_args!("session with {} ended: {why}", s.peer));
         end
     }
@@ -487,11 +578,10 @@ impl Engine {
     ) -> Result<bool, Error> {
         match msg {
             ControlMessage::Capabilities(caps) => {
-                // shortcut: a later Capabilities (mode change) is ignored until the virtual
-                // display can follow it (M1-8). Then the new stream must continue the frame
-                // numbering across its `Configure` (the client's fresh reassembler would let a
-                // late fragment of the old stream open a slot), or a new ADR adds a stream epoch
-                // to the fragment header (ADR-0019).
+                // shortcut: a later Capabilities (mode change) is ignored; the tablet reconnects
+                // to change mode. A second stream on one connection must continue the frame
+                // numbering across its `Configure` (section 7.1, ADR-0019), or the client's new
+                // reassembler takes late fragments of the old stream for new frames.
                 if stream.is_none() {
                     *stream = Some(self.start_stream(s, caps).await?);
                 }
@@ -523,6 +613,8 @@ impl Engine {
 
     /// Negotiates the codec, opens the source, answers `Configure` and starts the pump.
     /// `Err(Error::HostError)`: the source did not open (the session closes with code 4).
+    /// `Err(Error::HostSetup)`: the virtual monitor cannot exist until the owner fixes the PC
+    /// (code 5).
     async fn start_stream(&self, s: &mut HostSession, caps: Capabilities) -> Result<Stream, Error> {
         let d = caps
             .display
@@ -533,15 +625,43 @@ impl Engine {
         // The host's list is known only by opening encoders: candidates are the client's
         // profiles at this mode, best first (ADR-0005).
         let candidates = backend::candidates(None, &caps.codecs, d.width, d.height, d.refresh_mhz);
+        if candidates.is_empty() {
+            // Before the virtual monitor, so a hopeless session does not touch the desktop.
+            return Err(Error::Protocol("no codec in common with the client"));
+        }
         // The cap the tray can set (`settings.set`), read once per stream.
         let kbps = self.shared.bitrate_kbps.load(Ordering::Relaxed);
         let pattern = self.cfg.pattern;
         let (w, h, hz) = (d.width, d.height, d.refresh_mhz);
+        // The monitor first: the encoder must run on the GPU that renders it (section 5.1).
+        let (lease, monitor) = match self.display.clone() {
+            None => (None, None),
+            Some(display) => {
+                let mode = Mode::from_mhz(w, h, hz);
+                let (lease, monitor) = tokio::task::spawn_blocking(move || display.acquire(mode))
+                    .await
+                    .map_err(|_| Error::HostError)?
+                    .map_err(|e| {
+                        log(format_args!("virtual monitor: {e}"));
+                        self.shared.publish(|st| st.problem = Some(e.to_string()));
+                        match e {
+                            DisplayError::DriverMissing | DisplayError::ModeNotOffered { .. } => {
+                                Error::HostSetup
+                            }
+                            _ => Error::HostError,
+                        }
+                    })?;
+                (Some(lease), Some(monitor))
+            }
+        };
+        self.shared.publish(|st| st.problem = None);
+        let monitor_name = monitor.as_ref().map(|m| m.name.clone());
         // Opening a hardware encoder takes a few hundred ms: off the async workers.
-        let (source, profile, live_retarget) =
-            tokio::task::spawn_blocking(move || open_source(pattern, &candidates, w, h, hz, kbps))
-                .await
-                .map_err(|_| Error::HostError)??;
+        let (source, profile, live_retarget) = tokio::task::spawn_blocking(move || {
+            open_source(pattern, &candidates, monitor.as_ref(), w, h, hz, kbps)
+        })
+        .await
+        .map_err(|_| Error::HostError)??;
         if backend::is_experimental(profile) {
             log(format_args!("streaming {profile:?} (experimental)"));
         }
@@ -553,10 +673,15 @@ impl Engine {
             bitrate_kbps: kbps,
         };
         send_control(s, &ControlMessage::Configure(configure)).await?;
+        let overlay = source.overlay();
         Ok(Stream {
             pump: Pump::start(source, self.clock)?,
             rate: RateController::new(kbps, live_retarget),
             sent: Sent::new(self.clock.now_us()),
+            monitor: monitor_name,
+            overlay,
+            cursor_seq: 0,
+            _monitor: lease,
         })
     }
 
@@ -800,6 +925,46 @@ async fn send_control(s: &mut HostSession, msg: &ControlMessage) -> Result<(), E
         )))
 }
 
+/// What capture saw besides pictures, once something changed; never while no source reports it.
+async fn next_changes(stream: Option<&Stream>) -> Changes {
+    match stream.and_then(|st| st.overlay.as_deref()) {
+        Some(o) => o.changes().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Sends the pointer (a datagram, latest wins) and, on the control stream, a new shape and a
+/// change of capture state. `Err` ends the session.
+async fn send_changes(s: &mut HostSession, st: &mut Stream, c: Changes) -> Result<(), Error> {
+    if let Some((x, y, visible)) = c.position {
+        st.cursor_seq = st.cursor_seq.wrapping_add(1);
+        let pos = CursorPosition {
+            seq: st.cursor_seq,
+            x,
+            y,
+            visible,
+        };
+        match s.send_cursor(&pos) {
+            // Only this position is lost; the next one replaces it anyway.
+            Ok(()) | Err(Error::Datagram(_)) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if let Some(shape) = c.shape {
+        send_control(s, &ControlMessage::CursorShape(shape)).await?;
+    }
+    if let Some(state) = for_minor(c.state, s.version.minor) {
+        send_control(s, &ControlMessage::CaptureState(state)).await?;
+    }
+    Ok(())
+}
+
+/// `state` if the session's protocol minor has `CaptureState` (2): an older client would close
+/// the control stream on it.
+fn for_minor(state: Option<CaptureState>, minor: u16) -> Option<CaptureState> {
+    state.filter(|_| minor >= 2)
+}
+
 /// The next frame; `None` when the source failed for good.
 async fn next_frame(pump: Option<&Pump>) -> Option<EncodedFrame> {
     match pump {
@@ -837,10 +1002,12 @@ fn ready_msg<M: vetro_protocol::messages::StreamMessage>(
 
 /// The session's source, the profile it encodes, and whether it retargets in place (rate
 /// control paces changes for one that needs a new encoder each time). `candidates` is best
-/// first.
+/// first; `monitor` is the virtual monitor, whose GPU encodes (`None`: the first hardware one,
+/// and nothing to capture).
 fn open_source(
     pattern: TestPattern,
     candidates: &[Profile],
+    monitor: Option<&Monitor>,
     width: u32,
     height: u32,
     refresh_mhz: u32,
@@ -849,6 +1016,7 @@ fn open_source(
     let &best = candidates
         .first()
         .ok_or(Error::Protocol("no codec in common with the client"))?;
+    let adapter = monitor.map(|m| m.adapter_luid);
     match pattern {
         // No codec: the bytes are opaque, any profile will do.
         TestPattern::MovingBars => Ok((
@@ -857,70 +1025,144 @@ fn open_source(
             true,
         )),
         #[cfg(windows)]
-        TestPattern::GpuBars => gpu_bars(candidates, width, height, refresh_mhz, bitrate_kbps),
+        TestPattern::GpuBars => gpu_bars(
+            candidates,
+            adapter,
+            width,
+            height,
+            refresh_mhz,
+            bitrate_kbps,
+        ),
         #[cfg(windows)]
-        TestPattern::Scripted => gpu_bars(candidates, width, height, refresh_mhz, bitrate_kbps)
-            .map(|(src, p, live)| (Box::new(source::Scripted::new(src)) as _, p, live)),
+        TestPattern::Scripted => gpu_bars(
+            candidates,
+            adapter,
+            width,
+            height,
+            refresh_mhz,
+            bitrate_kbps,
+        )
+        .map(|(src, p, live)| (Box::new(source::Scripted::new(src)) as _, p, live)),
+        #[cfg(windows)]
+        TestPattern::Desktop => {
+            let Some(monitor) = monitor else {
+                log(format_args!("desktop capture needs the virtual monitor"));
+                return Err(Error::HostError);
+            };
+            desktop(
+                candidates,
+                monitor,
+                width,
+                height,
+                refresh_mhz,
+                bitrate_kbps,
+            )
+        }
         #[cfg(not(windows))]
-        TestPattern::GpuBars | TestPattern::Scripted => {
-            let _ = (width, height);
-            Err(Error::Protocol("gpu-bars needs Windows"))
+        TestPattern::GpuBars | TestPattern::Scripted | TestPattern::Desktop => {
+            let _ = (adapter, width, height);
+            Err(Error::Protocol("gpu-bars and desktop capture need Windows"))
         }
     }
 }
 
-/// GPU bars into the render adapter's hardware encoder: the first candidate that opens.
-/// shortcut: the default hardware adapter; the VDD adapter's LUID comes with M1-8.
+/// The GPU or its encoder failed (a reset, a driver update): code 4, the client retries.
 #[cfg(windows)]
-fn gpu_bars(
-    candidates: &[Profile],
-    width: u32,
-    height: u32,
-    refresh_mhz: u32,
-    bitrate_kbps: u32,
-) -> Result<(Box<dyn VideoSource>, Profile, bool), Error> {
-    use vetro_encode::Settings;
-    use vetro_encode::d3d11::{Bars, Device};
-    use vetro_encode::ffmpeg::{FfmpegEncoder, Surface};
+fn host_error(e: vetro_encode::Error) -> Error {
+    log(format_args!("encoder: {e}"));
+    Error::HostError
+}
 
-    // The GPU or its encoder failed (a reset, a driver update): code 4, the client retries.
-    let fail = |e: vetro_encode::Error| {
-        log(format_args!("encoder: {e}"));
-        Error::HostError
-    };
-    let device = Device::open(None).map_err(fail)?;
-    let bars = Bars::new(&device, width, height).map_err(fail)?;
+/// The first candidate whose hardware encoder opens on `device`.
+#[cfg(windows)]
+fn open_encoder(
+    device: &vetro_encode::d3d11::Device,
+    candidates: &[Profile],
+    (width, height, refresh_mhz, bitrate_kbps): (u32, u32, u32, u32),
+) -> Result<(vetro_encode::ffmpeg::FfmpegEncoder, Profile), Error> {
     let mut last = vetro_encode::Error("no candidates".into());
     for &profile in candidates {
-        let settings = Settings {
+        let settings = vetro_encode::Settings {
             profile,
             width,
             height,
             refresh_mhz,
             bitrate_kbps,
         };
-        match FfmpegEncoder::open(&device, &settings) {
+        match vetro_encode::ffmpeg::FfmpegEncoder::open(device, &settings) {
             Ok(enc) => {
                 log(format_args!(
                     "encoding {profile:?} with {:?} on {}",
                     enc.backend(),
                     device.adapter
                 ));
-                let dev = device.clone();
-                let paint: source::Painter<Surface> =
-                    Box::new(move |s, seq| bars.draw(&dev, &s.texture, s.index, seq));
-                let live = enc.backend().retargets_live();
-                let src = source::Encoded::new(enc, paint, refresh_mhz);
-                return Ok((Box::new(src), profile, live));
+                return Ok((enc, profile));
             }
             Err(e) => last = e,
         }
     }
-    Err(fail(last))
+    Err(host_error(last))
+}
+
+/// The virtual monitor's desktop, duplicated and encoded on the GPU that renders it.
+#[cfg(windows)]
+fn desktop(
+    candidates: &[Profile],
+    monitor: &Monitor,
+    width: u32,
+    height: u32,
+    refresh_mhz: u32,
+    bitrate_kbps: u32,
+) -> Result<(Box<dyn VideoSource>, Profile, bool), Error> {
+    use vetro_encode::d3d11::Device;
+    use vetro_encode::dda::Dda;
+
+    let device = Device::open(Some(monitor.adapter_luid)).map_err(host_error)?;
+    let capture = Dda::open(&device, &monitor.name, width, height).map_err(host_error)?;
+    let mode = (width, height, refresh_mhz, bitrate_kbps);
+    let (enc, profile) = open_encoder(&device, candidates, mode)?;
+    let live = enc.backend().retargets_live();
+    Ok((Box::new(source::Desktop::new(capture, enc)), profile, live))
+}
+
+/// GPU bars into the render adapter's hardware encoder: the first candidate that opens.
+#[cfg(windows)]
+fn gpu_bars(
+    candidates: &[Profile],
+    adapter: Option<u64>,
+    width: u32,
+    height: u32,
+    refresh_mhz: u32,
+    bitrate_kbps: u32,
+) -> Result<(Box<dyn VideoSource>, Profile, bool), Error> {
+    use vetro_encode::d3d11::{Bars, Device};
+    use vetro_encode::ffmpeg::Surface;
+
+    let device = Device::open(adapter).map_err(host_error)?;
+    let bars = Bars::new(&device, width, height).map_err(host_error)?;
+    let mode = (width, height, refresh_mhz, bitrate_kbps);
+    let (enc, profile) = open_encoder(&device, candidates, mode)?;
+    let paint: source::Painter<Surface> =
+        Box::new(move |s, seq| bars.draw(&device, &s.texture, s.index, seq));
+    let live = enc.backend().retargets_live();
+    let src = source::Encoded::new(enc, paint, refresh_mhz);
+    Ok((Box::new(src), profile, live))
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn capture_state_goes_only_to_minor_2_clients() {
+        use vetro_protocol::messages::CaptureState::SecureDesktop;
+        assert_eq!(super::for_minor(Some(SecureDesktop), 1), None);
+        assert_eq!(super::for_minor(Some(SecureDesktop), 0), None);
+        assert_eq!(
+            super::for_minor(Some(SecureDesktop), 2),
+            Some(SecureDesktop)
+        );
+        assert_eq!(super::for_minor(None, 2), None);
+    }
+
     use super::*;
     use vetro_protocol::messages::LinkFeedback;
     use vetro_transport::Client;
@@ -967,6 +1209,10 @@ mod tests {
             pump: Pump::start(Box::new(MovingBars::new(60_000, CAP)), engine.clock).unwrap(),
             rate: RateController::new(CAP, true),
             sent: Sent::new(engine.clock.now_us()),
+            monitor: None,
+            overlay: None,
+            cursor_seq: 0,
+            _monitor: None,
         });
         let (_keep, mut c, mut rx) = telemetry_pair().await;
         // The first report, then the stall: a second report waits in the stream past the timeout.

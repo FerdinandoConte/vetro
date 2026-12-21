@@ -1,5 +1,5 @@
-//! The JNI surface the Kotlin app calls (M1-6 owns the Kotlin side). Kept to what starting and
-//! stopping a stream needs; input (M1-10) and HUD statistics add their own functions later.
+//! The JNI surface the Kotlin app calls (M1-6 owns the Kotlin side): starting and stopping a
+//! stream, and its touch and pen (`nativeInput`, M1-10); HUD statistics add their own later.
 //! The mDNS browse (`nativeBrowse*`) is in [`browse`].
 //!
 //! ```kotlin
@@ -29,8 +29,21 @@
 //!     @JvmStatic external fun nativePaired(handle: Long): Boolean
 //!
 //!     /** Stops the session and frees the handle. Call exactly once per handle, before the
-//!      *  surface is destroyed. Blocks until the session thread has ended. */
+//!      *  surface is destroyed. Waits for the session thread to end, at most 500 ms. */
 //!     @JvmStatic external fun nativeStop(handle: Long)
+//!
+//!     /** Queues `count` records of 11 longs from `events` (layout: `input::RECORD`), timed by
+//!      *  `nowNanos` (`System.nanoTime()` read just before). UI thread only; never blocks. */
+//!     @JvmStatic external fun nativeInput(handle: Long, nowNanos: Long, events: LongArray, count: Int)
+//!
+//!     /** The PC's pointer and the secure-desktop flag in one word (`overlay` module docs);
+//!      *  cheap, poll it once per vsync. 0 for handle 0. */
+//!     @JvmStatic external fun nativeOverlay(handle: Long): Long
+//!
+//!     /** The newest pointer shape: width, height, hotspot x, hotspot y, then width × height
+//!      *  ARGB colours row by row; null before the first. Call it when the word's shape
+//!      *  generation changes. */
+//!     @JvmStatic external fun nativeCursorShape(handle: Long): IntArray?
 //! }
 //! ```
 //!
@@ -39,11 +52,18 @@
 //! code 2 right after connecting), `4` failed (anything else, a panic included), `5` host error
 //! (the host closed with code 4: its encoder kept failing, and the reconnects below failed too),
 //! `6` reconnecting (after a host error the session reconnects by itself with a bounded back-off,
-//! `session::Reconnect`; it reads as streaming again once the host sends `Configure`).
+//! `session::Reconnect`; it reads as streaming again once the host sends `Configure`), `7`
+//! stalled (for 2 s the session was stuck or the decoder put no frame out,
+//! `telemetry::StatsSnapshot::stalled`; it reads as streaming again if frames come), `8` PC
+//! setup (the host closed with code 5: its virtual display driver is missing or does not offer
+//! this mode; never retried, the owner fixes the PC first).
 //!
 //! `nativeStart` returns 0 for: a non-IP `host`, port 0 or out of range, a fingerprint that is
 //! not 32 bytes, a token that is not null or 16 bytes, a path that is not valid UTF-8, a mode
 //! outside the protocol limits (1..=16384 pixels, 1..=1000 Hz) or density 0, a null surface.
+//!
+//! `nativeInput` ignores a call whose `count` is negative, over 256 or past the array's end, and
+//! drops each record with a field out of range (`input::event`).
 //!
 //! The session thread runs a current-thread tokio runtime at `THREAD_PRIORITY_URGENT_DISPLAY`
 //! (ARCHITECTURE section 10): it is the thread that queues every access unit.
@@ -52,22 +72,25 @@ mod browse;
 mod codec;
 
 use crate::clock::Clock;
+use crate::input::{self, RECORD};
 use crate::session::{self, Config, Error};
 use crate::telemetry::Stats;
 use codec::{MediaCodecDecoder, Window};
 use jni_sys::{
-    JNI_FALSE, JNI_TRUE, JNIEnv, jboolean, jbyte, jbyteArray, jclass, jint, jlong, jobject, jstring,
+    JNI_FALSE, JNI_TRUE, JNIEnv, jboolean, jbyte, jbyteArray, jclass, jint, jintArray, jlong,
+    jlongArray, jobject, jstring,
 };
 use std::ffi::CStr;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::ptr::null_mut;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::thread::JoinHandle;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 use tokio::sync::oneshot;
-use vetro_protocol::messages::{Display, MAX_DIMENSION, MAX_REFRESH_MHZ, PairToken};
+use vetro_protocol::messages::{
+    Display, MAX_DIMENSION, MAX_INPUT_EVENTS, MAX_REFRESH_MHZ, PairToken,
+};
 use vetro_transport::{Client, Fingerprint, Identity};
 
 const STATE_CONNECTING: i32 = 0;
@@ -77,19 +100,41 @@ const STATE_NOT_PAIRED: i32 = 3;
 const STATE_FAILED: i32 = 4;
 const STATE_HOST_ERROR: i32 = 5;
 const STATE_RECONNECTING: i32 = 6;
+const STATE_STALLED: i32 = 7;
+const STATE_HOST_SETUP: i32 = 8;
 
 /// How long the session thread waits for the close packet to leave.
 const CLOSE_FLUSH: Duration = Duration::from_millis(100);
 
+/// How long `nativeStop` holds the app's main thread (normally the close packet's wait plus the
+/// codec's stop). Past it the codec or its driver hangs: the app must not hang with it.
+const STOP_WAIT: Duration = Duration::from_millis(500);
+
 /// Android `THREAD_PRIORITY_URGENT_DISPLAY`.
 const URGENT_DISPLAY: libc::c_int = -8;
 
+/// Raises the calling thread to `THREAD_PRIORITY_URGENT_DISPLAY`, best effort.
+fn urgent_display() {
+    // SAFETY: a plain syscall; `who = 0` is the calling thread on Linux.
+    unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, URGENT_DISPLAY) };
+}
+
 struct Handle {
     stop: oneshot::Sender<()>,
-    thread: JoinHandle<()>,
+    /// Disconnects when the session thread has ended and its decoder is gone.
+    ended: mpsc::Receiver<()>,
+    clock: Clock,
     /// `STATE_CONNECTING` while running, then the final state.
     state: Arc<AtomicI32>,
     stats: Arc<Stats>,
+    /// Only the UI thread locks it (`nativeInput`): never shared with the session thread.
+    input: Mutex<Input>,
+}
+
+struct Input {
+    tx: input::Sender,
+    /// `nativeInput`'s copy of the records, kept so a call allocates nothing.
+    buf: Vec<i64>,
 }
 
 /// # Safety
@@ -144,16 +189,18 @@ pub unsafe extern "system" fn Java_dev_vetro_app_VetroCore_nativeStart(
         }
         // SAFETY: as above; `surface` is a non-null android.view.Surface.
         let window = unsafe { Window::from_surface(env, surface) }?;
+        let (tx, rx) = input::channel();
         let cfg = Config {
             host: SocketAddr::new(ip, port),
             host_fingerprint: fp,
             pair_token: token,
             display,
             clock: Clock::new(),
+            input: Some(rx),
         };
-        Some((cfg, path, window))
+        Some((cfg, path, window, tx))
     })();
-    let Some((cfg, path, window)) = parsed else {
+    let Some((cfg, path, window, tx)) = parsed else {
         return 0;
     };
 
@@ -161,9 +208,12 @@ pub unsafe extern "system" fn Java_dev_vetro_app_VetroCore_nativeStart(
     let stats = Arc::new(Stats::default());
     let (stop, stop_rx) = oneshot::channel();
     let (st, ss) = (state.clone(), stats.clone());
+    let clock = cfg.clock;
+    let (running, ended) = mpsc::channel::<()>();
     let thread = std::thread::Builder::new()
         .name("vetro-session".into())
         .spawn(move || {
+            let _running = running; // dropped last, after the decoder
             let decoder = MediaCodecDecoder::new(window);
             // A panic must still end in a final state, or the app polls "connecting" forever.
             let end = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -172,11 +222,16 @@ pub unsafe extern "system" fn Java_dev_vetro_app_VetroCore_nativeStart(
             st.store(end.unwrap_or(STATE_FAILED), Ordering::Release);
         });
     match thread {
-        Ok(thread) => Box::into_raw(Box::new(Handle {
+        Ok(_) => Box::into_raw(Box::new(Handle {
             stop,
-            thread,
+            ended,
+            clock,
             state,
             stats,
+            input: Mutex::new(Input {
+                tx,
+                buf: vec![0; MAX_INPUT_EVENTS * RECORD],
+            }),
         })) as jlong,
         Err(_) => 0,
     }
@@ -198,6 +253,7 @@ pub unsafe extern "system" fn Java_dev_vetro_app_VetroCore_nativeState(
     match h.state.load(Ordering::Acquire) {
         STATE_CONNECTING => match h.stats.snapshot() {
             s if s.reconnecting => STATE_RECONNECTING,
+            s if s.stalled(h.clock.now_us()) => STATE_STALLED,
             s if s.streaming => STATE_STREAMING,
             _ => STATE_CONNECTING,
         },
@@ -240,8 +296,106 @@ pub unsafe extern "system" fn Java_dev_vetro_app_VetroCore_nativeStop(
     let h = unsafe { Box::from_raw(handle as *mut Handle) };
     let _ = h.stop.send(());
     // The decoder (and with it the window reference) is dropped on that thread before this
-    // returns, so the app may destroy the surface afterwards.
-    let _ = h.thread.join();
+    // returns, so the app may destroy the surface afterwards. If it takes too long the thread is
+    // left to finish alone: it owns all it uses, and its window reference keeps the surface's
+    // memory valid (the codec then only gets errors from it).
+    let _ = h.ended.recv_timeout(STOP_WAIT);
+}
+
+/// # Safety
+/// `handle` is 0 or a value from `nativeStart` not yet passed to `nativeStop`; `env` is valid
+/// for this thread and `events` is null or a live `long[]` reference.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_dev_vetro_app_VetroCore_nativeInput(
+    env: *mut JNIEnv,
+    _class: jclass,
+    handle: jlong,
+    now_nanos: jlong,
+    events: jlongArray,
+    count: jint,
+) {
+    let Ok(n) = usize::try_from(count) else {
+        return;
+    };
+    if handle == 0 || events.is_null() || n == 0 || n > MAX_INPUT_EVENTS {
+        return;
+    }
+    // SAFETY: guaranteed by the caller: a live `Handle` from `nativeStart`.
+    let h = unsafe { &*(handle as *const Handle) };
+    let now_us = h.clock.now_us();
+    let Ok(mut inp) = h.input.lock() else {
+        return;
+    };
+    let Input { tx, buf } = &mut *inp;
+    let len = n * RECORD;
+    // SAFETY: `env` is valid; every JNI version has these table entries.
+    let iface = unsafe { &**env };
+    let (Some(alen), Some(region)) = (iface.GetArrayLength, iface.GetLongArrayRegion) else {
+        return;
+    };
+    // SAFETY: valid env and a non-null array reference.
+    if !usize::try_from(unsafe { alen(env, events) }).is_ok_and(|a| a >= len) {
+        return;
+    }
+    // SAFETY: the array holds at least `len` longs (checked above) and `buf` has room for
+    // `MAX_INPUT_EVENTS * RECORD`; `len` fits a jint since it is at most 256 * 11.
+    unsafe { region(env, events, 0, len as jint, buf.as_mut_ptr()) };
+    for r in buf[..len].as_chunks::<RECORD>().0 {
+        if let Some(e) = input::event(r, now_us, now_nanos) {
+            tx.send(e);
+        }
+    }
+}
+
+/// # Safety
+/// `handle` is 0 or a value from `nativeStart` not yet passed to `nativeStop`.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_dev_vetro_app_VetroCore_nativeOverlay(
+    _env: *mut JNIEnv,
+    _class: jclass,
+    handle: jlong,
+) -> jlong {
+    if handle == 0 {
+        return 0;
+    }
+    // SAFETY: guaranteed by the caller: a live `Handle` from `nativeStart`.
+    let h = unsafe { &*(handle as *const Handle) };
+    // The same 64 bits; Kotlin reads them back from its signed Long.
+    h.stats.overlay.word() as jlong
+}
+
+/// # Safety
+/// Called by the JVM: `env` is valid for this thread; `handle` is 0 or a value from
+/// `nativeStart` not yet passed to `nativeStop`.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_dev_vetro_app_VetroCore_nativeCursorShape(
+    env: *mut JNIEnv,
+    _class: jclass,
+    handle: jlong,
+) -> jintArray {
+    if handle == 0 {
+        return null_mut();
+    }
+    // SAFETY: guaranteed by the caller: a live `Handle` from `nativeStart`.
+    let h = unsafe { &*(handle as *const Handle) };
+    let Some(shape) = h.stats.overlay.shape() else {
+        return null_mut();
+    };
+    let ints = crate::overlay::shape_ints(&shape);
+    // At most 4 + 256 × 256 entries (`MAX_CURSOR_SIDE`).
+    let len = ints.len() as jint;
+    // SAFETY: `env` is valid; every JNI version has these table entries.
+    let iface = unsafe { &**env };
+    let (Some(new), Some(set)) = (iface.NewIntArray, iface.SetIntArrayRegion) else {
+        return null_mut();
+    };
+    // SAFETY: valid env; null means an OutOfMemoryError is pending, which the caller sees.
+    let array = unsafe { new(env, len) };
+    if !array.is_null() {
+        // SAFETY: the array has `len` entries and `ints` holds as many.
+        unsafe { set(env, array, 0, len, ints.as_ptr()) };
+    }
+    array
 }
 
 fn session_thread(
@@ -251,8 +405,7 @@ fn session_thread(
     stats: &Stats,
     stop: oneshot::Receiver<()>,
 ) -> i32 {
-    // SAFETY: a plain syscall; `who = 0` is the calling thread on Linux. Best effort.
-    unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, URGENT_DISPLAY) };
+    urgent_display();
     let Ok(rt) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -272,7 +425,8 @@ fn session_thread(
         let r = session::run_reconnecting(&client, &cfg, &mut decoder, stats, stop).await;
         // `run` closed the connection; let the close packet leave before the runtime is
         // dropped, or the host only notices after its idle timeout. Bounded, because
-        // `nativeStop` blocks the caller until this thread ends.
+        // `nativeStop` holds the app's main thread meanwhile (at most `STOP_WAIT`; after that
+        // this thread's own window reference keeps the window valid).
         let _ = tokio::time::timeout(CLOSE_FLUSH, client.wait_idle()).await;
         r
     });
@@ -280,6 +434,7 @@ fn session_thread(
         Ok(_) => STATE_ENDED,
         Err(Error::NotPaired) => STATE_NOT_PAIRED,
         Err(Error::HostError) => STATE_HOST_ERROR,
+        Err(Error::HostSetup) => STATE_HOST_SETUP,
         Err(_) => STATE_FAILED,
     }
 }

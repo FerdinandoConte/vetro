@@ -70,6 +70,12 @@ jobs:
           if ($LASTEXITCODE -eq 0) { throw 'fetch-ffmpeg.ps1 -From accepted a zip that is not the pinned one' }
           "rejected as expected (a garbage zip with -From, pinned build installed)"
           $global:LASTEXITCODE = 0 # the runner's pwsh wrapper exits with the last native exit code
+      # The owner-run VDD admin script: settings parser and writer, ACL, bundle checks (temporary folders only).
+      - if: runner.os == 'Windows'
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/vdd-admin.ps1 -SelfTest
+      # The HIL driver's toolchain and USB tethering checks (no tablet, no build).
+      - if: runner.os == 'Windows'
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/hil/run-hil.ps1 -SelfTest
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
@@ -87,7 +93,7 @@ jobs:
         os: [windows-latest, ubuntu-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: ${{ runner.os == 'Linux' && 'cargo-deny@0.22.1,cargo-audit@0.23.0' || 'cargo-deny@0.22.1' }}
       - run: cargo deny check
@@ -117,6 +123,8 @@ jobs:
       # Fetches VDD and tauri-cli (pinned, SHA-256 checked), writes the notices (closure and GPL gate on the FFmpeg DLLs),
       # checks the DLL imports, builds the engine and the installer.
       - run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/build-installer.ps1
+      # The bundle the installer ships passes the admin script's checks (hash list, catalog signature and signer).
+      - run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/vdd-admin.ps1 -VerifyBundle third_party/vdd
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: vetro-unsigned-installer
@@ -158,7 +166,7 @@ jobs:
           targets: aarch64-linux-android,x86_64-linux-android
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-ndk@4.1.2
       # One NDK for both cargo-ndk and Gradle: r28c = 28.2.13676358, linked into the SDK so AGP finds it
@@ -185,7 +193,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
         with:
           validate-wrappers: true
       # The wrapper pins Gradle 9.6.0 and its SHA-256 (android/gradle/wrapper/gradle-wrapper.properties).

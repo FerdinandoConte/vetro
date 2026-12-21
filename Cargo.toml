@@ -3,10 +3,12 @@ resolver = "3"
 members = [
     "crates/vetro-protocol",
     "crates/vetro-transport",
+    "crates/vetro-display",
     "crates/vetro-encode",
     "crates/vetro-engine",
     "crates/vetro-client",
     "crates/vetro-ipc",
+    "crates/vetro-input",
     "apps/tray",
     "tools/hil",
 ]

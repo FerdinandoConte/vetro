@@ -3,6 +3,7 @@
 use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 /// Default listening address: every IPv4 interface (Wi-Fi and USB tethering), fixed port so a
 /// paired tablet finds the engine again after a restart. mDNS (M1-13) advertises it too, with
@@ -15,12 +16,20 @@ pub const DEFAULT_BIND: &str = "0.0.0.0:47800";
 /// shortcut: one fixed cap; a per-transport cap (USB vs Wi-Fi) comes with M1-14.
 pub const DEFAULT_BITRATE_KBPS: u32 = 50_000;
 
-pub const USAGE: &str = "\
-usage: vetro-engine --no-vdd [--test-pattern moving-bars|gpu-bars|scripted] [--bind <addr:port>]
-                    [--telemetry-out <file.jsonl>] [--pair] [--pipe <name>]
+/// How long the virtual monitor outlives its session (ARCHITECTURE section 5.1).
+pub const VDD_GRACE: Duration = Duration::from_secs(10);
 
-  --no-vdd                  synthetic source, no virtual display driver (required until M1-8)
-  --test-pattern <name>     moving-bars (default): opaque frames, no codec
+pub const USAGE: &str = "\
+usage: vetro-engine [--no-vdd] [--test-pattern moving-bars|gpu-bars|scripted]
+                    [--bind <addr:port>] [--telemetry-out <file.jsonl>] [--pair]
+                    [--pipe <name>]
+
+  --no-vdd                  no virtual monitor. Without it each session gets one in the tablet's
+                            mode (Windows, needs the Virtual Display Driver) and, with no
+                            --test-pattern, the tablet shows that monitor's desktop (needs
+                            FFmpeg); with --no-vdd the default pattern is moving-bars
+  --test-pattern <name>     a test pattern instead of the desktop:
+                            moving-bars: opaque frames, no codec
                             gpu-bars: bars drawn on the GPU and encoded by the GPU's
                             hardware encoder through FFmpeg (Windows, needs FFmpeg)
                             scripted: gpu-bars moving for 10 s, then a still screen (no
@@ -42,11 +51,23 @@ pub enum TestPattern {
     GpuBars,
     /// `GpuBars` with still phases (`source::Scripted`), for the HIL run (ARCHITECTURE section 11).
     Scripted,
+    /// Not a test pattern: the virtual monitor's desktop (`source::Desktop`, M1-9). The command
+    /// line's default when there is a virtual monitor (Windows).
+    Desktop,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub bind: SocketAddr,
+    /// A virtual monitor per session (`false`: `--no-vdd`). `main` acts on it; a library user
+    /// passes its own display to `Engine::with_display`.
+    pub vdd: bool,
+    pub vdd_grace: Duration,
+    /// What the next engine needs to undo this one's change of the desktop if this one is killed
+    /// (`marker.rs`). `None` (tests): nothing is undone then.
+    pub vdd_marker: Option<PathBuf>,
+    /// The library default is `MovingBars`; [`parse`] makes `Desktop` the default with a
+    /// virtual monitor.
     pub pattern: TestPattern,
     pub telemetry_out: Option<PathBuf>,
     pub pair: bool,
@@ -61,6 +82,9 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             bind: DEFAULT_BIND.parse().expect("valid default address"),
+            vdd: true,
+            vdd_grace: VDD_GRACE,
+            vdd_marker: None,
             pattern: TestPattern::MovingBars,
             telemetry_out: None,
             pair: false,
@@ -74,7 +98,7 @@ impl Default for Config {
 /// Parses the arguments after the program name. `Ok(None)` means `--help`.
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Config>, String> {
     let mut cfg = Config::default();
-    let mut no_vdd = false;
+    let mut pattern = None;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let flag = arg
@@ -83,10 +107,10 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Config>,
         let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
         match flag {
             "-h" | "--help" => return Ok(None),
-            "--no-vdd" => no_vdd = true,
+            "--no-vdd" => cfg.vdd = false,
             "--pair" => cfg.pair = true,
             "--test-pattern" => {
-                cfg.pattern = match value(flag)?.to_str() {
+                pattern = Some(match value(flag)?.to_str() {
                     Some("moving-bars") => TestPattern::MovingBars,
                     Some("gpu-bars") if cfg!(windows) => TestPattern::GpuBars,
                     Some("scripted") if cfg!(windows) => TestPattern::Scripted,
@@ -98,7 +122,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Config>,
                                     gpu-bars, scripted)"
                             .into());
                     }
-                }
+                })
             }
             "--bind" => {
                 let v = value(flag)?;
@@ -119,9 +143,14 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Config>,
             _ => return Err(format!("unknown argument {flag:?}")),
         }
     }
-    if !no_vdd {
-        return Err("the virtual display arrives in M1-8; pass --no-vdd".into());
+    if cfg.vdd && !cfg!(windows) {
+        return Err("the virtual monitor needs Windows; pass --no-vdd".into());
     }
+    cfg.pattern = pattern.unwrap_or(if cfg.vdd {
+        TestPattern::Desktop
+    } else {
+        TestPattern::MovingBars
+    });
     Ok(Some(cfg))
 }
 
@@ -164,7 +193,11 @@ mod tests {
     #[test]
     fn acceptance_command_line_parses_to_defaults() {
         let cfg = parse(args("--no-vdd --test-pattern moving-bars")).unwrap();
-        assert_eq!(cfg, Some(Config::default()));
+        let no_vdd = Config {
+            vdd: false,
+            ..Config::default()
+        };
+        assert_eq!(cfg, Some(no_vdd));
     }
 
     #[test]
@@ -178,7 +211,7 @@ mod tests {
         assert_eq!(cfg.bind, "127.0.0.1:0".parse().unwrap());
         assert_eq!(cfg.telemetry_out.as_deref(), Some(Path::new("t.jsonl")));
         assert!(cfg.pair);
-        assert!(parse(args("--bind [::1]:9")).unwrap_err().contains("M1-8"));
+        assert!(!cfg.vdd);
         for (name, want) in [
             ("gpu-bars", TestPattern::GpuBars),
             ("scripted", TestPattern::Scripted),
@@ -197,8 +230,6 @@ mod tests {
         assert_eq!(parse(args("--help")), Ok(None));
         assert_eq!(parse(args("--no-vdd -h")), Ok(None));
         for bad in [
-            "",
-            "--test-pattern moving-bars",
             "--no-vdd --test-pattern stripes",
             "--no-vdd --test-pattern gpu",
             "--no-vdd --test-pattern",
@@ -215,6 +246,32 @@ mod tests {
         ] {
             assert!(parse(args(bad)).is_err(), "{bad:?} must be rejected");
         }
+    }
+
+    #[test]
+    fn the_virtual_monitor_is_on_unless_switched_off() {
+        let p = parse(args("--test-pattern moving-bars"));
+        if cfg!(windows) {
+            assert_eq!(p, Ok(Some(Config::default())));
+        } else {
+            assert!(p.unwrap_err().contains("needs Windows"));
+        }
+    }
+
+    #[test]
+    fn the_desktop_is_the_default_with_a_virtual_monitor() {
+        let p = parse(args("--pair"));
+        if cfg!(windows) {
+            assert_eq!(p.unwrap().unwrap().pattern, TestPattern::Desktop);
+        } else {
+            assert!(p.unwrap_err().contains("needs Windows"));
+        }
+        let no_vdd = parse(args("--no-vdd")).unwrap().unwrap();
+        assert_eq!(
+            no_vdd.pattern,
+            TestPattern::MovingBars,
+            "nothing to capture"
+        );
     }
 
     #[test]

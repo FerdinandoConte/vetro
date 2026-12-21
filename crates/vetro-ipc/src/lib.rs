@@ -231,6 +231,10 @@ pub struct Status {
     pub pairing: bool,
     /// Fingerprint of the device streaming now.
     pub session: Option<String>,
+    /// Why the last session failed on the PC, for the owner. Gone once the next session has its
+    /// virtual monitor.
+    #[serde(default)]
+    pub problem: Option<String>,
     /// Paired devices, sorted by fingerprint.
     pub devices: Vec<Device>,
 }
@@ -498,6 +502,7 @@ mod tests {
             listen: "0.0.0.0:47800".into(),
             pairing: false,
             session: None,
+            problem: Some("no driver".into()),
             devices: vec![Device {
                 fingerprint: "cd".repeat(32),
             }],

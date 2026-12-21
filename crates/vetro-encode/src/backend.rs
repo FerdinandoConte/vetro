@@ -170,19 +170,37 @@ impl Backend {
         o
     }
 
-    /// Bitrate, peak rate and VBV size for `kbps` at `refresh_mhz`, in bit/s and bits. The VBV
-    /// holds about one frame at the peak rate (section 5.3).
+    /// Bitrate, peak rate and VBV size for `kbps` at `refresh_mhz` and `pixels` per frame, in
+    /// bit/s and bits. The VBV holds about one frame at the peak rate (section 5.3), except
+    /// QSV's floor below.
     ///
     /// QSV runs VBR with a peak of 1.25 × the target: with CBR the oneVPL runtime turns
     /// LowDelayBRC off (M0-5), with VBR it stays on. The others run CBR, their ultra-low-latency
     /// mode.
-    pub fn rate_options(self, kbps: u32, refresh_mhz: u32) -> [(&'static str, i64); 3] {
+    ///
+    /// QSV's floor (#130): FFmpeg sizes QSV's output buffer from the VBV, and a frame that does
+    /// not fit comes back empty ("Invalid FrameType:0") and wedges FFmpeg's queue. At its highest
+    /// QP QSV still needs about 1 bit per pixel for an incompressible picture (686 KB at
+    /// 2960 × 1848, Iris Xe), so the VBV is at least [`QSV_MIN_VBV_BITS_PER_PIXEL`] per pixel.
+    /// LowDelayBRC sizes frames from the target, not the VBV: frame sizes measured the same.
+    pub fn rate_options(
+        self,
+        kbps: u32,
+        refresh_mhz: u32,
+        pixels: u32,
+    ) -> [(&'static str, i64); 3] {
         let b = i64::from(kbps) * 1000;
         let peak = if self == Self::Qsv { b * 5 / 4 } else { b };
-        let vbv = peak * 1000 / i64::from(refresh_mhz.max(1));
+        let mut vbv = peak * 1000 / i64::from(refresh_mhz.max(1));
+        if self == Self::Qsv {
+            vbv = vbv.max(QSV_MIN_VBV_BITS_PER_PIXEL * i64::from(pixels));
+        }
         [("b", b), ("maxrate", peak), ("bufsize", vbv.max(1))]
     }
 }
+
+/// QSV's VBV floor, bits per pixel: twice what its highest QP needs for noise (#130).
+pub const QSV_MIN_VBV_BITS_PER_PIXEL: i64 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Codec {
@@ -370,21 +388,32 @@ mod tests {
     #[test]
     fn vbv_is_one_frame_and_qsv_runs_vbr() {
         assert_eq!(
-            Backend::Qsv.rate_options(20_000, 60_000),
+            Backend::Qsv.rate_options(20_000, 60_000, 0),
             [
                 ("b", 20_000_000),
                 ("maxrate", 25_000_000),
                 ("bufsize", 416_666)
             ]
         );
+        // QSV's floor: a worst-case frame at the tablet's mode fits (#130); others keep one frame.
+        let px = 2960 * 1848;
         assert_eq!(
-            Backend::Nvenc.rate_options(20_000, 120_000),
+            Backend::Qsv.rate_options(5_000, 120_000, px)[2],
+            ("bufsize", 2 * i64::from(px))
+        );
+        assert_eq!(
+            Backend::Qsv.rate_options(400_000, 60_000, 1280 * 720)[2],
+            ("bufsize", 8_333_333),
+            "one frame at the peak rate, when that is more"
+        );
+        assert_eq!(
+            Backend::Nvenc.rate_options(20_000, 120_000, px),
             [
                 ("b", 20_000_000),
                 ("maxrate", 20_000_000),
                 ("bufsize", 166_666)
             ]
         );
-        assert_eq!(Backend::Mf.rate_options(0, 0)[2], ("bufsize", 1));
+        assert_eq!(Backend::Mf.rate_options(0, 0, 0)[2], ("bufsize", 1));
     }
 }

@@ -79,9 +79,10 @@ pub trait VideoSource: Send + 'static {
     }
 }
 
-/// Consecutive failed encodes after which [`Encoded`] gives up (a GPU reset or a removed
-/// device does not heal): about a sixth of a second at 60 Hz.
-pub const MAX_ENCODE_FAILURES: u32 = 10;
+/// Consecutive failed encodes after which a source gives up (a GPU reset or a removed device
+/// does not heal). Each failure but the last rebuilds the encoder, about 200 ms each for QSV, so
+/// the session ends with a host error within about half a second.
+pub const MAX_ENCODE_FAILURES: u32 = 3;
 
 /// Paces frames at the refresh rate; a missed tick is skipped, never made up with a burst.
 struct Pacer {
@@ -258,7 +259,8 @@ impl VideoSource for Scripted {
 }
 
 /// One encoder call per frame, with the bookkeeping every encoded source shares: a failed frame
-/// makes the next one a keyframe, and [`MAX_ENCODE_FAILURES`] in a row are fatal.
+/// rebuilds the encoder and makes the next one a keyframe, and [`MAX_ENCODE_FAILURES`] in a row
+/// are fatal.
 struct Coder<E: Encoder> {
     encoder: E,
     /// Consecutive failed encodes.
@@ -285,6 +287,12 @@ impl<E: Encoder> Coder<E> {
         };
         match res {
             Ok(keyframe) => {
+                if self.failures > 0 {
+                    eprintln!(
+                        "vetro-engine: encoding again after {} failed frames",
+                        self.failures
+                    );
+                }
                 self.failures = 0;
                 Some(FrameMeta {
                     keyframe,
@@ -300,6 +308,12 @@ impl<E: Encoder> Coder<E> {
                     eprintln!("vetro-engine: encode failed: {e}");
                 }
                 self.failures = self.failures.saturating_add(1);
+                // Its state is unknown after a failure: a fresh encoder, whose first frame is an IDR.
+                if !self.fatal()
+                    && let Err(e) = self.encoder.reset()
+                {
+                    eprintln!("vetro-engine: encoder rebuild failed: {e}");
+                }
                 None
             }
         }
@@ -466,7 +480,9 @@ where
         self.report(tick, capture_us);
         self.have_picture |= tick == Tick::Frame;
         let trail = self.trail_at.is_some_and(|t| capture_us >= t);
-        let repeat = tick != Tick::Frame && !force_keyframe;
+        // A failed encode is retried at once, still screen or not: nothing else would (#130).
+        let retry = self.coder.failures > 0;
+        let repeat = tick != Tick::Frame && !force_keyframe && !retry;
         if (repeat && !trail) || !self.have_picture {
             return None;
         }
@@ -662,11 +678,12 @@ mod tests {
         assert!(!s.fatal());
     }
 
-    /// Writes the painted sequence number as the "bitstream"; fails when told to.
+    /// Writes the painted sequence number as the "bitstream"; the next `fail` encodes fail.
     struct Fake {
         kbps: u32,
-        fail_next: bool,
+        fail: u32,
         forced: Vec<bool>,
+        resets: u32,
     }
 
     impl Encoder for Fake {
@@ -678,8 +695,9 @@ mod tests {
             force_keyframe: bool,
             out: &mut Vec<u8>,
         ) -> Result<bool, Error> {
-            if std::mem::take(&mut self.fail_next) {
-                return Err(Error("device lost".into()));
+            if self.fail > 0 {
+                self.fail -= 1;
+                return Err(Error("Invalid FrameType:0".into()));
             }
             let surface = std::cell::Cell::new(u32::MAX);
             fill(&surface);
@@ -697,6 +715,11 @@ mod tests {
         fn bitrate_kbps(&self) -> u32 {
             self.kbps
         }
+
+        fn reset(&mut self) -> Result<(), Error> {
+            self.resets += 1;
+            Ok(())
+        }
     }
 
     #[test]
@@ -704,8 +727,9 @@ mod tests {
         let clock = Clock::new();
         let fake = Fake {
             kbps: 9_000,
-            fail_next: false,
+            fail: 0,
             forced: Vec::new(),
+            resets: 0,
         };
         let paint: Painter<std::cell::Cell<u32>> = Box::new(|s, seq| s.set(seq));
         let mut src = Encoded::new(fake, paint, 1_000_000);
@@ -719,8 +743,9 @@ mod tests {
         assert_eq!(buf, 1u32.to_le_bytes());
         assert!(m.encode_end_us >= m.encode_start_us && m.encode_start_us >= m.capture_us);
         // A failed frame yields nothing, and the next one restarts the decoder.
-        src.coder.encoder.fail_next = true;
+        src.coder.encoder.fail = 1;
         assert!(src.next_frame(false, &clock, &mut buf).is_none());
+        assert_eq!(src.coder.encoder.resets, 1, "a failed encoder is rebuilt");
         let m = src.next_frame(false, &clock, &mut buf).unwrap();
         assert!(m.keyframe);
         assert_eq!(buf, 2u32.to_le_bytes());
@@ -756,6 +781,10 @@ mod tests {
 
         fn bitrate_kbps(&self) -> u32 {
             1
+        }
+
+        fn reset(&mut self) -> Result<(), Error> {
+            Err(Error("device removed".into()))
         }
     }
 
@@ -824,8 +853,9 @@ mod tests {
         };
         let fake = Fake {
             kbps: 5_000,
-            fail_next: false,
+            fail: 0,
             forced: Vec::new(),
+            resets: 0,
         };
         Desktop::new(screen, fake)
     }
@@ -950,6 +980,46 @@ mod tests {
         assert!(d.next_frame(false, &clock, &mut buf).is_none());
         let none = tokio::time::timeout(Duration::from_millis(1), overlay.changes()).await;
         assert!(none.is_err(), "only once");
+    }
+
+    /// #130: the first frame after a reconnect failed to encode on a still desktop, and nothing
+    /// ever tried again: no frame, no fatal, a frozen tablet.
+    #[test]
+    fn a_failed_encode_is_retried_at_once_as_a_keyframe_even_on_a_still_desktop() {
+        use Tick::Frame;
+        let clock = Clock::new();
+        let mut buf = Vec::new();
+        let mut d = desktop(vec![Ok(Frame)]);
+        d.coder.encoder.fail = 1;
+        assert!(d.next_frame(false, &clock, &mut buf).is_none());
+        assert_eq!(d.coder.encoder.resets, 1, "the encoder is rebuilt");
+        // Still screen from here on: the retry needs no new picture.
+        let m = d.next_frame(false, &clock, &mut buf).unwrap();
+        assert!(m.keyframe, "the rebuilt encoder starts the decoder again");
+        assert_eq!(buf, 1u32.to_le_bytes(), "of the newest picture");
+        assert!(d.next_frame(false, &clock, &mut buf).is_none());
+        // The retried frame is the last one, so it gets its trailing repeat.
+        after_trail();
+        assert!(!d.next_frame(false, &clock, &mut buf).unwrap().keyframe);
+        assert!(!d.fatal());
+    }
+
+    #[test]
+    fn an_encoder_that_keeps_failing_ends_the_session_within_a_bound() {
+        let clock = Clock::new();
+        let mut buf = Vec::new();
+        let mut d = desktop(vec![Ok(Tick::Frame)]);
+        d.coder.encoder.fail = u32::MAX;
+        for i in 1..=MAX_ENCODE_FAILURES {
+            assert!(!d.fatal(), "{i} failures");
+            assert!(d.next_frame(false, &clock, &mut buf).is_none());
+        }
+        assert!(d.fatal(), "a still desktop does not hide a dead encoder");
+        assert_eq!(
+            d.coder.encoder.resets,
+            MAX_ENCODE_FAILURES - 1,
+            "rebuilt after each failure but the last"
+        );
     }
 
     #[test]

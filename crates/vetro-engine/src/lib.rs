@@ -284,10 +284,8 @@ impl Engine {
     }
 
     /// The pairing QR's content (ARCHITECTURE section 8), token as 32 lowercase hex digits.
-    /// `a=` is the `--bind` address, or for a wildcard bind the first suitable LAN IPv4
-    /// address ([`discovery::suitable`]); with none the call fails.
-    /// shortcut: one address; listing every interface address is left to the tray half of
-    /// M1-12.
+    /// `a=` is the `--bind` address, or for a wildcard bind the suitable LAN IPv4 addresses,
+    /// USB tethering first ([`discovery::pair_ips`]); with none the call fails.
     pub fn pair_uri(&self, token: &PairToken) -> Result<String, Error> {
         self.shared.pair_uri(token)
     }
@@ -370,6 +368,9 @@ impl Engine {
     /// convenience (the tablet can always dial an address, section 6.2), so a failure is
     /// logged and the engine serves anyway.
     fn advertise(&self) -> Option<discovery::Advertiser> {
+        for line in discovery::tether_report() {
+            log(format_args!("{line}"));
+        }
         let bound = self.local_addr().ok()?;
         let addrs = discovery::dial_addrs(bound, &discovery::lan_ipv4s());
         if addrs.is_empty() {
@@ -790,12 +791,18 @@ impl Shared {
 
     fn pair_uri(&self, token: &PairToken) -> Result<String, Error> {
         let addr = self.bind;
-        let ip = discovery::pair_ip(addr, &discovery::lan_ipv4s()).ok_or_else(|| {
-            Error::Io(std::io::Error::new(
+        let ips = discovery::pair_ips(addr, &discovery::lan_ipv4s());
+        if ips.is_empty() {
+            return Err(Error::Io(std::io::Error::new(
                 std::io::ErrorKind::AddrNotAvailable,
                 "no LAN IPv4 address for the pairing URI: join a network or pass --bind <LAN IP>:47800",
-            ))
-        })?;
+            )));
+        }
+        // The owner is at the PC now: the moment to say the cable steals the route (R3).
+        for line in discovery::tether_report() {
+            log(format_args!("{line}"));
+        }
+        let ip = ips.join(",");
         let t: String = token.0.iter().map(|b| format!("{b:02x}")).collect();
         Ok(format!(
             "vetro://pair?fp={}&t={t}&a={ip}&p={}",

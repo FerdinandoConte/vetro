@@ -43,6 +43,9 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import java.net.Inet4Address
+import java.net.NetworkInterface
+import java.net.SocketException
 
 /** Home (paired PCs) and the pairing screen (QR scan, or the pairing link typed or pasted). */
 class MainActivity : ComponentActivity() {
@@ -208,8 +211,8 @@ class MainActivity : ComponentActivity() {
             error = "This is not a Vetro pairing code."
             return
         }
-        // shortcut: only the first address is tried (the engine prints one); try them in turn when it lists several.
-        if (!startStream(uri.addresses.first(), uri.port, uri.fingerprint, uri.token)) {
+        // shortcut: one address is tried, the best by PairUri.dialAddress; try the others in turn if it fails.
+        if (!startStream(uri.dialAddress(localNetworks()), uri.port, uri.fingerprint, uri.token)) {
             error = "Allow local network access first (see above), then tap Pair again."
             return
         }
@@ -217,6 +220,17 @@ class MainActivity : ComponentActivity() {
         link = ""
         pairing = false
         setIntent(Intent(intent).setData(null))
+    }
+
+    /** The tablet's IPv4 addresses with prefix length, USB tethering included (rndis0, ncm0). */
+    private fun localNetworks(): List<Pair<String, Int>> = try {
+        NetworkInterface.getNetworkInterfaces()?.toList().orEmpty().filter { it.isUp }.flatMap { i ->
+            i.interfaceAddresses.mapNotNull { a ->
+                (a.address as? Inet4Address)?.hostAddress?.let { it to a.networkPrefixLength.toInt() }
+            }
+        }
+    } catch (e: SocketException) {
+        emptyList() // the first address, as before
     }
 
     /** Shown instead of a silent failure while the local-network permission is missing. */
@@ -266,9 +280,10 @@ class MainActivity : ComponentActivity() {
             if (Discovery.showNoHostsHint(timedOut, discovered)) {
                 Text("No PC found. Check that the tablet and the PC are on the same Wi-Fi and that the PC network is set to Private.")
             }
+            val local = if (discovered.isEmpty()) emptyList() else localNetworks() // read when the list changes
             for (f in discovered) {
                 // A stored pin seen at its current address: connect with the pin. Unknown hosts are for information only.
-                val known = f.refresh(hosts)
+                val known = f.refresh(hosts, local)
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     Column {
                         Text(f.name)

@@ -13,7 +13,8 @@ pub const DEFAULT_BIND: &str = "0.0.0.0:47800";
 
 /// The stream's starting bitrate and the cap of delay-based rate control (`LinkFeedback`,
 /// `vetro_encode::rate`).
-/// shortcut: one fixed cap; a per-transport cap (USB vs Wi-Fi) comes with M1-14.
+/// shortcut: one fixed cap; a per-transport cap (USB vs Wi-Fi) is a follow-up of M1-14, which
+/// needs the session's link (ARCHITECTURE section 9).
 pub const DEFAULT_BITRATE_KBPS: u32 = 50_000;
 
 /// How long the virtual monitor outlives its session (ARCHITECTURE section 5.1).
@@ -38,7 +39,7 @@ usage: vetro-engine [--no-vdd] [--test-pattern moving-bars|gpu-bars|scripted]
   --telemetry-out <file>    write one JSON line per sent frame (host clock, microseconds)
   --pair                    open a pairing window and print the pairing URI on stdout
                             (what the tray's QR code shows); the address in it is the --bind
-                            address, or the first LAN IPv4 address of this PC
+                            address, or this PC's LAN IPv4 addresses, USB tethering first
   --pipe <name>             named pipe for the tray (default \\\\.\\pipe\\vetro-engine, Windows)
 
 The engine announces itself on the LAN as _vetro._udp (mDNS) when it has a LAN IPv4 address,
@@ -276,7 +277,7 @@ mod tests {
 
     #[test]
     fn pair_without_bind_is_accepted() {
-        // The URI gets a LAN address chosen at run time (`discovery::pair_ip`).
+        // The URI gets LAN addresses chosen at run time (`discovery::pair_ips`).
         let cfg = parse(args("--no-vdd --pair")).unwrap().unwrap();
         assert!(cfg.pair && cfg.bind.ip().is_unspecified());
     }

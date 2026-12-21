@@ -32,6 +32,21 @@ class PairUriTest {
         assertEquals(listOf("10.0.0.2", "fe80::1"), u.addresses)
     }
 
+    @Test fun dialsTheFirstAddressOnOneOfTheTabletsNetworks() {
+        // The engine lists USB tethering first, then Wi-Fi, then e.g. a phone tethered to the PC.
+        val u = PairUri.parse(uri(a = "10.42.0.7,192.168.1.20,192.168.42.10"))!!
+        val wifi = "192.168.1.33" to 24
+        val usb = "10.42.0.1" to 24
+        assertEquals("10.42.0.7", u.dialAddress(listOf(wifi, usb)))
+        assertEquals("cable off: Wi-Fi, not the phone", "192.168.1.20", u.dialAddress(listOf(wifi)))
+        assertEquals("no match (routed LAN): the first", "10.42.0.7", u.dialAddress(emptyList()))
+        assertEquals("10.42.0.7", u.dialAddress(listOf("172.16.0.2" to 16)))
+        val v6 = PairUri.parse(uri(a = "fe80::1,192.168.1.20"))!!
+        assertEquals("192.168.1.20", v6.dialAddress(listOf(wifi)))
+        assertEquals("a /16 holds 192.168.1.20 first", "192.168.1.20", u.dialAddress(listOf("192.168.0.9" to 16)))
+        assertEquals("a /0 holds everything", "10.42.0.7", u.dialAddress(listOf("8.8.8.8" to 0)))
+    }
+
     @Test fun rejectsBadFingerprint() {
         assertNull(PairUri.parse(uri(fp = "ab".repeat(31))))
         assertNull(PairUri.parse(uri(fp = "ab".repeat(33))))

@@ -4,7 +4,9 @@
 //!
 //! The session loop hands each record to a bounded channel with `try_send` (never blocks, never
 //! allocates); a cold thread formats and writes it. A full channel drops the record and counts
-//! it, so a slow disk can never stall the frame path.
+//! it, so a slow disk can never stall the frame path. The writer puts the count in the file
+//! (`telemetry_drops`, at the start and whenever it grows), so `tools/hil` sees drops even when
+//! the engine is killed (ADR-0018).
 
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
@@ -86,6 +88,11 @@ pub enum Record {
     },
     /// One input batch (section 5.4).
     Input(InputRecord),
+    /// The client's own count of telemetry records it dropped in this session (cumulative).
+    ClientDrops {
+        session: u32,
+        dropped: u64,
+    },
 }
 
 /// One injected input batch. `client_us` is its newest event's time (client clock); the other
@@ -156,6 +163,10 @@ impl Record {
                 r.rejected,
                 r.errors,
             ),
+            Self::ClientDrops { session, dropped } => writeln!(
+                w,
+                r#"{{"type":"client_telemetry_drops","session":{session},"dropped":{dropped}}}"#
+            ),
         }
     }
 }
@@ -199,13 +210,15 @@ impl Telemetry {
     pub fn to_file(path: &Path) -> io::Result<Self> {
         let file = File::create(path)?;
         let (tx, rx) = sync_channel(RING);
+        let dropped = Arc::<AtomicU64>::default();
+        let counter = Arc::clone(&dropped);
         let writer = std::thread::Builder::new()
             .name("vetro-telemetry".into())
-            .spawn(move || write_all(&rx, BufWriter::new(file)))?;
+            .spawn(move || write_all(&rx, &counter, BufWriter::new(file)))?;
         Ok(Self {
             rec: Recorder {
                 tx: Some(tx),
-                dropped: Arc::default(),
+                dropped,
             },
             writer: Some(writer),
         })
@@ -240,18 +253,42 @@ impl Telemetry {
 
 /// Writes records until every sender is gone, flushing after each poll so the file is readable
 /// while the engine runs. The writer polls instead of parking in `recv`: with no parked
-/// receiver, the frame path's `try_send` takes no lock and makes no wake-up syscall.
-fn write_all(rx: &Receiver<Record>, mut w: impl Write) -> io::Result<()> {
+/// receiver, the frame path's `try_send` takes no lock and makes no wake-up syscall. After each
+/// poll it writes the drop count when it changed (and once at the start, so a reader can tell
+/// "no drops" from "no counter").
+fn write_all(rx: &Receiver<Record>, dropped: &AtomicU64, mut w: impl Write) -> io::Result<()> {
+    let mut line = DropLine::default();
+    line.write(dropped.load(Ordering::Relaxed), &mut w)?;
     loop {
         std::thread::sleep(POLL);
         loop {
             match rx.try_recv() {
                 Ok(r) => r.write_jsonl(&mut w)?,
                 Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => return w.flush(),
+                Err(TryRecvError::Disconnected) => {
+                    line.write(dropped.load(Ordering::Relaxed), &mut w)?;
+                    return w.flush();
+                }
             }
         }
+        line.write(dropped.load(Ordering::Relaxed), &mut w)?;
         w.flush()?;
+    }
+}
+
+/// The `telemetry_drops` line, written only when the count differs from the last one written.
+#[derive(Default)]
+struct DropLine {
+    written: Option<u64>,
+}
+
+impl DropLine {
+    fn write(&mut self, n: u64, w: &mut impl Write) -> io::Result<()> {
+        if self.written == Some(n) {
+            return Ok(());
+        }
+        self.written = Some(n);
+        writeln!(w, r#"{{"type":"telemetry_drops","dropped":{n}}}"#)
     }
 }
 
@@ -364,8 +401,9 @@ mod tests {
         t.finish().unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         let lines: Vec<_> = text.lines().collect();
-        assert_eq!(lines.len(), 100);
-        for (i, l) in lines.iter().enumerate() {
+        assert_eq!(lines.len(), 101);
+        assert_eq!(lines[0], r#"{"type":"telemetry_drops","dropped":0}"#);
+        for (i, l) in lines[1..].iter().enumerate() {
             assert!(l.contains(&format!("\"frame_id\":{i},")), "{l}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
@@ -395,10 +433,60 @@ mod tests {
         t.finish().unwrap();
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
-            "{\"type\":\"input\",\"session\":2,\"client_us\":10,\"recv_us\":20,\"inject_us\":21,\
+            "{\"type\":\"telemetry_drops\",\"dropped\":0}\n{\"type\":\"input\",\"session\":2,\"client_us\":10,\"recv_us\":20,\"inject_us\":21,\
              \"events\":3,\"frames\":2,\"rejected\":1,\"errors\":0}\n"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_full_channel_drop_is_counted_and_reaches_the_file() {
+        let (tx, rx) = sync_channel(1);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let r = Recorder {
+            tx: Some(tx),
+            dropped: Arc::clone(&dropped),
+        };
+        // Nothing drains the channel yet: the second record is dropped and counted.
+        r.record(rec(0));
+        r.record(rec(1));
+        drop(r);
+        let mut out = Vec::new();
+        write_all(&rx, &dropped, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "unchanged at the end: written once; {text}");
+        assert_eq!(lines[0], r#"{"type":"telemetry_drops","dropped":1}"#);
+        assert!(lines[1].contains("\"frame_id\":0,"), "{text}");
+    }
+
+    #[test]
+    fn the_drop_line_is_written_only_when_the_count_changes() {
+        let (mut line, mut out) = (DropLine::default(), Vec::new());
+        for n in [0, 0, 2, 2, 5] {
+            line.write(n, &mut out).unwrap();
+        }
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "{\"type\":\"telemetry_drops\",\"dropped\":0}\n\
+             {\"type\":\"telemetry_drops\",\"dropped\":2}\n\
+             {\"type\":\"telemetry_drops\",\"dropped\":5}\n"
+        );
+    }
+
+    #[test]
+    fn a_client_drop_count_is_one_json_line() {
+        let mut out = Vec::new();
+        Record::ClientDrops {
+            session: 2,
+            dropped: 7,
+        }
+        .write_jsonl(&mut out)
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "{\"type\":\"client_telemetry_drops\",\"session\":2,\"dropped\":7}\n"
+        );
     }
 
     #[test]

@@ -155,7 +155,7 @@ Se il PC non resta fermo abbastanza, la misura viene segnata **NOISY**: non è u
 
 Quando arriva la notifica "la tappa è pronta":
 
-1. **Prove fisiche.** Apri `docs/manual-tests/<tappa>.md`. I passi segnati **[fisico]** sono tuoi: falli uno alla volta e scrivi accanto "ok" oppure cosa non va.
+1. **Prove fisiche.** Apri `docs/manual-tests/<tappa>.md` (per M1: `docs/manual-tests/m1.md`; i problemi più comuni e come risolverli sono in `docs/troubleshooting.md`, in inglese). I passi segnati **[fisico]** sono tuoi: falli uno alla volta e scrivi accanto "ok" oppure cosa non va.
 2. **Prove sullo schermo con Antigravity.** I passi segnati **[schermo]** li fa Antigravity (punto 12).
 3. **Revisione con ChatGPT.** Segui il punto 11.
 4. **Il tuo ok.** Nella sessione della tappa scrivi `ok, tappa approvata`. Oppure scrivi cosa non ti piace: Claude lo sistema prima di chiudere.

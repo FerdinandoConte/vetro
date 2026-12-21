@@ -117,7 +117,7 @@ Il pilota automatico viene creato all'inizio della tappa M1, e solo se dici di s
 | "serve una tua decisione" | Claude è bloccato su una scelta | Apri la sessione, leggi la domanda, rispondi (c'è sempre una risposta consigliata) |
 | "servono le prove fisiche" | Bisogna attaccare un cavo, usare la penna o fare una foto | Apri la sessione: trovi l'elenco dei passi, numerati |
 | "la tappa è pronta" | Il lavoro è finito e aspetta il tuo controllo | Segui il punto 10 |
-| "il controllo delle prestazioni è fallito" | Una modifica ha reso Vetro più lento | Niente di urgente: Claude ci lavora alla prossima ripresa |
+| "il controllo delle prestazioni è fallito" | Una modifica ha reso Vetro più lento, anche nella seconda prova | Niente di urgente: Claude ci lavora alla prossima ripresa |
 
 ---
 
@@ -135,7 +135,7 @@ Lasciare il tablet collegato vuol dire "sì, puoi provare". Se non lo colleghi, 
 
 1. **Una volta sola**, in PowerShell nella cartella del progetto: `rustup target add aarch64-linux-android --toolchain stable-x86_64-pc-windows-msvc` (serve per compilare la parte del tablet). Non serve ricordarlo: se manca un pezzo di Rust, la prova si ferma con "PROBLEMA" e scrive il comando esatto da copiare. La prova usa sempre il Rust per Windows "MSVC", anche se il tuo Rust predefinito è un altro; da sola non installa mai niente. Se Claude te lo dice, anche `adb uninstall dev.vetro.app` (l'app sul tablet era firmata in un altro modo; cancella gli abbinamenti salvati nel tablet).
 2. Collega il **tablet** con il cavo USB, schermo acceso e sbloccato, sullo stesso Wi-Fi del PC. Il **PC** in carica. Se il motore di Vetro è già acceso, chiudilo (Ctrl+C nella sua finestra): la prova ne avvia uno suo.
-3. Avvia, per la prima prova: `powershell -NoProfile -ExecutionPolicy Bypass -File tools\hil\run-hil.ps1 -Transport wifi -Issue 14 -Pattern scripted -Seconds 120` (disegno "a fasi": 10 secondi di immagine in movimento e 10 secondi di schermo fermo, come un desktop su cui non succede niente, per 2 minuti). Quando Claude ti chiede di misurare la **base di confronto**, usa invece `powershell -NoProfile -ExecutionPolicy Bypass -File tools\hil\run-hil.ps1 -Transport wifi -Issue 14 -UpdateBaseline` (barre sempre in movimento: solo questa prova fa da base e da controllo).
+3. Avvia, per la prima prova: `powershell -NoProfile -ExecutionPolicy Bypass -File tools\hil\run-hil.ps1 -Transport wifi -Issue 14 -Pattern scripted -Seconds 120` (disegno "a fasi": 10 secondi di immagine in movimento e 10 secondi di schermo fermo, come un desktop su cui non succede niente, per 2 minuti). Quando Claude ti chiede di misurare la **base di confronto**, usa invece `powershell -NoProfile -ExecutionPolicy Bypass -File tools\hil\run-hil.ps1 -Transport wifi -Issue 14 -UpdateBaseline` (barre sempre in movimento: solo questa prova fa da base e da controllo). La base di confronto sono **5 prove di fila** da 2 minuti: il PC suona 5 volte e ogni volta tocchi **Pair** sul tablet. Se una prova non vale (per esempio il PC non era fermo), il comando la ripete da solo e suona ancora. Per ora la base si misura solo per il Wi-Fi: la prova via cavo si conta dopo la tappa del cavo USB (M1-14).
    Per la prova **via cavo** scrivi `-Transport usb` al posto di `-Transport wifi` e prima accendi sul tablet il **Tethering USB** (Impostazioni, cerca "Tethering USB"). Se il tethering è spento la prova si ferma subito e te lo dice, così una prova "via cavo" non passa mai di nascosto dal Wi-Fi. Se scrive che la rete del tethering è "Pubblica", ti dà un comando da eseguire in una PowerShell aperta come amministratore.
 4. **Da quel momento non toccare il PC** (né mouse né tastiera): la misura vale solo dopo 10 minuti di PC fermo. Il tablet puoi toccarlo.
 5. Quando il PC fa **tre bip**, **sblocca il tablet** (lo schermo si accende da solo) e tocca **Pair**. Lascia il tablet sullo stream finché il comando non finisce (qualche minuto).
@@ -148,6 +148,8 @@ Lasciare il tablet collegato vuol dire "sì, puoi provare". Se non lo colleghi, 
 - **Still→moving transitions**: quante volte lo schermo è ripartito dopo una pausa, e quante volte il PC ha abbassato la qualità nel primo secondo dopo la ripartenza. Quegli abbassamenti possono essere falsi allarmi: Claude li controlla.
 
 Se il PC non resta fermo abbastanza, la misura viene segnata **NOISY**: non è un errore, solo non conta per il controllo.
+
+**Se il comando scrive "Prima prova fallita"**: una sola prova lenta può essere un caso (un piccolo blocco del Wi-Fi). Rilancia lo **stesso comando aggiungendo `-Confirm`** alla fine (un altro tocco su Pair). Solo se la seconda prova sbaglia nello stesso punto il controllo dice FALLITO; altrimenti scrive FLAKY (un caso) e la modifica va avanti. Se il comando scrive "Serve un'altra prova" (prova incompleta), rilancia lo stesso comando senza `-Confirm`; se si ripete, scrivilo a Claude. Se scrive "La base di confronto e' da rifare" (dopo un grande aggiornamento di Windows o di Android, o se il tablet e' passato a un'altra banda del Wi-Fi), scrivilo a Claude: ti dara' il comando per rifarla.
 
 ---
 

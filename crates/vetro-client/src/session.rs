@@ -12,13 +12,17 @@ use crate::feedback::{self, LinkMeter};
 use crate::telemetry::{FrameTimes, Stats};
 use std::future::Future;
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::time::MissedTickBehavior;
 use vetro_protocol::datagram::{Datagram, FragmentHeader, FrameFlags, FrameInfo, decode_datagram};
 use vetro_protocol::messages::{
     ByeReason, Capabilities, CaptureState, ClockSample, CodecSupport, Configure, ControlMessage,
-    Display, KeyframeRequest, MAX_CODECS, PairToken, Profile, StreamMessage, TelemetryMessage,
+    Display, KeyframeRequest, MAX_CODECS, PairToken, Profile, StreamMessage, TelemetryDrops,
+    TelemetryMessage,
 };
 use vetro_protocol::{PushOutcome, Reassembler, ReassemblerConfig};
 use vetro_transport::{Client, ClientLink, MsgSender, close_code};
@@ -220,6 +224,8 @@ async fn run_session<D: Decoder>(
     let link = session.link();
     // `ClockSample` is minor 1: an older host would close the telemetry stream on it.
     let send_clock_samples = session.version.minor >= 1;
+    // `Drops` is minor 3 (ADR-0018).
+    let send_drops = session.version.minor >= 3;
     let vetro_transport::ClientSession {
         control_tx,
         mut control_rx,
@@ -249,7 +255,10 @@ async fn run_session<D: Decoder>(
 
     let main = async {
         let clock = cfg.clock;
-        let (_, mut events_rx) = DecoderEvents::new(clock); // one queue per `Configure`
+        // Telemetry records this session could not queue (its queue or the decoder's was full).
+        let drops = Arc::new(AtomicU64::new(0));
+        let mut reported_drops = None;
+        let (_, mut events_rx) = DecoderEvents::new(clock, Arc::clone(&drops)); // one queue per `Configure`
         let mut sync = ClockSync::new();
         let mut times = FrameTimes::default();
         let mut video: Option<Video> = None;
@@ -283,7 +292,7 @@ async fn run_session<D: Decoder>(
                         // now, and a hang must read as a stall.
                         stats.set_streaming(clock.now_us());
                         // What the replaced codec still reports goes to the old, closed queue.
-                        let (events, rx) = DecoderEvents::new(clock);
+                        let (events, rx) = DecoderEvents::new(clock, Arc::clone(&drops));
                         events_rx = rx;
                         decoder.configure(&c, events).map_err(Error::Decoder)?;
                         let mut v = Video::new(&c, clock.now_us());
@@ -303,7 +312,7 @@ async fn run_session<D: Decoder>(
                             stats.set_clock(e);
                             if send_clock_samples && let Some(s) = sync.newest() {
                                 let s = ClockSample { client_us: now_us, offset_us: s.offset_us, rtt_us: s.rtt_us };
-                                let _ = tel.try_send(TelemetryMessage::ClockSample(s));
+                                queue_tel(&tel, TelemetryMessage::ClockSample(s), &drops);
                             }
                         }
                     }
@@ -356,11 +365,11 @@ async fn run_session<D: Decoder>(
                     // too (otherwise their frames' records are overwritten unreported), and give
                     // the budget back so the stream writers and quinn's driver get to run.
                     while let Ok(e) = events_rx.try_recv() {
-                        on_event(e, &mut times, stats, &tel)?;
+                        on_event(e, &mut times, stats, &tel, &drops)?;
                     }
                     tokio::task::coop::consume_budget().await;
                 }
-                Some(e) = events_rx.recv() => on_event(e, &mut times, stats, &tel)?,
+                Some(e) = events_rx.recv() => on_event(e, &mut times, stats, &tel, &drops)?,
                 _ = expire_tick.tick() => {
                     if let Some(v) = &mut video {
                         let now_us = clock.now_us();
@@ -374,7 +383,15 @@ async fn run_session<D: Decoder>(
                     if let Some(v) = &mut video {
                         let fb = v.meter.report(clock.now_us(), v.reassembler.lost_frames());
                         // Dropped when the queue is full; the host backs off if reports stop.
-                        let _ = tel.try_send(TelemetryMessage::LinkFeedback(fb));
+                        queue_tel(&tel, TelemetryMessage::LinkFeedback(fb), &drops);
+                    }
+                    // Cumulative, so a report lost to a full queue is repaired by the next one.
+                    let n = drops.load(Relaxed);
+                    if send_drops && reported_drops != Some(n) {
+                        let d = TelemetryMessage::Drops(TelemetryDrops { dropped: n });
+                        if tel.try_send(d).is_ok() {
+                            reported_drops = Some(n);
+                        }
                     }
                 }
                 _ = sync_tick.tick() => {
@@ -437,13 +454,22 @@ fn video_fragment<'a>(
     }
 }
 
+/// Queues a telemetry message without waiting; a full queue drops it and counts the drop
+/// (ADR-0018). Lock-free and allocation-free (section 10).
+fn queue_tel(tel: &mpsc::Sender<TelemetryMessage>, m: TelemetryMessage, drops: &AtomicU64) {
+    if let Err(TrySendError::Full(_)) = tel.try_send(m) {
+        drops.fetch_add(1, Relaxed);
+    }
+}
+
 /// Records a decoder event; a finished frame record goes to the telemetry queue (dropped when
-/// full).
+/// full, and counted).
 fn on_event(
     e: DecoderEvent,
     times: &mut FrameTimes,
     stats: &Stats,
     tel: &mpsc::Sender<TelemetryMessage>,
+    drops: &AtomicU64,
 ) -> Result<(), Error> {
     let done = match e {
         DecoderEvent::Decoded {
@@ -458,7 +484,7 @@ fn on_event(
         DecoderEvent::Error(e) => return Err(Error::Decoder(e)),
     };
     if let Some(t) = done {
-        let _ = tel.try_send(TelemetryMessage::ClientFrame(t));
+        queue_tel(tel, TelemetryMessage::ClientFrame(t), drops);
     }
     Ok(())
 }
@@ -574,6 +600,16 @@ async fn drain_host_telemetry(link: &ClientLink) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_telemetry_message_a_full_queue_refuses_is_counted() {
+        let (tel, _rx) = mpsc::channel(1);
+        let drops = AtomicU64::new(0);
+        let m = || TelemetryMessage::Drops(TelemetryDrops { dropped: 0 });
+        queue_tel(&tel, m(), &drops);
+        queue_tel(&tel, m(), &drops);
+        assert_eq!(drops.load(Relaxed), 1);
+    }
     use std::cell::RefCell;
 
     /// A `request` that records what it was asked and answers `queued`.

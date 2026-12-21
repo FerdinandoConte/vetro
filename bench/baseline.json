@@ -1,30 +1,6 @@
 {
-  "schema": 1,
-  "about": "HIL performance baseline (ARCHITECTURE section 11, ADR-0012). Per transport: the run it came from and p50/p95/p99 per stage in ms. null means unmeasured: that stage is never gated. Written only by `tools/hil/run-hil.ps1 -UpdateBaseline` from a valid run, then merged by PR. Stage meanings and the schema: tools/hil/README.md.",
-  "usb": {
-    "run": null,
-    "stages": {
-      "capture": null,
-      "encode": null,
-      "send": null,
-      "transport": null,
-      "client_queue": null,
-      "decode": null,
-      "present": null,
-      "total": null
-    }
-  },
-  "wifi": {
-    "run": null,
-    "stages": {
-      "capture": null,
-      "encode": null,
-      "send": null,
-      "transport": null,
-      "client_queue": null,
-      "decode": null,
-      "present": null,
-      "total": null
-    }
-  }
+  "schema": 2,
+  "about": "HIL performance baseline (ARCHITECTURE section 11, ADR-0012 amended by ADR-0018). Per transport: five valid, complete gpu-bars runs of one commit; per stage the median p50/p95/p99 in ms, the smallest n and the spread of the five p99s; the median frame rate, R_base and each run's conditions and setup. null means not measured yet: never gated. Written only by `tools/hil/run-hil.ps1 -UpdateBaseline` (vetro-hil --write-baseline), then merged by PR. Schema: tools/hil/README.md.",
+  "usb": null,
+  "wifi": null
 }

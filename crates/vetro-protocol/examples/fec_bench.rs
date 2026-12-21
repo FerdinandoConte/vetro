@@ -1,6 +1,8 @@
 //! Micro-benchmark: fragment + reassemble one frame, with and without FEC recovery.
-//! `cargo run --release -p vetro-protocol --example fec_bench`. Run only when idle-guard says
-//! `bench_ok`; otherwise mark the numbers noisy.
+//! `cargo run --release -p vetro-protocol --example fec_bench [cold]`. Run only when idle-guard
+//! says `bench_ok`; otherwise mark the numbers noisy. It first times one frame fragmented with
+//! parity and recovered: after `warm_up_fec`, or with `cold` without it (the first use then builds
+//! reed-solomon-simd's tables on the frame path, #77).
 #![allow(clippy::disallowed_types)] // the benchmark needs a clock; the library never does.
 
 use std::time::Instant;
@@ -13,6 +15,45 @@ fn main() {
     let mut fragmenter = Fragmenter::new();
     let mut reassembler = Reassembler::new(ReassemblerConfig::for_refresh(120_000));
     let mut next_id = 0u32;
+    if std::env::args().any(|a| a == "cold") {
+        println!("no warm-up");
+    } else {
+        let t = Instant::now();
+        vetro_protocol::warm_up_fec();
+        println!(
+            "warm_up_fec {:>8.1} us",
+            t.elapsed().as_nanos() as f64 / 1000.0
+        );
+    }
+    let first = vec![5u8; 100_000];
+    let t = Instant::now();
+    let info = FrameInfo {
+        frame_id: next_id,
+        flags: FrameFlags::empty(),
+        capture_ts_us: 0,
+    };
+    next_id += 1;
+    let dgrams: Vec<Vec<u8>> = fragmenter
+        .fragment(info, &first, MTU, 10)
+        .unwrap()
+        .map(<[u8]>::to_vec)
+        .collect();
+    let mut done = false;
+    for d in &dgrams[1..] {
+        let Ok(Datagram::Video { header, payload }) = decode_datagram(d) else {
+            unreachable!()
+        };
+        if let Ok(PushOutcome::Complete(f)) = reassembler.push(0, &header, payload) {
+            assert_eq!(f.fec_recovered, 1);
+            done = true;
+            break;
+        }
+    }
+    assert!(done);
+    println!(
+        "first frame with parity and a recovery (100000 B, fec 10%) {:>8.1} us",
+        t.elapsed().as_nanos() as f64 / 1000.0
+    );
     // 100 KB ≈ one HEVC P-frame at 2960×1848, 100 Mbit/s, 120 fps; 1 MB ≈ a large IDR.
     for frame_bytes in [100_000usize, 1_000_000] {
         let frame: Vec<u8> = (0..frame_bytes).map(|i| (i * 31) as u8).collect();

@@ -168,6 +168,18 @@ fn fill(dst: &mut [u8], pos: usize, prefix: &[u8; LEN_PREFIX], frame: &[u8]) {
     dst[out + n..].fill(0);
 }
 
+/// Builds `reed-solomon-simd`'s lookup tables (about 8 MiB, made once per process on first use) by
+/// encoding one tiny shard and rebuilding it from parity. Call it at session start, so neither the
+/// first frame with parity nor the first recovery builds them on the frame path (ARCHITECTURE
+/// section 10, #77). Cheap after the first call.
+pub fn warm_up_fec() {
+    let shard = [1u8; 64];
+    if let Ok(parity) = reed_solomon_simd::encode(1, 1, [shard]) {
+        let restored = reed_solomon_simd::decode(1, 1, [(0, shard); 0], [(0, &parity[0])]);
+        debug_assert!(restored.is_ok_and(|r| r.get(&0).is_some_and(|s| s[..] == shard)));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,6 +199,12 @@ mod tests {
         assert_eq!(parity_count(21, 5), 2);
         assert_eq!(parity_count(100, 25), 25);
         assert_eq!(parity_count(8000, 25), 255);
+    }
+
+    #[test]
+    fn fec_warm_up_rebuilds_its_shard_and_can_run_again() {
+        warm_up_fec();
+        warm_up_fec();
     }
 
     #[test]

@@ -2,9 +2,9 @@
 //!
 //! The peer is untrusted, so memory is bounded: at most `max_in_flight` frames are buffered, each
 //! at most `max_frame_bytes` (parity included). A frame leaves its slot when it completes, when it
-//! is older than a frame that just completed (it could only be decoded out of order), when it is
-//! still incomplete `frame_timeout_us` after its first fragment (ARCHITECTURE section 7), or when
-//! a newer frame needs its slot (fresh beats complete, section 10). Every frame that leaves without
+//! is older than a frame that just completed (it could only be decoded out of order), when no new
+//! fragment of it came for `frame_timeout_us` (ARCHITECTURE section 7), or when a newer frame needs
+//! its slot (fresh beats complete, section 10). Every frame that leaves without
 //! completing counts in [`Reassembler::lost_frames`], and so does every frame id skipped entirely
 //! (no fragment ever arrived); [`Reassembler::last_lost_frame`] names the newest one for
 //! `KeyframeRequest`.
@@ -30,7 +30,9 @@ pub struct ReassemblerConfig {
     pub max_in_flight: usize,
     /// Largest `frag_count × payload` of one frame, clamped to [`MAX_FRAME_BYTES`].
     pub max_frame_bytes: usize,
-    /// A frame still incomplete this long after its first fragment is dropped: one frame interval.
+    /// A frame that got no new fragment for this long is dropped: one frame interval. Counted on
+    /// the reassembler's own clock, which leaves out the client's stalls (see
+    /// [`Reassembler::expire`]).
     pub frame_timeout_us: u64,
 }
 
@@ -104,7 +106,8 @@ struct Slot {
     frag_count: u16,
     parity: u8,
     shard: usize,
-    first_seen_us: u64,
+    /// Reassembler clock at the newest fragment.
+    last_seen_us: u64,
     have: Vec<bool>,
     received: u16,
     data_received: u16,
@@ -126,7 +129,7 @@ impl Slot {
         self.frag_count = h.frag_count;
         self.parity = h.fec_parity;
         self.shard = shard;
-        self.first_seen_us = now_us;
+        self.last_seen_us = now_us;
         self.have.clear();
         self.have.reserve_exact(usize::from(h.frag_count));
         self.have.resize(usize::from(h.frag_count), false);
@@ -167,6 +170,9 @@ pub struct Reassembler {
     lost: u64,
     last_lost: Option<u32>,
     restarts: u64,
+    /// Client time that counts against frame deadlines, and the `now_us` of the latest call.
+    clock_us: u64,
+    last_now_us: u64,
 }
 
 impl Reassembler {
@@ -184,7 +190,14 @@ impl Reassembler {
             lost: 0,
             last_lost: None,
             restarts: 0,
+            clock_us: 0,
+            last_now_us: 0,
         }
+    }
+
+    /// How often to call [`Self::expire`]: half the frame timeout.
+    pub fn expire_period_us(&self) -> u64 {
+        (self.cfg.frame_timeout_us / 2).max(1)
     }
 
     /// Frames lost since creation: dropped incomplete, or skipped without a single fragment.
@@ -215,13 +228,20 @@ impl Reassembler {
             .sum()
     }
 
-    /// Drops frames still incomplete `frame_timeout_us` after their first fragment. Call it at
-    /// least once per frame interval even when no datagram arrives. Returns how many it dropped.
+    /// Drops frames that got no new fragment for `frame_timeout_us`. Call it every
+    /// [`Self::expire_period_us`], also when no datagram arrives. Returns how many it dropped.
+    ///
+    /// A longer gap between two calls (this or [`Self::push`]) counts as one period: the client
+    /// did not run, and the datagrams that came meanwhile still wait in the socket, so a stall
+    /// must not turn them into a loss (#77).
     pub fn expire(&mut self, now_us: u64) -> u32 {
+        let step = now_us.saturating_sub(self.last_now_us);
+        self.clock_us += step.min(self.expire_period_us());
+        self.last_now_us = now_us;
         let mut dropped = 0;
         for i in 0..self.slots.len() {
             let s = &self.slots[i];
-            if s.active && now_us.saturating_sub(s.first_seen_us) > self.cfg.frame_timeout_us {
+            if s.active && self.clock_us - s.last_seen_us > self.cfg.frame_timeout_us {
                 self.drop_slot(i);
                 dropped += 1;
             }
@@ -230,7 +250,7 @@ impl Reassembler {
     }
 
     /// Adds one fragment (from [`crate::datagram::decode_datagram`]). `now_us` is the client's
-    /// monotonic clock.
+    /// monotonic clock; the call first runs [`Self::expire`].
     ///
     /// An `Err` means the peer broke the protocol; the fragment is discarded and, for
     /// `BadLength` and `Fec`, its frame is dropped too.
@@ -275,7 +295,7 @@ impl Reassembler {
                 let Some(i) = self.free_slot(header.frame_id) else {
                     return Ok(PushOutcome::Ignored);
                 };
-                self.slots[i].start(header, shard, now_us);
+                self.slots[i].start(header, shard, self.clock_us);
                 i
             }
         };
@@ -286,6 +306,7 @@ impl Reassembler {
             return Ok(PushOutcome::Ignored);
         }
         slot.have[k] = true;
+        slot.last_seen_us = self.clock_us;
         slot.received += 1;
         let data = slot.data_count();
         if k < data {
@@ -586,13 +607,69 @@ mod tests {
     #[test]
     fn incomplete_frame_times_out() {
         let mut r = Reassembler::new(cfg());
+        let p = r.expire_period_us();
+        assert_eq!(p, 4_166);
         let d = fragments(1, &[7; 5000], 1200, 0);
-        assert!(feed(&mut r, 0, &d[..2]).is_empty());
-        assert_eq!(r.expire(8_333), 0);
-        assert_eq!(r.expire(8_334), 1);
+        assert!(feed(&mut r, 0, &d[..1]).is_empty());
+        // The deadline counts from the newest fragment.
+        assert!(feed(&mut r, 3_000, &d[1..2]).is_empty());
+        assert_eq!(r.expire(3_000 + p), 0);
+        assert_eq!(r.expire(3_000 + 2 * p), 0);
+        assert_eq!(r.expire(3_000 + 8_334), 1);
         assert_eq!(r.lost_frames(), 1);
         // The rest arrives too late.
-        assert!(feed(&mut r, 8_400, &d[2..]).is_empty());
+        assert!(feed(&mut r, 20_000, &d[2..]).is_empty());
+    }
+
+    #[test]
+    fn a_stall_counts_as_one_expire_period() {
+        let mut r = Reassembler::new(cfg());
+        let p = r.expire_period_us();
+        let d = fragments(1, &[7; 5000], 1200, 0);
+        assert!(feed(&mut r, 0, &d[..1]).is_empty());
+        assert_eq!(r.expire(1_000_000), 0);
+        assert_eq!(r.expire(1_000_000 + p), 0);
+        assert_eq!(r.expire(1_000_000 + p + 2), 1);
+    }
+
+    #[test]
+    fn a_stall_before_the_last_fragment_does_not_drop_the_frame() {
+        // #77: the client thread stalled 50 ms; the last fragment waited in the socket meanwhile.
+        let mut r = Reassembler::new(cfg());
+        let d = fragments(1, &[7; 5000], 1200, 0);
+        let (last, rest) = d.split_last().unwrap();
+        assert!(feed(&mut r, 0, rest).is_empty());
+        assert_eq!(feed(&mut r, 50_000, std::slice::from_ref(last)).len(), 1);
+        assert_eq!(r.lost_frames(), 0);
+    }
+
+    #[test]
+    fn a_timer_tick_right_after_a_stall_does_not_drop_the_frame() {
+        // After the stall the timer can run before the waiting datagrams are read.
+        let mut r = Reassembler::new(cfg());
+        let d = fragments(1, &[7; 5000], 1200, 0);
+        assert!(feed(&mut r, 0, &d[..2]).is_empty());
+        assert_eq!(r.expire(50_000), 0);
+        assert_eq!(feed(&mut r, 50_010, &d[2..]).len(), 1);
+        assert_eq!(r.lost_frames(), 0);
+    }
+
+    #[test]
+    fn a_frame_slower_than_the_timeout_completes_while_its_fragments_keep_coming() {
+        // #77 item 2: a large keyframe on a slow link takes several frame intervals.
+        let mut r = Reassembler::new(cfg());
+        let frame = vec![7; 60_000];
+        let d = fragments(1, &frame, 1200, 10);
+        let mut now = 0;
+        let mut got = Vec::new();
+        for f in &d {
+            now += 2_000; // one fragment every 2 ms, the timer ticking in between
+            assert_eq!(r.expire(now), 0);
+            got.extend(feed(&mut r, now + 1_000, std::slice::from_ref(f)));
+        }
+        assert!(now > 10 * cfg().frame_timeout_us);
+        assert_eq!(got, vec![(info(1), frame, 0)]);
+        assert_eq!(r.lost_frames(), 0);
     }
 
     #[test]
@@ -739,8 +816,38 @@ mod tests {
             d.truncate(d.len() - parity - 1);
             let mut r = Reassembler::new(cfg());
             prop_assert!(feed(&mut r, 0, &d).is_empty());
-            prop_assert_eq!(r.expire(1_000_000), 1);
+            let p = r.expire_period_us();
+            prop_assert_eq!((1..=3).map(|k| r.expire(k * p)).sum::<u32>(), 1);
             prop_assert_eq!(r.lost_frames(), 1);
+        }
+
+        /// #77: whatever the client's stalls (any time jump, at most one timer tick between two
+        /// fragments) and however long the whole frame takes, a frame whose fragments all arrive
+        /// comes out once, exact, and nothing counts as lost.
+        #[test]
+        fn stalls_never_drop_a_frame_whose_fragments_arrive(
+            frame in proptest::collection::vec(any::<u8>(), 0..60_000),
+            fec in 0u8..=25,
+            seed: u64,
+            gaps in proptest::collection::vec((0u64..2_000_000, any::<bool>(), 0u64..2_000_000), 1..64),
+        ) {
+            let mut d = fragments(5, &frame, 1200, fec);
+            shuffle(&mut d, seed);
+            let mut r = Reassembler::new(cfg());
+            let mut now = 0;
+            let mut got = Vec::new();
+            for (i, dg) in d.iter().enumerate() {
+                let (stall, tick, after) = gaps[i % gaps.len()];
+                now += stall;
+                if tick {
+                    prop_assert_eq!(r.expire(now), 0);
+                    now += after;
+                }
+                got.extend(feed(&mut r, now, std::slice::from_ref(dg)));
+            }
+            prop_assert_eq!(got.len(), 1);
+            prop_assert_eq!(&got[0].1, &frame);
+            prop_assert_eq!(r.lost_frames(), 0);
         }
 
         /// Hostile fragment streams: no panic, memory stays within the bound, frames within limits.

@@ -51,12 +51,12 @@ use vetro_display::{Error as DisplayError, Mode, Monitor, VirtualDisplay};
 use vetro_encode::backend;
 use vetro_encode::rate::RateController;
 use vetro_ipc::{Device, PairingStarted, Settings, Status};
-use vetro_protocol::Fragmenter;
 use vetro_protocol::datagram::CursorPosition;
 use vetro_protocol::messages::{
     Capabilities, CaptureState, ClockSyncResponse, Configure, ControlMessage,
     LINK_FEEDBACK_INTERVAL_US, PairToken, Profile, TelemetryMessage,
 };
+use vetro_protocol::{Fragmenter, warm_up_fec};
 use vetro_transport::{
     Error, Fingerprint, Host, HostSession, Identity, MsgReceiver, PAIR_TOKEN_TTL, PeerStream,
     close_code,
@@ -296,6 +296,8 @@ impl Engine {
     /// telemetry.
     pub async fn run(mut self, shutdown: impl Future<Output = ()>) -> Result<(), Error> {
         let mut kick = self.kick.take().expect("`run` consumes self");
+        // Engine start, not the first frame with parity (#77).
+        warm_up_fec();
         self.with_monitor(Display::recover).await;
         let advertiser = self.advertise();
         let (tx, mut sessions) = mpsc::channel::<HostSession>(1);

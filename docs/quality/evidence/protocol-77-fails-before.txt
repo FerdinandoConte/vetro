@@ -1,0 +1,17 @@
+# parent of 1ef0a4f: d66165c
+# cargo test -p vetro-protocol --test regressions
+   Compiling vetro-protocol v0.0.0 (%USERPROFILE%/AppData/Local/Temp/claude/s/963740873038/scratchpad/pre-protocol77/crates/vetro-protocol)
+test a_client_stall_never_loses_a_frame_whose_fragments_waited_in_the_socket ... FAILED
+test a_frame_whose_fragments_keep_coming_is_never_cut_off ... FAILED
+thread 'a_client_stall_never_loses_a_frame_whose_fragments_waited_in_the_socket' panicked at crates/vetro-protocol/tests/regressions.rs:49:1:
+Test failed: assertion failed: `(left == right)` 
+  left: `0`,
+ right: `1` at crates/vetro-protocol/tests/regressions.rs:78.
+thread 'a_frame_whose_fragments_keep_coming_is_never_cut_off' panicked at crates/vetro-protocol/tests/regressions.rs:49:1:
+Test failed: assertion failed: `(left == right)` 
+  left: `0`,
+ right: `1` at crates/vetro-protocol/tests/regressions.rs:108.
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 12.14s
+# exit 101
+minimal failing input: frame = <19678 bytes>, fec = 5, seed = 4690602682264758233, split = Index( 13426706774678926201, ), stall_us = 694816, tick_first = true
+minimal failing input: frame = <182163 bytes>, fec = 0, gaps = [ 2362, 92, 6515, 3094, 5716, ]

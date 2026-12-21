@@ -1,0 +1,14 @@
+# revert: docs/quality/reverts/62-engine-sent-rate-and-drain.patch
+# cargo test -p vetro-engine --lib -- reports_taken_together_share_the_last_sent_rate a_report_that_waited_through_a_stall_prevents_the_silence_cut
+test tests::reports_taken_together_share_the_last_sent_rate ... FAILED
+test tests::a_report_that_waited_through_a_stall_prevents_the_silence_cut ... FAILED
+thread 'tests::reports_taken_together_share_the_last_sent_rate' panicked at crates/vetro-engine/src/lib.rs:1231:9:
+assertion `left == right` failed
+  left: 400000
+ right: 2000
+thread 'tests::a_report_that_waited_through_a_stall_prevents_the_silence_cut' panicked at crates/vetro-engine/src/lib.rs:1271:9:
+assertion `left == right` failed: no silence cut
+  left: 17000
+ right: 20000
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 78 filtered out; finished in 0.66s
+# exit 101

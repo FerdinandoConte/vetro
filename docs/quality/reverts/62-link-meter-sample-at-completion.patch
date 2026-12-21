@@ -1,0 +1,26 @@
+diff --git a/crates/vetro-client/src/feedback.rs b/crates/vetro-client/src/feedback.rs
+index 3b85ff4..7213bd7 100644
+--- a/crates/vetro-client/src/feedback.rs
++++ b/crates/vetro-client/src/feedback.rs
+@@ -86,14 +86,20 @@ impl LinkMeter {
+         // Two clocks: only differences of this value mean anything. Saturating, so a host bug
+         // (a timestamp past i64::MAX wraps negative) cannot overflow.
+         let delay = (received_us as i64).saturating_sub(h.capture_ts_us as i64);
+-        self.min_delay = Some(self.min_delay.map_or(delay, |m| m.min(delay)));
++        // REVERT #62: one sample per frame, at its completion (the pre-fix `frame()` call).
+         let count = u64::from(h.frag_count.max(1));
+         self.bytes += payload as u64 * u64::from(h.data_count()) / count;
+         let s = &mut self.slots[h.frame_id as usize % SLOTS];
+         if s.live && s.id == h.frame_id {
+             s.got = s.got.saturating_add(1).min(s.count);
++            if s.got == s.count {
++                self.min_delay = Some(self.min_delay.map_or(delay, |m| m.min(delay)));
++            }
+             return;
+         }
++        if h.frag_count <= 1 {
++            self.min_delay = Some(self.min_delay.map_or(delay, |m| m.min(delay)));
++        }
+         // Reinterpreting the wrapped difference as signed gives the direction.
+         let ahead = h.frame_id.wrapping_sub(s.id) as i32;
+         if s.live && (-RESTART_BACKWARDS..=0).contains(&ahead) {

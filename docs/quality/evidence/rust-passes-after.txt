@@ -1,0 +1,16 @@
+# branch m1/131-bug-regressions (fixes in place), 1ef0a4f + this PR
+# cargo test -p vetro-protocol --test regressions
+   Compiling vetro-protocol v0.0.0 (%USERPROFILE%/Progetto_senza_nome/.claude/worktrees/agent-af3bc0bf339980d5d/crates/vetro-protocol)
+test a_client_stall_never_loses_a_frame_whose_fragments_waited_in_the_socket ... ok
+test a_frame_whose_fragments_keep_coming_is_never_cut_off ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 13.61s
+# cargo test -p vetro-encode --test regressions
+   Compiling vetro-encode v0.0.0 (%USERPROFILE%/Progetto_senza_nome/.claude/worktrees/agent-af3bc0bf339980d5d/crates/vetro-encode)
+test a_slow_encoder_takes_a_silence_cut_only_five_seconds_after_any_change ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.22s
+# cargo test -p vetro-client --lib regressions
+   Compiling vetro-protocol v0.0.0 (%USERPROFILE%/Progetto_senza_nome/.claude/worktrees/agent-af3bc0bf339980d5d/crates/vetro-protocol)
+   Compiling vetro-transport v0.0.0 (%USERPROFILE%/Progetto_senza_nome/.claude/worktrees/agent-af3bc0bf339980d5d/crates/vetro-transport)
+   Compiling vetro-client v0.0.0 (%USERPROFILE%/Progetto_senza_nome/.claude/worktrees/agent-af3bc0bf339980d5d/crates/vetro-client)
+test regressions::a_frame_s_own_transfer_time_is_never_read_as_queueing ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 56 filtered out; finished in 0.01s

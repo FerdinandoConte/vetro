@@ -29,6 +29,8 @@ pub mod discovery;
 mod feedback;
 pub mod input;
 pub mod overlay;
+#[cfg(test)]
+mod regressions;
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 mod release;
 pub mod session;

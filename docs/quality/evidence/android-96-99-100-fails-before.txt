@@ -1,0 +1,23 @@
+# revert: docs/quality/reverts/android-96-99-100.patch
+# ./gradlew testDebugUnitTest
+> Task :app:testDebugUnitTest FAILED
+LetterboxTest > neverLargerThanTheWindowAndKeepsTheRatio FAILED
+    java.lang.AssertionError at LetterboxTest.kt:27
+LetterboxTest > portraitWindowGetsBarsAboveAndBelow FAILED
+    java.lang.AssertionError at LetterboxTest.kt:14
+LetterboxTest > wideWindowGetsBarsAtTheSides FAILED
+    java.lang.AssertionError at LetterboxTest.kt:19
+LocalNetworkTest > aClosedDialogIsNotARefusal FAILED
+    java.lang.AssertionError at LocalNetworkTest.kt:35
+OverlayTest > thePointerFollowsThePictureRectangle FAILED
+    java.lang.AssertionError at OverlayTest.kt:31
+PictureGateTest > everyEndedStateBlanksIt FAILED
+    java.lang.AssertionError at PictureGateTest.kt:15
+PictureGateTest > anUnknownStateBlanksIt FAILED
+    java.lang.AssertionError at PictureGateTest.kt:20
+RegressionTest > aLocalNetworkAnswerIsPermanentExactlyWhenAndroidStopsAsking FAILED
+    java.lang.AssertionError at RegressionTest.kt:55
+50 tests completed, 8 failed
+BUILD FAILED in 6s
+# exit 1
+# RegressionTest message (app/build/test-results): java.lang.AssertionError: ask:2->Permanent  expected:<false> but was:<true>

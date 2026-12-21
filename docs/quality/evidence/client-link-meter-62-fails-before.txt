@@ -1,0 +1,10 @@
+# revert: docs/quality/reverts/62-link-meter-sample-at-completion.patch
+# cargo test -p vetro-client --lib regressions
+test regressions::a_frame_s_own_transfer_time_is_never_read_as_queueing ... FAILED
+thread 'regressions::a_frame_s_own_transfer_time_is_never_read_as_queueing' panicked at crates/vetro-client/src/regressions.rs:35:1:
+Test failed: assertion failed: `(left == right)` 
+  left: `1`,
+ right: `0` at crates/vetro-client/src/regressions.rs:54.
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 56 filtered out; finished in 0.01s
+# exit 101
+minimal failing input: before = [ ( 1, 0, ), ], after = [ ( 2, 1, ), ], delay_us = 0, offset_us = 0, queue_us = 0

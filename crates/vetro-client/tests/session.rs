@@ -426,6 +426,28 @@ async fn client_telemetry(h: &mut HostSession) -> MsgReceiver<TelemetryMessage> 
 }
 
 #[tokio::test]
+async fn the_telemetry_drop_count_is_reported_from_the_start() {
+    let rig = Rig::new(true);
+    let run = start(&rig, None, vec![]);
+    let mut h = configured(&rig, &run).await;
+    let mut telemetry = client_telemetry(&mut h).await;
+    // Protocol minor 3 (ADR-0018): a count of 0 tells the harness "no drops", not "no counter".
+    let d = within(async {
+        loop {
+            match telemetry.recv().await.unwrap() {
+                Some(TelemetryMessage::Drops(d)) => return d,
+                Some(_) => {}
+                None => panic!("telemetry stream ended"),
+            }
+        }
+    })
+    .await;
+    assert_eq!(d.dropped, 0);
+    run.stop.send(()).unwrap();
+    assert_eq!(within(run.task).await.unwrap().unwrap(), End::Stopped);
+}
+
+#[tokio::test]
 async fn link_feedback_is_sent_every_interval_with_the_received_rate() {
     // The first FEC frame builds reed-solomon-simd's tables: over 100 ms in a debug build, on
     // the thread the client's report timer shares, which skewed the report intervals (#60).

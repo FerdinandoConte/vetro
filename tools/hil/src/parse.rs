@@ -2,7 +2,8 @@
 //! bench lines. Everything here is untrusted text (a truncated last line after the engine is
 //! killed, a hand-edited file): bad lines are counted and skipped, never a panic.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Longer lines are skipped unread; the engine's longest line is about 300 bytes.
 pub const MAX_LINE_BYTES: usize = 1024;
@@ -64,6 +65,15 @@ enum Line {
     ClientFrame(ClientFrame),
     ClockSample(ClockSample),
     LinkFeedback(LinkReport),
+    /// The engine's count of records it could not queue (ADR-0018), cumulative.
+    TelemetryDrops {
+        dropped: u64,
+    },
+    /// The client's count for one session, cumulative.
+    ClientTelemetryDrops {
+        session: u32,
+        dropped: u64,
+    },
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -72,6 +82,11 @@ pub struct Telemetry {
     pub client: Vec<ClientFrame>,
     pub clock: Vec<ClockSample>,
     pub link: Vec<LinkReport>,
+    /// The engine's telemetry drop count, the largest seen; `None`: the file has no counter (an
+    /// engine older than ADR-0018).
+    pub host_drops: Option<u64>,
+    /// The client's drop count per session, the largest seen.
+    pub client_drops: BTreeMap<u32, u64>,
     /// Lines that were too long, malformed or of an unknown type.
     pub skipped: usize,
 }
@@ -96,22 +111,31 @@ pub fn telemetry(text: &str) -> Telemetry {
             Ok(Line::ClientFrame(r)) => t.client.push(r),
             Ok(Line::ClockSample(r)) => t.clock.push(r),
             Ok(Line::LinkFeedback(r)) => t.link.push(r),
+            Ok(Line::TelemetryDrops { dropped }) => {
+                t.host_drops = t.host_drops.max(Some(dropped));
+            }
+            Ok(Line::ClientTelemetryDrops { session, dropped }) => {
+                let n = t.client_drops.entry(session).or_default();
+                *n = (*n).max(dropped);
+            }
             Err(_) => t.skipped += 1,
         }
     }
     t
 }
 
-/// The fields of `tools/idle-guard.ps1`'s output that decide whether a run is valid.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+/// The fields of `tools/idle-guard.ps1`'s output that decide whether a run is valid, and the
+/// conditions a baseline keeps (ADR-0018).
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct Guard {
     pub idle_minutes: f64,
     pub on_ac: bool,
     pub cpu_load_pct: f64,
+    pub free_ram_gb: f64,
     pub policy: Policy,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct Policy {
     pub bench_ok: bool,
 }
@@ -122,6 +146,55 @@ pub fn guard(text: &str) -> Result<Guard, String> {
         return Err("idle-guard output too long".into());
     }
     serde_json::from_str(text).map_err(|e| format!("idle-guard output: {e}"))
+}
+
+/// The setup a run was measured on (ADR-0018): `keys` make a baseline stale when they change,
+/// `info` is only shown. Names are short identifiers; no serial number or address is stored.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Setup {
+    #[serde(default)]
+    pub keys: BTreeMap<String, String>,
+    #[serde(default)]
+    pub info: BTreeMap<String, String>,
+}
+
+/// `run.json`, written by `run-hil.ps1` into each run folder.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct RunInfo {
+    pub date: String,
+    pub commit: String,
+    pub transport: String,
+    pub pattern: String,
+    #[serde(default)]
+    pub device: String,
+    #[serde(default)]
+    pub setup: Setup,
+}
+
+/// Most entries in each setup group, and the longest value.
+const MAX_SETUP_ENTRIES: usize = 16;
+const MAX_SETUP_VALUE: usize = 128;
+
+pub fn run_info(text: &str) -> Result<RunInfo, String> {
+    let text = strip_bom(text);
+    if text.len() > 16 * MAX_LINE_BYTES {
+        return Err("run.json too long".into());
+    }
+    let r: RunInfo = serde_json::from_str(text).map_err(|e| format!("run.json: {e}"))?;
+    for (k, v) in r.setup.keys.iter().chain(&r.setup.info) {
+        let name_ok = !k.is_empty()
+            && k.len() <= 32
+            && k.bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_');
+        if !name_ok || v.len() > MAX_SETUP_VALUE {
+            return Err(format!("run.json: bad setup entry {k:.32}"));
+        }
+    }
+    if r.setup.keys.len().max(r.setup.info.len()) > MAX_SETUP_ENTRIES {
+        return Err("run.json: too many setup entries".into());
+    }
+    Ok(r)
 }
 
 /// One mode of `loopback_bench` (`crates/vetro-transport/examples`).
@@ -179,6 +252,48 @@ mod tests {
         assert_eq!(t.clock[0].offset_us, -3);
         assert_eq!(t.link[0].delay_gradient_us, -2);
         assert_eq!(t.skipped, 2, "unknown type and truncated last line");
+        assert_eq!(
+            (t.host_drops, t.client_drops.len()),
+            (None, 0),
+            "no counter"
+        );
+    }
+
+    #[test]
+    fn drop_counts_keep_the_largest_value_per_side_and_session() {
+        let t = telemetry(
+            "{\"type\":\"telemetry_drops\",\"dropped\":0}\n\
+             {\"type\":\"client_telemetry_drops\",\"session\":0,\"dropped\":3}\n\
+             {\"type\":\"telemetry_drops\",\"dropped\":2}\n\
+             {\"type\":\"client_telemetry_drops\",\"session\":0,\"dropped\":1}\n\
+             {\"type\":\"client_telemetry_drops\",\"session\":1,\"dropped\":0}\n",
+        );
+        assert_eq!(t.host_drops, Some(2));
+        assert_eq!(t.client_drops, BTreeMap::from([(0, 3), (1, 0)]));
+        assert_eq!(t.skipped, 0);
+    }
+
+    #[test]
+    fn run_info_is_read_and_bad_setup_names_are_refused() {
+        let r = run_info(
+            "\u{feff}{\"date\":\"2026-12-21 03:00\",\"commit\":\"abc1234\",\"transport\":\"wifi\",\"pattern\":\"gpu-bars\",\"device\":\"SM-X906B\",\"setup\":{\"keys\":{\"windows_build\":\"10.0.26300\"},\"info\":{\"gpu_driver\":\"31.0.101.5592\"}}}",
+        )
+        .unwrap();
+        assert_eq!(r.setup.keys["windows_build"], "10.0.26300");
+        assert_eq!(r.setup.info["gpu_driver"], "31.0.101.5592");
+        let bad = |setup: &str| {
+            run_info(&format!(
+                "{{\"date\":\"d\",\"commit\":\"c\",\"transport\":\"wifi\",\"pattern\":\"gpu-bars\",\"setup\":{setup}}}"
+            ))
+            .is_err()
+        };
+        assert!(
+            bad(r#"{"keys":{"Serial":"x"}}"#),
+            "names are lower-case identifiers"
+        );
+        assert!(bad(&format!(r#"{{"info":{{"a":"{}"}}}}"#, "x".repeat(200))));
+        assert!(bad(r#"{"other":{}}"#));
+        assert!(!bad(r#"{}"#));
     }
 
     #[test]
@@ -204,7 +319,7 @@ mod tests {
         )
         .unwrap();
         assert!(g.policy.bench_ok && g.on_ac);
-        assert_eq!(g.cpu_load_pct, 3.0);
+        assert_eq!((g.cpu_load_pct, g.free_ram_gb), (3.0, 2.96));
         assert!(guard("not json").is_err());
     }
 
@@ -229,6 +344,7 @@ mod tests {
             prop_assert_eq!(t.host.len() + t.client.len() + t.clock.len() + t.link.len() + t.skipped, lines);
             let _ = guard(&text);
             let _ = bench(&text);
+            let _ = run_info(&text);
         }
 
         #[test]

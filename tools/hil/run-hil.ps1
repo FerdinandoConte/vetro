@@ -155,20 +155,48 @@ function Get-RustHost([string[]]$RustcVv) {
 # driver is named otherwise needs adding in both places.
 $TetherDriver = 'Remote NDIS|RNDIS|UsbNcm'
 
-# The USB tethering adapters among $Nics (Description, Up, Index, Profile, IPv4) that have a
+# The USB tethering adapters among $Nics (Description, Up, Index, Alias, Profile, IPv4) that have a
 # usable address; link-local 169.254/16 means tethering is on but DHCP has not answered yet.
 function Select-Tether($Nics) {
     foreach ($n in @($Nics)) {
         $ips = @($n.IPv4 | Where-Object { $_ -and $_ -notlike '169.254.*' })
         if ($n.Up -and $n.Description -match $TetherDriver -and $ips.Count) {
-            [pscustomobject]@{ Index = $n.Index; Profile = $n.Profile; IPv4 = $ips }
+            [pscustomobject]@{ Index = $n.Index; Alias = $n.Alias; Profile = $n.Profile; IPv4 = $ips }
+        }
+    }
+}
+
+# ADR-0023: on a Public tethering network the engine needs the owner's one-time rule. $Rules are
+# Get-EngineRules objects for the engine the run starts. 'ok' when an enabled inbound Allow rule
+# covers Public, UDP, the adapter $Alias and the tablet (LocalSubnet or Any); 'blocked' when an
+# enabled inbound Block rule covers Public, UDP and the adapter (Block wins in Windows Firewall);
+# 'missing' otherwise. Pure, so -SelfTest covers it without touching the firewall.
+function Test-TetherRule($Rules, [string]$Alias) {
+    $hits = @(@($Rules | Where-Object { $_ }) | Where-Object {
+            $_.Enabled -and $_.Direction -eq 'Inbound' -and ($_.Profile -eq 'Any' -or $_.Profile -match 'Public') -and
+            ($_.Protocol -eq 'UDP' -or $_.Protocol -eq 'Any') -and ($_.Interfaces -contains 'Any' -or $_.Interfaces -contains $Alias) })
+    if (@($hits | Where-Object { $_.Action -eq 'Block' }).Count) { return 'blocked' }
+    if (@($hits | Where-Object { $_.Action -eq 'Allow' -and ($_.Remote -contains 'Any' -or $_.Remote -contains 'LocalSubnet') }).Count) { return 'ok' }
+    'missing'
+}
+
+# The firewall rules whose program is $Exe, read only (this script never creates or changes a rule).
+function Get-EngineRules([string]$Exe) {
+    foreach ($f in @(Get-NetFirewallApplicationFilter -Program $Exe -ErrorAction SilentlyContinue)) {
+        $r = $f | Get-NetFirewallRule
+        [pscustomobject]@{
+            Enabled = ("$($r.Enabled)" -eq 'True'); Direction = "$($r.Direction)"; Action = "$($r.Action)"; Profile = "$($r.Profile)"
+            Protocol = "$(($r | Get-NetFirewallPortFilter).Protocol)"
+            Interfaces = @(($r | Get-NetFirewallInterfaceFilter).InterfaceAlias)
+            Remote = @(($r | Get-NetFirewallAddressFilter).RemoteAddress)
         }
     }
 }
 
 # The engine's address for a USB run: -Bind if it is a tethering adapter's IPv4, else the only
-# tethering address with port 47800. Throws the owner's Italian message otherwise.
-function Resolve-UsbBind([string]$Bind, $Tethers) {
+# tethering address with port 47800. On a Public network the engine $Exe needs the ADR-0023 rule
+# among $Rules (Get-EngineRules). Throws the owner's Italian message otherwise.
+function Resolve-UsbBind([string]$Bind, $Tethers, $Rules, [string]$Exe) {
     $Tethers = @($Tethers | Where-Object { $_ })
     $all = @($Tethers | ForEach-Object { $_.IPv4 })
     if (-not $all) {
@@ -185,13 +213,19 @@ function Resolve-UsbBind([string]$Bind, $Tethers) {
         $t = $Tethers
         $Bind = "$($all[0]):47800"
     }
-    # The firewall rule is for Private networks only (ARCHITECTURE section 8); Windows marks the tethering network Public.
-    # No profile yet: Windows is still identifying the network, and Set-NetConnectionProfile would fail.
+    # The firewall prompt's rule is for Private networks only (ARCHITECTURE section 8), and each tethering
+    # session is a new Public network (ADR-0023). No profile yet: Windows is still identifying the network.
     if (-not $t[0].Profile) {
         throw "Windows sta ancora riconoscendo la rete del Tethering USB. Aspetta qualche secondo e rilancia."
     }
     if ($t[0].Profile -ne 'Private') {
-        throw "Windows tratta la rete del Tethering USB come Pubblica e blocca il tablet. Apri PowerShell come amministratore, esegui: Set-NetConnectionProfile -InterfaceIndex $($t[0].Index) -NetworkCategory Private  e rilancia."
+        switch (Test-TetherRule $Rules $t[0].Alias) {
+            'blocked' { throw "Una regola del firewall di Windows blocca il motore di Vetro sulle reti pubbliche (di solito perche' la finestra del firewall e' stata chiusa o annullata), quindi il cavo non funziona. Scrivilo a Claude." }
+            'missing' {
+                $q = { param($v) "'" + ($v -replace "'", "''") + "'" }
+                throw "Windows tratta la rete del Tethering USB come Pubblica e il firewall blocca il tablet. Una volta sola (GUIDA, sezione 14 quater): apri PowerShell come amministratore, esegui: New-NetFirewallRule -DisplayName 'Vetro (cavo USB)' -Direction Inbound -Action Allow -Protocol UDP -Program $(& $q $Exe) -Profile Public -InterfaceAlias $(& $q $t[0].Alias) -RemoteAddress LocalSubnet  e rilancia."
+            }
+        }
     }
     $Bind
 }
@@ -245,7 +279,7 @@ function Get-Nics {
     foreach ($a in @(Get-NetAdapter)) {
         $p = Get-NetConnectionProfile -InterfaceIndex $a.ifIndex -ErrorAction SilentlyContinue
         [pscustomobject]@{
-            Description = $a.InterfaceDescription; Up = ($a.Status -eq 'Up'); Index = $a.ifIndex
+            Description = $a.InterfaceDescription; Up = ($a.Status -eq 'Up'); Index = $a.ifIndex; Alias = $a.Name
             Profile = $(if ($p) { "$($p.NetworkCategory)" } else { '' })
             IPv4 = @(Get-NetIPAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | ForEach-Object { $_.IPAddress })
         }
@@ -278,7 +312,7 @@ function Invoke-SelfTest {
     Ok 'host read from rustc -vV' ((Get-RustHost $vv) -eq 'x86_64-pc-windows-gnu')
     Ok 'no host line: empty' (-not (Get-RustHost @('error: something')))
 
-    function Nic($Desc, $Up, $Index, $Category, $Ip) { [pscustomobject]@{ Description = $Desc; Up = $Up; Index = $Index; Profile = $Category; IPv4 = @($Ip) } }
+    function Nic($Desc, $Up, $Index, $Category, $Ip) { [pscustomobject]@{ Description = $Desc; Up = $Up; Index = $Index; Alias = "Ethernet $Index"; Profile = $Category; IPv4 = @($Ip) } }
     $rndis = Nic 'Remote NDIS based Internet Sharing Device' $true 21 'Private' '192.168.42.10'
     $samsung = Nic 'SAMSUNG Mobile USB Remote NDIS Network Device' $true 25 'Private' '192.168.42.20'
     $ncmPublic = Nic 'UsbNcm Host Device' $true 22 'Public' '10.0.0.5'
@@ -303,12 +337,23 @@ function Invoke-SelfTest {
     Throws '-Bind without a port stops' { Resolve-UsbBind '192.168.42.10' (Select-Tether @($rndis)) } '*indirizzo:porta*'
     Throws '-Bind with a name stops' { Resolve-UsbBind 'tablet:47800' (Select-Tether @($rndis)) } '*indirizzo:porta*'
     Throws 'two tethering adapters ask for -Bind' { Resolve-UsbBind '' (Select-Tether @($rndis, $samsung)) } '*-Bind*192.168.42.10:47800*'
-    Throws 'a Public tethering network stops with the admin command' { Resolve-UsbBind '' (Select-Tether @($ncmPublic)) } '*Set-NetConnectionProfile -InterfaceIndex 22 -NetworkCategory Private*'
+    $exe = 'C:\Users\x\vetro\target\release\vetro-engine.exe'
+    function Rule($Action = 'Allow', $Prof = 'Public', $Protocol = 'UDP', $Nic = 'Ethernet 22', $Remote = 'LocalSubnet', $Enabled = $true, $Dir = 'Inbound') {
+        [pscustomobject]@{ Enabled = $Enabled; Direction = $Dir; Action = $Action; Profile = $Prof; Protocol = $Protocol; Interfaces = @($Nic); Remote = @($Remote) }
+    }
+    $prompt = @((Rule -Prof 'Private' -Protocol 'TCP' -Nic 'Any' -Remote 'Any'), (Rule -Prof 'Private' -Nic 'Any' -Remote 'Any'))
+    Throws 'a Public tethering network without the rule stops with the exact rule (the 2026-12-21 run)' { Resolve-UsbBind '' (Select-Tether @($ncmPublic)) $prompt $exe } "*New-NetFirewallRule -DisplayName 'Vetro (cavo USB)' -Direction Inbound -Action Allow -Protocol UDP -Program '$exe' -Profile Public -InterfaceAlias 'Ethernet 22' -RemoteAddress LocalSubnet *"
+    Ok 'no more Set-NetConnectionProfile advice' ($(try { Resolve-UsbBind '' (Select-Tether @($ncmPublic)) @() $exe } catch { "$_" }) -notlike '*Set-NetConnectionProfile*')
+    Ok 'a Public tethering network with the owner''s rule goes on' ((Resolve-UsbBind '' (Select-Tether @($ncmPublic)) ($prompt + (Rule)) $exe) -eq '10.0.0.5:47800')
+    Ok 'the rule matches the alias whatever its case, and Any profile, protocol, interface and remote' ((Test-TetherRule @(Rule -Nic 'ETHERNET 22') 'Ethernet 22') -eq 'ok' -and (Test-TetherRule @(Rule -Prof 'Any' -Protocol 'Any' -Nic 'Any' -Remote 'Any') 'Ethernet 22') -eq 'ok' -and (Test-TetherRule @(Rule -Prof 'Private, Public') 'Ethernet 22') -eq 'ok')
+    Ok 'no rule, or one for another adapter, Private only, TCP only, disabled, outbound or another remote, is missing' (@(@(@(), @(Rule -Nic 'Ethernet 9'), @(Rule -Prof 'Private'), @(Rule -Protocol 'TCP'), @(Rule -Enabled $false), @(Rule -Dir 'Outbound'), @(Rule -Remote '10.0.0.9')) | Where-Object { (Test-TetherRule $_ 'Ethernet 22') -ne 'missing' }).Count -eq 0)
+    Throws 'a Block rule on Public wins over the Allow rule and stops' { Resolve-UsbBind '' (Select-Tether @($ncmPublic)) @((Rule), (Rule -Action 'Block' -Nic 'Any' -Remote 'Any')) $exe } '*blocca il motore*'
+    Ok 'a quote in the path or alias is doubled in the command' ($(try { Resolve-UsbBind '' @([pscustomobject]@{ Index = 3; Alias = "Rete d'USB"; Profile = 'Public'; IPv4 = @('10.0.0.6') }) @() "C:\O'Neil\vetro-engine.exe" } catch { "$_" }) -like "*-Program 'C:\O''Neil\vetro-engine.exe'*-InterfaceAlias 'Rete d''USB'*")
     $identifying = Nic 'UsbNcm Host Device' $true 27 '' '192.168.42.30'
     Throws 'a tethering network still being identified asks to wait, not for the admin command' { Resolve-UsbBind '' (Select-Tether @($identifying)) } '*ancora riconoscendo*'
     Ok 'a Wi-Fi run goes on with tethering off' ($null -eq (Assert-NoTether (Select-Tether @($wifi, $apipa, $down))))
     Throws 'a Wi-Fi run stops with tethering on' { Assert-NoTether (Select-Tether @($wifi, $rndis)) } '*spento*192.168.42.10*'
-    Throws 'a Public tethering network stops with -Bind too' { Resolve-UsbBind '10.0.0.5:47800' (Select-Tether @($ncmPublic)) } '*-InterfaceIndex 22 *'
+    Throws 'a Public tethering network stops with -Bind too' { Resolve-UsbBind '10.0.0.5:47800' (Select-Tether @($ncmPublic)) @() $exe } "*-InterfaceAlias 'Ethernet 22'*"
 
     $status = @('Wifi is enabled', '==== Primary ClientModeManager instance ====', 'Wifi is connected to "x"',
         'WifiInfo: SSID: "x", BSSID: 00:00:00:00:00:00, Wi-Fi standard: 11ax, Link speed: 1200Mbps, Frequency: 5180MHz, Net ID: 0')
@@ -328,7 +373,7 @@ function Invoke-SelfTest {
         $tc = if ($env:RUSTUP_TOOLCHAIN) { $env:RUSTUP_TOOLCHAIN } else { Get-MsvcToolchain $toml }
         Write-Host "this PC: builds would use $tc (installed: $(Test-ToolchainInstalled $tc @(Invoke-Quiet { & rustup toolchain list })))"
     } catch { Write-Host "this PC: toolchain not checked: $_" }
-    try { Write-Host "this PC: -Transport usb would bind $(Resolve-UsbBind '' (Select-Tether (Get-Nics)))" }
+    try { Write-Host "this PC: -Transport usb would bind $(Resolve-UsbBind '' (Select-Tether (Get-Nics)) (Get-EngineRules $EngineExe) $EngineExe)" }
     catch { Write-Host "this PC: -Transport usb would stop: $_" }
     Write-Host "SelfTest passed ($script:n cases)."
 }
@@ -350,7 +395,7 @@ if ($Confirm) {
 if (-not $NoPost -and $Issue -le 0) { Stop-Run 2 'Manca -Issue (il numero della issue di tappa, per la M1 e'' 14), oppure usa -NoPost.' }
 # Without this a "usb" run is only a label: the engine and the pairing URI would use the Wi-Fi address (#108).
 if ($Transport -eq 'usb') {
-    try { $Bind = Resolve-UsbBind $Bind (Select-Tether (Get-Nics)) } catch { Stop-Run 3 $_.Exception.Message }
+    try { $Bind = Resolve-UsbBind $Bind (Select-Tether (Get-Nics)) (Get-EngineRules $EngineExe) $EngineExe } catch { Stop-Run 3 $_.Exception.Message }
     Say "Tethering USB trovato: il motore ascoltera' su $Bind."
 } else {
     try { Assert-NoTether (Select-Tether (Get-Nics)) } catch { Stop-Run 3 $_.Exception.Message }

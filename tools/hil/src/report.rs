@@ -8,6 +8,7 @@ use crate::analyze::{
     threshold,
 };
 use crate::parse::{Guard, Motion, Setup};
+use crate::probe::{self, Probe};
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
@@ -405,23 +406,80 @@ pub fn render(
 
     let _ = writeln!(
         m,
-        "### ADR-0006 exit check (QUIC vs raw UDP, loopback on each device)\n"
+        "### ADR-0006 exit check (QUIC vs raw UDP)\n\nLoopback on each device:\n"
     );
     for (os, d) in &quic.per_os {
         let _ = writeln!(m, "- {}: QUIC p99 − UDP p99 = {d:.2} ms", label(os));
     }
+    let decided = quic
+        .probe
+        .as_ref()
+        .is_some_and(|p| matches!(p.check, probe::Check::Pass | probe::Check::Over));
     let _ = writeln!(
         m,
         "- **{}** (sum {} ms, limit {QUIC_BUDGET_MS:.0} ms; conservative, each loopback pays send and receive on one device)",
         match quic.check {
+            _ if decided => "For information: the cross-device probe below decides",
             Check::Pass => "PASS",
             Check::Fail =>
-                "OVER LIMIT: run a cross-device probe (PC send, tablet receive) before the ADR-0006 exit plan",
+                "OVER LIMIT: run a cross-device probe (PC send, tablet receive: run-hil.ps1 -TransportProbe 120) before the ADR-0006 exit plan",
             Check::Incomplete => "INCOMPLETE: PC or tablet bench missing",
         },
         f2(quic.total_ms)
     );
+    if let Some(p) = &quic.probe {
+        cross_device(&mut m, p);
+    }
     m
+}
+
+fn cross_device(m: &mut String, p: &Probe) {
+    let _ = writeln!(
+        m,
+        "\nCross-device probe (the PC sends, the tablet receives, blocks A B B A), ms from frame sent to frame complete:\n\n| | p50 | p95 | p99 | Frames | Lost |\n|---|---|---|---|---|---|"
+    );
+    for (name, s) in [("QUIC", &p.quic), ("raw UDP", &p.udp)] {
+        let _ = writeln!(
+            m,
+            "| {name} | {} | {} | {} | {} | {:.2} % |",
+            f2(s.time.map(|t| t.p50)),
+            f2(s.time.map(|t| t.p95)),
+            f2(s.time.map(|t| t.p99)),
+            s.sent,
+            s.loss() * 100.0
+        );
+    }
+    let all = |of: fn(Pct) -> f64| f2(p.quic.time.zip(p.udp.time).map(|(q, u)| of(q) - of(u)));
+    let _ = writeln!(
+        m,
+        "| QUIC − UDP, all frames together | {} | {} | {} | | |",
+        all(|t| t.p50),
+        all(|t| t.p95),
+        all(|t| t.p99)
+    );
+    let pairs = p.difference.map(|d| {
+        d.map_or("–".into(), |d| {
+            format!("{:.2} [{:.2}, {:.2}]", d.median, d.low, d.high)
+        })
+    });
+    let _ = writeln!(
+        m,
+        "| QUIC − UDP, median block pair [95 % interval] | {} | | |\n\n- {} of {} block pairs compared; the p99 difference is over {QUIC_BUDGET_MS:.0} ms in {}\n- **{}** (median pair at p99, limit {QUIC_BUDGET_MS:.0} ms)",
+        pairs.join(" | "),
+        p.compared,
+        p.pairs,
+        p.pairs_over,
+        match p.check {
+            probe::Check::Pass => "PASS: QUIC stays",
+            probe::Check::Over => "OVER LIMIT: QUIC costs more than ADR-0006 allows on this link",
+            probe::Check::Unclear =>
+                "NOT DECIDED: the limit is inside the interval; repeat with a longer probe",
+            probe::Check::Loss =>
+                "NOT DECIDED: the two transports lost different shares of their frames (over 1 point apart), so their p99 do not compare",
+            probe::Check::Incomplete =>
+                "INCOMPLETE: the probe failed or was too short (six pairs at least)",
+        }
+    );
 }
 
 /// The summary of a new baseline: per stage the medians, n and spread S, against the previous
@@ -863,6 +921,69 @@ mod tests {
         );
         let plain = render(&run(&st), &[], &a, None, &gate(Verdict::Noisy), &q);
         assert!(plain.contains("### Feedback silence") && !plain.contains("Scripted"));
+    }
+
+    #[test]
+    fn the_cross_device_probe_decides_only_with_a_verdict() {
+        let a = analysis();
+        let g = gate(Verdict::Pass);
+        let side = |p99| probe::Side {
+            sent: 6240,
+            received: 6235,
+            time: Some(Pct {
+                n: 6235,
+                p50: 5.0,
+                p95: 7.0,
+                p99,
+                max: 90.0,
+            }),
+        };
+        let d = |median| {
+            Some(probe::Difference {
+                median,
+                low: median - 0.25,
+                high: median + 0.25,
+            })
+        };
+        let mut q = quic_overhead(&[]);
+        q.check = Check::Fail;
+        q.total_ms = Some(1.42);
+        let st = setup();
+        let md = render(&run(&st), &[], &a, None, &g, &q);
+        assert!(md.contains("OVER LIMIT: run a cross-device probe"), "{md}");
+        assert!(!md.contains("Cross-device probe"), "{md}");
+
+        let mut with = |check, difference| {
+            q.probe = Some(Probe {
+                quic: side(12.5),
+                udp: side(11.0),
+                pairs: 26,
+                compared: 26,
+                difference,
+                pairs_over: 4,
+                check,
+            });
+            render(&run(&st), &[], &a, None, &g, &q)
+        };
+        let md = with(probe::Check::Pass, [d(0.25), d(0.25), d(0.5)]);
+        assert!(
+            md.contains("| QUIC | 5.00 | 7.00 | 12.50 | 6240 | 0.08 % |")
+                && md.contains("all frames together | 0.00 | 0.00 | 1.50 |")
+                && md.contains("| 0.25 [0.00, 0.50] | 0.25 [0.00, 0.50] | 0.50 [0.25, 0.75] |")
+                && md.contains("- **PASS: QUIC stays**")
+                && md.contains(
+                    "- **For information: the cross-device probe below decides** (sum 1.42 ms"
+                ),
+            "{md}"
+        );
+        assert!(with(probe::Check::Over, [d(2.0); 3]).contains("- **OVER LIMIT: QUIC costs"));
+        // Without a verdict the loopback check keeps its own.
+        let md = with(probe::Check::Incomplete, [None; 3]);
+        assert!(
+            md.contains("OVER LIMIT: run a cross-device probe")
+                && md.contains("- **INCOMPLETE: the probe failed"),
+            "{md}"
+        );
     }
 
     #[test]

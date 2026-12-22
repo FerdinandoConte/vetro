@@ -26,6 +26,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\hil\run-hil.ps1 -Trans
 | `-Issue <n>` | Tracking issue to comment on (M1: 14). Required unless `-NoPost`. |
 | `-NoPost` | Write the summary locally only. |
 | `-Seconds <n>` | Measured time after the tablet connects (default 120, ADR-0018; the first 2 s are warm-up). |
+| `-TransportProbe <n>` | Also run the cross-device probe of ADR-0006 for about n seconds, 0 to 1200 (default 0: not run; see "Cross-device transport probe"). |
 | `-Pattern gpu-bars\|scripted\|desktop` | Engine test pattern (default `gpu-bars`, always moving). `scripted`: moving 10 s, then still 10 s (no frames, as a still desktop), repeated from the session's first frame; adds the per-phase section. Use it with `-Seconds 120` (six motion starts). `desktop` (M1-9): no pattern, the engine creates the virtual monitor and streams its real desktop, so frames come only while something on it moves (add `-MoveWindow`, or play a video or drag a window there); never gated. |
 | `-MoveWindow` | With `-Pattern desktop` only: the harness moves a window of its own on the virtual monitor, moving 10 s, then still 10 s, and the summary splits the run by phase (see "Automatic motion"). |
 | `-WaitIdleMinutes <n>` | How long to wait for `bench_ok` before measuring anyway as NOISY (default 30). |
@@ -145,7 +146,8 @@ the error is constant within a session and differs between sessions. The summary
 - **ADR-0006 exit check**: `loopback_bench` (`crates/vetro-transport/examples`) runs QUIC and then
   raw UDP with the same fragments on the PC and, cross-compiled, on the tablet; the sum of the two
   p99 differences must be ≤ 1 ms. Each loopback pays send and receive on one device, so the sum
-  over-counts the real path: over the limit means a cross-device probe comes before the exit plan.
+  over-counts the real path: over the limit means the cross-device probe (`-TransportProbe`) comes
+  before the exit plan. When that probe has a verdict, it is the one that counts.
 
 **Gate** ([ADR-0018](../../docs/adr/0018-hil-gate-rule.md), in this order; the exit codes are
 `vetro-hil`'s, which `run-hil.ps1` maps 1 → 10 and 3 → 11):
@@ -263,6 +265,48 @@ between the edges.
   something else that changed there, such as the taskbar clock, each with its own repeat.
 - **The PC's screen must be on and unlocked:** Windows composes no desktop otherwise. No frame after
   the first move stops the run with exit 3.
+
+## Cross-device transport probe (`-TransportProbe <n>`, ADR-0006)
+
+ADR-0006 lets the video path leave QUIC if QUIC adds more than 1 ms at p99 over raw UDP. The probe
+measures that on the real link: the PC sends the frames of the loopback bench (52 kB at 120 fps, the
+same fragments and datagram size) and the tablet notes when each is complete.
+
+- **Blocks:** 2 s of one transport, then 2 s of the other, in the order A B B A. The first pair is a
+  warm-up and does not count. 60 s give 12 pairs, 120 s give 26.
+- **Result:** per transport p50, p95, p99 and loss over all frames; and QUIC − UDP twice, over all
+  frames together and as the median of the pairs' differences with an interval that holds the true
+  median with at least 95 % confidence (sign test: no assumption on the distribution, pairs taken as
+  independent).
+- **Verdict**, from the interval of the p99 difference: **PASS** when all of it is at most 1 ms,
+  **OVER LIMIT** when all of it is above, else **NOT DECIDED** (repeat with a longer probe). Also
+  NOT DECIDED when the two transports' losses are more than 1 point apart, since the percentiles
+  cover complete frames only. Like every figure of a run, it counts only when the run is not NOISY.
+- **Wi-Fi episodes** (#154, about every 65 s) fall in a few pairs, which cannot move the median, but
+  they can decide "all frames together". The summary also says how many pairs are over the limit: a
+  stall that QUIC alone causes in a few pairs shows there and in the all-frames line, not in the
+  verdict. Read all three.
+- **Clocks:** between blocks the PC does five NTP-style exchanges with the tablet, and the same fit
+  as for the stages (`fit_clock`) puts both times on one clock and removes the drift. An error that
+  stays is the same for both transports and cancels in the difference; the absolute times are off by
+  up to half the round trip. The spread over each block's fastest frame would need no clocks, but
+  it hides a cost that every QUIC frame pays, which is part of the question.
+- **Direction and firewall:** the PC's firewall lets only the engine receive, and the probe neither
+  adds nor works around a rule: the tablet listens and the PC starts both flows, so all that reaches
+  the PC is answers. The PC is therefore the QUIC client, the opposite of the product. After the
+  handshake QUIC is symmetric (same packets, encryption and acknowledgements), and the probe sends
+  with the engine's own code, congestion controller and queue, and receives with the app's code and
+  buffer sizes; only who dials is swapped.
+- **Security:** the listener is part of the bench program (`crates/vetro-transport/examples`), never
+  of the engine or the app; the QUIC hooks it needs are behind the `test-util` feature. It carries
+  test bytes only, accepts one PC by its certificate (QUIC) or by a ping that holds the certificate's
+  fingerprint (UDP), and ends with the probe, or by itself when nobody comes.
+- **Not like the product:** no app is open, so nothing holds the low-latency Wi-Fi lock: absolute
+  times can be higher than the `transport` stage. Keep the tablet's screen on. A run that fails or is
+  too short (under six pairs) says INCOMPLETE, and the rest of the run goes on.
+
+The raw lines are in `bench-probe.txt` in the run folder. The tablet's address, read with
+`adb shell ip`, goes only to the probe.
 
 ## Limits
 

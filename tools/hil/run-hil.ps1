@@ -9,7 +9,8 @@
   Steps: check the tablet, adb, gh and FFmpeg; build the engine, the analyser, the loopback bench
   (PC and tablet) and the APK, each only when tools/idle-guard.ps1 says no pause; install the APK
   and push the bench; wait until the PC is idle (bench_ok); run the ADR-0006 loopback bench on the
-  PC and on the tablet; start the engine with the GPU test pattern (-Pattern) and a pairing code, open the
+  PC and on the tablet, and with -TransportProbe the cross-device probe between them; start the
+  engine with the GPU test pattern (-Pattern) and a pairing code, open the
   code on the tablet (the owner taps Pair); measure for -Seconds; stop the engine; check the
   machine again; record run.json (commit, pattern, setup); analyse; post.
 
@@ -60,6 +61,8 @@ param(
     [switch]$NoPost,
     # ADR-0018: gate runs last 120 s (about 14 400 frames at 120 fps, 144 behind the p99).
     [ValidateRange(10, 3600)][int]$Seconds = 120,
+    # ADR-0006: seconds of the cross-device probe, QUIC against raw UDP from the PC to the tablet (README); 0: no probe.
+    [ValidateRange(0, 1200)][int]$TransportProbe = 0,
     # Engine test pattern: gpu-bars (always moving) or scripted (moving 10 s / still 10 s, per-phase summary);
     # desktop: no pattern, the virtual monitor's real desktop (M1-9; frames only while something on it moves; not gated).
     [ValidateSet('gpu-bars', 'scripted', 'desktop', IgnoreCase = $false)][string]$Pattern = 'gpu-bars',
@@ -259,6 +262,14 @@ function Get-WifiBand([string[]]$Lines) {
     [pscustomobject]@{ Band = $null; Mhz = $null }
 }
 
+# The tablet's IPv4 on the link under test, from "adb shell ip -4 -o addr" ("25: wlan0    inet 192.168.1.30/24 ...").
+# Nothing when there is none or more than one. It only goes to the probe, never to the screen or a file.
+function Get-TabletIp([string[]]$Lines, [string]$Link) {
+    $nic = if ($Link -eq 'usb') { '(?:rndis|ncm|usb)\d+' } else { 'wlan\d+' }
+    $ips = @(foreach ($l in @($Lines)) { if ($l -match "^\d+:\s+$nic\s+inet\s+(\d{1,3}(?:\.\d{1,3}){3})/") { $Matches[1] } })
+    if ($ips.Count -eq 1) { $ips[0] }
+}
+
 function Limit([string]$Text) { if ($Text.Length -gt 120) { $Text.Substring(0, 120) } else { $Text } }
 
 # Dirty means a changed tracked file; untracked files (notes, review checkouts) build nothing here (#115).
@@ -379,6 +390,10 @@ function Invoke-SelfTest {
     Ok 'Wi-Fi bands: 2437 MHz is 2.4 GHz, 5885 is 5 GHz, 5955 is 6 GHz' ((Get-WifiBand @('Frequency: 2437MHz')).Band -eq '2.4 GHz' -and (Get-WifiBand @('Frequency: 5885MHz')).Band -eq '5 GHz' -and (Get-WifiBand @('Frequency: 5955MHz')).Band -eq '6 GHz')
     $w = Get-WifiBand @('Wifi is enabled', 'Wifi is not connected')
     Ok 'tablet not on Wi-Fi: no band' ($null -eq $w.Band -and $null -eq $w.Mhz)
+    $addr = @('1: lo    inet 127.0.0.1/8 scope host lo\       valid_lft forever', '25: wlan0    inet 192.168.1.30/24 brd 192.168.1.255 scope global wlan0\       valid_lft forever',
+        '31: rndis0    inet 192.168.42.129/24 brd 192.168.42.255 scope global rndis0\       valid_lft forever')
+    Ok 'the probe goes to the tablet''s address on the link under test' ((Get-TabletIp $addr 'wifi') -eq '192.168.1.30' -and (Get-TabletIp $addr 'usb') -eq '192.168.42.129')
+    Ok 'no address, or two on the same kind of link: no probe' (-not (Get-TabletIp $addr[0, 1] 'usb') -and -not (Get-TabletIp ($addr + '26: wlan1    inet 192.168.1.31/24 scope global wlan1') 'wifi'))
     Ok 'a long setup value is cut to 120 characters' ((Limit ('x' * 200)).Length -eq 120 -and (Limit 'abc') -eq 'abc')
 
     # #115 (PR #116): an untracked file is no "-dirty" commit; a changed tracked file is. A scratch repository.
@@ -563,9 +578,9 @@ if (-not $SkipBuild) {
     $jobs = Wait-BuildSlot
     & cargo build --release -j $jobs -p vetro-engine -p vetro-hil; Assert-Native 'La compilazione del motore'
     $jobs = Wait-BuildSlot
-    & cargo build --release -j $jobs -p vetro-transport --example loopback_bench; Assert-Native 'La compilazione del banco di prova'
+    & cargo build --release -j $jobs -p vetro-transport --features test-util --example loopback_bench; Assert-Native 'La compilazione del banco di prova'
     $jobs = Wait-BuildSlot
-    & cargo ndk -t arm64-v8a build --release -j $jobs -p vetro-transport --example loopback_bench; Assert-Native 'La compilazione del banco di prova per il tablet'
+    & cargo ndk -t arm64-v8a build --release -j $jobs -p vetro-transport --features test-util --example loopback_bench; Assert-Native 'La compilazione del banco di prova per il tablet'
     $jobs = Wait-BuildSlot
     & cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build --release -j $jobs -p vetro-client; Assert-Native 'La compilazione della libreria del tablet'
     $jobs = Wait-BuildSlot
@@ -589,6 +604,10 @@ if ($out -notmatch 'Success') { Stop-Run 3 "Installazione dell'app non riuscita.
 Invoke-Quiet { Invoke-Adb push $TabletBench $DeviceBench } | Out-Null; Assert-Native 'La copia del banco di prova sul tablet'
 Invoke-Adb shell chmod 755 $DeviceBench; Assert-Native 'Il permesso al banco di prova'
 $model = (Invoke-Adb shell getprop ro.product.model | Out-String).Trim()
+if ($TransportProbe) {
+    $tabletIp = Get-TabletIp @(Invoke-Quiet { Invoke-Adb shell 'ip -4 -o addr' }) $Transport
+    if (-not $tabletIp) { Stop-Run 3 "Con -TransportProbe devo mandare dati al tablet, ma non trovo il suo indirizzo: controlla che sia collegato ($Transport) e rilancia." }
+}
 
 Say 'Da ora NON toccare il PC (mouse e tastiera): la misura vale solo se il PC e'' fermo da 10 minuti, in carica e con la CPU sotto il 20 %. Il tablet puoi toccarlo.'
 if ($UpdateBaseline) { Say "Base di confronto: $BaselineRuns prove di fila, con un tocco su Pair ciascuna." }
@@ -619,6 +638,12 @@ if ($attempt -eq 1) {
     Say 'Banco QUIC contro UDP sul PC e sul tablet (circa un minuto e mezzo).'
     Invoke-Quiet { & $HostBench $BenchFrames $BenchBytes 0 } | Out-File -Encoding utf8 (Join-Path $runDir 'bench-pc.txt')
     Invoke-Quiet { Invoke-Adb shell $DeviceBench $BenchFrames $BenchBytes 0 } | Out-File -Encoding utf8 (Join-Path $runDir 'bench-tablet.txt')
+    if ($TransportProbe) {
+        Say "Confronto QUIC e UDP dal PC al tablet (circa $TransportProbe secondi)."
+        Invoke-Quiet { Invoke-Adb shell input keyevent KEYCODE_WAKEUP } | Out-Null
+        Invoke-Quiet { & $HostBench probe $tabletIp $TransportProbe $BenchBytes $adb -s $serial shell $DeviceBench } | Out-File -Encoding utf8 (Join-Path $runDir 'bench-probe.txt')
+        if ($LASTEXITCODE -ne 0) { Say 'Il confronto dal PC al tablet non e'' riuscito: il motivo e'' in bench-probe.txt. Vado avanti con la prova.' }
+    }
 }
 
 # ---- 6. Engine session with the real encoder ----------------------------------------------

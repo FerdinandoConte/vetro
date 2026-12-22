@@ -521,7 +521,6 @@ pub fn scripted(t: &Telemetry, warmup_us: u64) -> Scripted {
             host: std::mem::take(&mut host[p]),
             client: t.client.clone(),
             clock: t.clock.clone(),
-            link: Vec::new(),
             ..Telemetry::default()
         };
         Phase {

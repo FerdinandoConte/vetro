@@ -586,10 +586,6 @@ impl HostSession {
         Ok(self.conn.send_datagram(Bytes::copy_from_slice(dgram))?)
     }
 
-    pub fn rtt(&self) -> Duration {
-        self.conn.rtt()
-    }
-
     /// Resolves when the session ends, with the reason.
     pub async fn closed(&self) -> Error {
         self.conn.closed().await.into()

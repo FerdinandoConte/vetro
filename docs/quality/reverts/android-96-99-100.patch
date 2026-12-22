@@ -1,0 +1,39 @@
+diff --git a/android/app/src/main/java/dev/vetro/app/Letterbox.kt b/android/app/src/main/java/dev/vetro/app/Letterbox.kt
+index d09ee68..bd77a8b 100644
+--- a/android/app/src/main/java/dev/vetro/app/Letterbox.kt
++++ b/android/app/src/main/java/dev/vetro/app/Letterbox.kt
+@@ -7,6 +7,7 @@ object Letterbox {
+     /** The largest rectangle with the stream's aspect ratio that fits the window, centred (black bars on the other axis). */
+     fun fit(windowW: Int, windowH: Int, streamW: Int, streamH: Int): PictureRect {
+         if (windowW <= 0 || windowH <= 0 || streamW <= 0 || streamH <= 0) return PictureRect(0, 0, 0, 0)
++        if (true) return PictureRect(0, 0, windowW, windowH) // REVERT #96: the SurfaceView fills (stretches to) the window.
+         // Compare by cross-multiplying in Long: no rounding decides which axis is the limit.
+         val w: Int
+         val h: Int
+diff --git a/android/app/src/main/java/dev/vetro/app/LocalNetwork.kt b/android/app/src/main/java/dev/vetro/app/LocalNetwork.kt
+index 4fe3600..2f9ed4a 100644
+--- a/android/app/src/main/java/dev/vetro/app/LocalNetwork.kt
++++ b/android/app/src/main/java/dev/vetro/app/LocalNetwork.kt
+@@ -34,7 +34,8 @@ object LocalNetwork {
+     fun reply(granted: Boolean, rationale: Boolean, refusedBefore: Boolean) = when {
+         granted -> Reply.Granted
+         rationale -> Reply.Refused
+-        refusedBefore -> Reply.Permanent
++        // REVERT #100: every "not granted, no rationale" is permanent.
++        refusedBefore || true -> Reply.Permanent
+         else -> Reply.Dismissed
+     }
+ 
+diff --git a/android/app/src/main/java/dev/vetro/app/PictureGate.kt b/android/app/src/main/java/dev/vetro/app/PictureGate.kt
+index 1c1f988..5eb1056 100644
+--- a/android/app/src/main/java/dev/vetro/app/PictureGate.kt
++++ b/android/app/src/main/java/dev/vetro/app/PictureGate.kt
+@@ -7,7 +7,7 @@ object PictureGate {
+      * shows the picture; any end state or an unknown one blanks it so a frozen frame is not read as a live app.
+      * The secure-desktop banner is not a state: that session is Streaming and holds its last frame on purpose.
+      */
+-    fun show(state: Int): Boolean = when (state) {
++    fun show(state: Int): Boolean = true || when (state) { // REVERT #99: no gate, the last frame always shows.
+         VetroCore.STATE_CONNECTING, VetroCore.STATE_STREAMING, VetroCore.STATE_RECONNECTING -> true
+         else -> false
+     }

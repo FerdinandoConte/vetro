@@ -1,0 +1,10 @@
+# parent of 4568049: da0dd5b
+# cargo test -p vetro-encode --test regressions
+   Compiling vetro-protocol v0.0.0 (%USERPROFILE%/AppData/Local/Temp/claude/s/963740873038/scratchpad/pre-rate52/crates/vetro-protocol)
+   Compiling vetro-encode v0.0.0 (%USERPROFILE%/AppData/Local/Temp/claude/s/963740873038/scratchpad/pre-rate52/crates/vetro-encode)
+test a_slow_encoder_takes_a_silence_cut_only_five_seconds_after_any_change ... FAILED
+thread 'a_slow_encoder_takes_a_silence_cut_only_five_seconds_after_any_change' panicked at crates/vetro-encode/tests/regressions.rs:8:1:
+Test failed: silence cut to 1000 kbps 500000 µs after the last change at crates/vetro-encode/tests/regressions.rs:44.
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+# exit 101
+minimal failing input: max_kbps = 2000, events = [ ( 1, Some( ( 2000, 0, 1178, ), ), ), ( 500000, None, ), ]

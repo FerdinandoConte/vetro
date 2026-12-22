@@ -1,0 +1,29 @@
+# revert: docs/quality/reverts/26a-pairing-lease-release.patch
+# cargo test -p vetro-engine --lib -- regressions::the_pairing_window
+   Compiling vetro-protocol v0.0.0 (%USERPROFILE%/Progetto_senza_nome/.claude/worktrees/agent-af3bc0bf339980d5d/crates/vetro-protocol)
+   Compiling vetro-encode v0.0.0 (%USERPROFILE%/Progetto_senza_nome/.claude/worktrees/agent-af3bc0bf339980d5d/crates/vetro-encode)
+   Compiling vetro-client v0.0.0 (%USERPROFILE%/Progetto_senza_nome/.claude/worktrees/agent-af3bc0bf339980d5d/crates/vetro-client)
+   Compiling vetro-engine v0.0.0 (%USERPROFILE%/Progetto_senza_nome/.claude/worktrees/agent-af3bc0bf339980d5d/crates/vetro-engine)
+test regressions::the_pairing_window_is_open_exactly_while_its_opener_holds_it ... FAILED
+thread 'regressions::the_pairing_window_is_open_exactly_while_its_opener_holds_it' panicked at crates/vetro-engine/src/regressions.rs:57:1:
+Test failed: assertion failed: `(left == right)` 
+  left: `true`, 
+ right: `false`: status after step 1 of [RedeemWhileOpening(2), Release(2)] at crates/vetro-engine/src/regressions.rs:104.
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 81 filtered out; finished in 0.31s
+# exit 101
+minimal failing input: ops = [ RedeemWhileOpening( 2, ), Release( 2, ), ]
+
+# revert: docs/quality/reverts/26b-pairing-token-used.patch
+# cargo test -p vetro-engine --lib -- regressions::the_pairing_window
+   Compiling vetro-protocol v0.0.0 (%USERPROFILE%/Progetto_senza_nome/.claude/worktrees/agent-af3bc0bf339980d5d/crates/vetro-protocol)
+   Compiling vetro-encode v0.0.0 (%USERPROFILE%/Progetto_senza_nome/.claude/worktrees/agent-af3bc0bf339980d5d/crates/vetro-encode)
+   Compiling vetro-client v0.0.0 (%USERPROFILE%/Progetto_senza_nome/.claude/worktrees/agent-af3bc0bf339980d5d/crates/vetro-client)
+   Compiling vetro-engine v0.0.0 (%USERPROFILE%/Progetto_senza_nome/.claude/worktrees/agent-af3bc0bf339980d5d/crates/vetro-engine)
+test regressions::the_pairing_window_is_open_exactly_while_its_opener_holds_it ... FAILED
+thread 'regressions::the_pairing_window_is_open_exactly_while_its_opener_holds_it' panicked at crates/vetro-engine/src/regressions.rs:57:1:
+Test failed: assertion failed: `(left == right)` 
+  left: `false`, 
+ right: `true`: status after step 0 of [RedeemWhileOpening(0)] at crates/vetro-engine/src/regressions.rs:104.
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 81 filtered out; finished in 0.20s
+# exit 101
+minimal failing input: ops = [ RedeemWhileOpening( 0, ), ]

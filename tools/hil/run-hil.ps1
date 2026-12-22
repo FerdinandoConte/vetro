@@ -255,6 +255,9 @@ function Get-WifiBand([string[]]$Lines) {
 
 function Limit([string]$Text) { if ($Text.Length -gt 120) { $Text.Substring(0, 120) } else { $Text } }
 
+# Dirty means a changed tracked file; untracked files (notes, review checkouts) build nothing here (#115).
+function Test-Dirty { [bool](& git status --porcelain --untracked-files=no) }
+
 # ADR-0018 setup, read only: keys make the baseline stale when they change, information is only shown.
 function Get-Setup {
     $v = [Environment]::OSVersion.Version
@@ -369,6 +372,22 @@ function Invoke-SelfTest {
     Ok 'tablet not on Wi-Fi: no band' ($null -eq $w.Band -and $null -eq $w.Mhz)
     Ok 'a long setup value is cut to 120 characters' ((Limit ('x' * 200)).Length -eq 120 -and (Limit 'abc') -eq 'abc')
 
+    # #115 (PR #116): an untracked file is no "-dirty" commit; a changed tracked file is. A scratch repository.
+    $scratch = Join-Path ([IO.Path]::GetTempPath()) "vetro-hil-selftest-$PID"
+    New-Item -ItemType Directory -Force $scratch | Out-Null
+    Push-Location $scratch
+    try {
+        Invoke-Quiet { & git init -q; & git -c user.name=t -c user.email=t@t commit -q --allow-empty -m t }
+        Set-Content -Path (Join-Path $scratch 'notes.txt') -Value 'x'
+        Ok 'an untracked file does not make the commit dirty (#115)' (-not (Test-Dirty))
+        Invoke-Quiet { & git add notes.txt; & git -c user.name=t -c user.email=t@t commit -q -m n }
+        Set-Content -Path (Join-Path $scratch 'notes.txt') -Value 'y'
+        Ok 'a changed tracked file makes the commit dirty' (Test-Dirty)
+    } finally {
+        Pop-Location
+        Remove-Item -Recurse -Force $scratch
+    }
+
     # The validity checks depend on idle-guard.ps1's policy and CPU averaging (#115).
     & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Repo 'tools\idle-guard.ps1') -SelfTest | Out-Null
     Ok 'idle-guard.ps1 -SelfTest passes (policy and CPU averaging)' ($LASTEXITCODE -eq 0)
@@ -380,6 +399,10 @@ function Invoke-SelfTest {
     } catch { Write-Host "this PC: toolchain not checked: $_" }
     try { Write-Host "this PC: -Transport usb would bind $(Resolve-UsbBind '' (Select-Tether (Get-Nics)) (Get-EngineRules $EngineExe) $EngineExe)" }
     catch { Write-Host "this PC: -Transport usb would stop: $_" }
+    # LastIndexOf: this test's own text comes first.
+    $src = [IO.File]::ReadAllText($PSCommandPath)
+    $loop, $stop, $start = @('for ($attempt = 1;', 'am force-stop dev.vetro.app', '$engine = [System.Diagnostics.Process]::Start($psi)') | ForEach-Object { $src.LastIndexOf($_) }
+    Ok 'every pass closes the app before it starts the engine (#128)' (0 -lt $loop -and $loop -lt $stop -and $stop -lt $start)
     Write-Host "SelfTest passed ($script:n cases)."
 }
 if ($SelfTest) { Invoke-SelfTest; exit 0 }
@@ -388,8 +411,7 @@ if ($SelfTest) { Invoke-SelfTest; exit 0 }
 if ($UpdateBaseline -and $Pattern -cne 'gpu-bars') { Stop-Run 2 'La base di confronto (-UpdateBaseline) si misura solo con -Pattern gpu-bars: togli uno dei due.' }
 if ($UpdateBaseline -and $Confirm) { Stop-Run 2 '-UpdateBaseline e -Confirm non vanno insieme: togli uno dei due.' }
 $commit = (& git rev-parse --short HEAD | Out-String).Trim()
-# Dirty means a changed tracked file; untracked files (notes, review checkouts) build nothing here.
-if (& git status --porcelain --untracked-files=no) { $commit += '-dirty' }
+if (Test-Dirty) { $commit += '-dirty' }
 if ($UpdateBaseline -and $commit -like '*-dirty') { Stop-Run 2 'La base di confronto si misura solo su un commit pulito: ci sono modifiche non salvate (git status). Scrivi a Claude.' }
 $ConfirmFile = $null
 if ($Confirm) {
@@ -527,6 +549,9 @@ $psi.CreateNoWindow = $true
 $psi.RedirectStandardOutput = $true
 $psi.RedirectStandardError = $true
 $psi.EnvironmentVariables['FFMPEG_DIR'] = $ffmpeg
+# An app still streaming from the last run reconnects by itself (#128): it would join this engine
+# before the Pair tap, and the tap would then end that session.
+Invoke-Quiet { Invoke-Adb shell am force-stop dev.vetro.app } | Out-Null; Assert-Native "La chiusura di Vetro sul tablet"
 $engineLog = [System.IO.StreamWriter]::new((Join-Path $runDir 'engine.log'))
 $engine = [System.Diagnostics.Process]::Start($psi)
 $script:errLine = $engine.StandardError.ReadLineAsync()

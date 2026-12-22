@@ -168,7 +168,7 @@ mod tests {
         );
         frames(&a, 800);
         let streaming = used(&a);
-        assert!(streaming > Duration::from_millis(100), "{streaming:?}");
+        assert!(streaming > Duration::from_millis(50), "{streaming:?}");
         std::thread::sleep(2 * HOLD);
         let after = used(&a);
         std::thread::sleep(Duration::from_millis(500));

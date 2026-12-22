@@ -116,8 +116,9 @@ mod tests {
                 }
                 if p < 255 {
                     assert!(p * 100 >= data * usize::from(pct), "rounded up");
-                    assert!((p.saturating_sub(1)) * 100 < data * usize::from(pct) || p == 0);
                 }
+                // Also at the cap: never more than rounding up asks for.
+                assert!(p == 0 || (p - 1) * 100 < data * usize::from(pct));
                 prev = p;
             }
         }
@@ -612,16 +613,23 @@ mod proofs {
         }
     }
 
-    #[kani::proof]
-    fn p2_header_check() {
-        let h = FragmentHeader {
+    /// Any header the type can hold: every field value, and every flags value `from_bits` gives.
+    fn any_header() -> FragmentHeader {
+        let flags = FrameFlags::from_bits(kani::any());
+        kani::assume(flags.is_some());
+        FragmentHeader {
             frame_id: kani::any(),
             frag_index: kani::any(),
             frag_count: kani::any(),
             fec_parity: kani::any(),
-            flags: FrameFlags::empty(),
+            flags: flags.unwrap(),
             capture_ts_us: kani::any(),
-        };
+        }
+    }
+
+    #[kani::proof]
+    fn p2_header_check() {
+        let h = any_header();
         let payload: usize = kani::any();
         let ok = h.check(payload).is_ok();
         let spec = (1..=MAX_FRAGMENTS).contains(&h.frag_count)
@@ -667,22 +675,17 @@ mod proofs {
     #[kani::proof]
     #[kani::unwind(25)]
     fn p3_header_roundtrip() {
-        let flags = FrameFlags::from_bits(kani::any());
-        kani::assume(flags.is_some());
-        let h = FragmentHeader {
-            frame_id: kani::any(),
-            frag_index: kani::any(),
-            frag_count: kani::any(),
-            fec_parity: kani::any(),
-            flags: flags.unwrap(),
-            capture_ts_us: kani::any(),
-        };
+        let h = any_header();
         kani::assume(h.check(2).is_ok());
         let mut buf = [0u8; VIDEO_DATAGRAM_OVERHEAD + 2];
         h.write(buf.first_chunk_mut().unwrap());
         let Ok(Datagram::Video { header, payload }) = decode_datagram(&buf) else {
             panic!("a valid header was refused");
         };
+        kani::cover!(
+            header.frag_count == MAX_FRAGMENTS && header.flags.bits() == 0b11,
+            "the largest frame and both flags are in"
+        );
         assert_eq!(header, h);
         assert_eq!(payload.len(), 2);
     }
@@ -691,7 +694,7 @@ mod proofs {
     fn p4_parity() {
         let data: usize = kani::any();
         let pct: u8 = kani::any();
-        kani::assume(data >= 1 && data < usize::from(MAX_FRAGMENTS));
+        kani::assume(data >= 1 && data <= usize::from(MAX_FRAGMENTS));
         // True for every input (far below 2^64), so it excludes none: it spares the solver
         // multiplying out.
         kani::assume((data + 1) * usize::from(pct) == data * usize::from(pct) + usize::from(pct));
@@ -700,6 +703,7 @@ mod proofs {
         assert!(p <= 255);
         assert!(pct == 0 || p >= 1);
         assert!(p == 255 || p * 100 >= data * usize::from(pct));
+        assert!(p == 0 || (p - 1) * 100 < data * usize::from(pct));
         assert!(parity_count(data + 1, pct) >= p);
     }
 

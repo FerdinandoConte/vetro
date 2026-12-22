@@ -457,10 +457,7 @@ impl Engine {
         let mut client_telemetry = None;
         let mut stream: Option<Stream> = None;
         let mut fragmenter = Fragmenter::new();
-        let host_times = s
-            .telemetry_tx
-            .take()
-            .map(|tx| HostTimes::start(tx, self.telemetry.recorder()));
+        let host_times = s.telemetry_tx.take().map(HostTimes::start);
 
         let (end, code, why) = loop {
             tokio::select! {
@@ -557,6 +554,12 @@ impl Engine {
         // not on an async worker.
         let _ = tokio::task::spawn_blocking(move || drop((input, stream))).await;
         log(format_args!("session with {} ended: {why}", s.peer));
+        let missed = host_times.map_or(0, |t| t.dropped());
+        if missed > 0 {
+            log(format_args!(
+                "{missed} frame times not sent to the client's HUD"
+            ));
+        }
         end
     }
 

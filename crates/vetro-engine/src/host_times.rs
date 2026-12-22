@@ -3,7 +3,7 @@
 //! The session loop only queues a record; a task of its own writes the client's telemetry
 //! stream. A client that stops reading that stream stops the task, never the loop.
 
-use crate::telemetry::Recorder;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel};
 use std::time::Duration;
 use tokio::time::MissedTickBehavior;
@@ -19,23 +19,31 @@ pub const POLL: Duration = Duration::from_millis(50);
 
 pub struct HostTimes {
     tx: SyncSender<HostFrameTimes>,
-    drops: Recorder,
+    /// Not the JSONL's drop counter (ADR-0018): that file misses nothing when the HUD does.
+    dropped: AtomicU64,
 }
 
 impl HostTimes {
-    /// Starts the task, which ends with the connection or once this is dropped. Records that do
-    /// not fit are counted as drops of `drops`.
-    pub fn start(stream: MsgSender<TelemetryMessage>, drops: Recorder) -> Self {
+    /// Starts the task, which ends with the connection or once this is dropped.
+    pub fn start(stream: MsgSender<TelemetryMessage>) -> Self {
         let (tx, rx) = sync_channel(QUEUE);
         tokio::spawn(write(rx, stream));
-        Self { tx, drops }
+        Self {
+            tx,
+            dropped: AtomicU64::new(0),
+        }
     }
 
     /// Never waits, never allocates, takes no lock.
     pub fn record(&self, t: HostFrameTimes) {
         if let Err(TrySendError::Full(_)) = self.tx.try_send(t) {
-            self.drops.count_drop();
+            self.dropped.fetch_add(1, Relaxed);
         }
+    }
+
+    /// Records that did not fit the queue.
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(Relaxed)
     }
 }
 

@@ -190,13 +190,8 @@ impl Recorder {
         if let Some(tx) = &self.tx
             && let Err(TrySendError::Full(_)) = tx.try_send(r.into())
         {
-            self.count_drop();
+            self.dropped.fetch_add(1, Ordering::Relaxed);
         }
-    }
-
-    /// Counts a record that another bounded queue could not take ([`crate::host_times`]).
-    pub fn count_drop(&self) {
-        self.dropped.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -240,7 +235,7 @@ impl Telemetry {
         self.rec.clone()
     }
 
-    /// Records dropped because a writer fell behind: this one's, or the client stream's.
+    /// Records dropped because the writer fell behind.
     pub fn dropped(&self) -> u64 {
         self.rec.dropped.load(Ordering::Relaxed)
     }

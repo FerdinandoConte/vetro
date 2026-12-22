@@ -8,7 +8,6 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 use vetro_engine::host_times::{HostTimes, POLL, QUEUE};
-use vetro_engine::telemetry::Telemetry;
 use vetro_protocol::datagram::{Datagram, FrameFlags, FrameInfo, decode_datagram};
 use vetro_protocol::messages::HostFrameTimes;
 use vetro_protocol::{Fragmenter, PushOutcome, Reassembler, ReassemblerConfig};
@@ -74,8 +73,7 @@ async fn a_client_that_never_reads_its_telemetry_holds_up_nothing() {
     let r = tokio::time::timeout(Duration::from_secs(1), stream.send_raw(&filler)).await;
     assert!(r.is_err(), "the credit is used up");
 
-    let sink = Telemetry::disabled();
-    let out = HostTimes::start(stream, sink.recorder());
+    let out = HostTimes::start(stream);
     const RECORDS: u32 = 1_000;
     COUNTING.store(true, Relaxed);
     for id in 0..RECORDS {
@@ -83,15 +81,15 @@ async fn a_client_that_never_reads_its_telemetry_holds_up_nothing() {
     }
     COUNTING.store(false, Relaxed);
     assert_eq!(ALLOCS.load(Relaxed), 0);
-    assert_eq!(sink.dropped(), u64::from(RECORDS) - QUEUE as u64);
+    assert_eq!(out.dropped(), u64::from(RECORDS) - QUEUE as u64);
 
     // The task takes one record, blocks on it for good, and the queue stays bounded.
     tokio::time::sleep(4 * POLL).await;
-    let before = sink.dropped();
+    let before = out.dropped();
     for id in 0..RECORDS {
         out.record(times(id));
     }
-    assert_eq!(sink.dropped() - before, u64::from(RECORDS) - 1);
+    assert_eq!(out.dropped() - before, u64::from(RECORDS) - 1);
 
     // Meanwhile every video frame arrives.
     let mut fragmenter = Fragmenter::new();

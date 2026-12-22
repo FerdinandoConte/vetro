@@ -5,8 +5,8 @@
 //! parity shards follow. The shard size is balanced so padding stays under two bytes per shard.
 
 use crate::datagram::{FragmentHeader, FrameInfo, VIDEO_DATAGRAM_OVERHEAD};
+use crate::fec::FecEncoder;
 use crate::{MAX_FRAGMENT_PAYLOAD, MAX_FRAGMENTS, MAX_FRAME_BYTES, MAX_PARITY_FRAGMENTS};
-use reed_solomon_simd::ReedSolomonEncoder;
 
 pub(crate) const LEN_PREFIX: usize = 4;
 
@@ -56,7 +56,9 @@ pub fn parity_count(data_count: usize, fec_percent: u8) -> usize {
 #[derive(Default)]
 pub struct Fragmenter {
     buf: Vec<u8>,
-    encoder: Option<ReedSolomonEncoder>,
+    encoder: FecEncoder,
+    /// Of the latest frame: data fragments, parity fragments, datagram length.
+    layout: (usize, usize, usize),
 }
 
 impl Fragmenter {
@@ -69,6 +71,21 @@ impl Fragmenter {
     ///
     /// Every returned datagram has the same length and is ready to send as is.
     pub fn fragment(
+        &mut self,
+        info: FrameInfo,
+        frame: &[u8],
+        max_datagram_bytes: usize,
+        fec_percent: u8,
+    ) -> Result<core::slice::ChunksExact<'_, u8>, FragmentError> {
+        let _ = self.data(info, frame, max_datagram_bytes, fec_percent)?;
+        let _ = self.parity()?;
+        let (data, parity, stride) = self.layout;
+        Ok(self.buf[..(data + parity) * stride].chunks_exact(stride))
+    }
+
+    /// The data datagrams of [`Self::fragment`] only, ready to send before the parity is computed
+    /// by [`Self::parity`].
+    pub fn data(
         &mut self,
         info: FrameInfo,
         frame: &[u8],
@@ -124,28 +141,27 @@ impl Fragmenter {
             }
         }
 
+        self.layout = (data, parity, stride);
+        Ok(self.buf[..data * stride].chunks_exact(stride))
+    }
+
+    /// The parity datagrams of the latest frame [`Self::data`] accepted; none at 0 % parity.
+    pub fn parity(&mut self) -> Result<core::slice::ChunksExact<'_, u8>, FragmentError> {
+        let (data, parity, stride) = self.layout;
+        // Before the first frame the layout is empty.
+        let stride = stride.max(1);
+        let frame = &mut self.buf[..(data + parity) * stride];
+        let (d, p) = frame.split_at_mut(data * stride);
         if parity > 0 {
-            let mut enc = match self.encoder.take() {
-                Some(mut e) => {
-                    e.reset(data, parity, shard)?;
-                    e
-                }
-                None => ReedSolomonEncoder::new(data, parity, shard)?,
-            };
-            for d in buf.chunks_exact(stride).take(data) {
-                enc.add_original_shard(&d[VIDEO_DATAGRAM_OVERHEAD..])?;
-            }
-            let rec = enc.encode()?;
-            for (r, d) in rec
-                .recovery_iter()
-                .zip(buf.chunks_exact_mut(stride).skip(data))
-            {
-                d[VIDEO_DATAGRAM_OVERHEAD..].copy_from_slice(r);
-            }
-            drop(rec);
-            self.encoder = Some(enc);
+            self.encoder.encode(
+                d.chunks_exact(stride)
+                    .map(|d| &d[VIDEO_DATAGRAM_OVERHEAD..]),
+                p.chunks_exact_mut(stride)
+                    .map(|p| &mut p[VIDEO_DATAGRAM_OVERHEAD..]),
+                stride - VIDEO_DATAGRAM_OVERHEAD,
+            )?;
         }
-        Ok(self.buf[..n].chunks_exact(stride))
+        Ok(p.chunks_exact(stride))
     }
 }
 
@@ -230,6 +246,28 @@ mod tests {
             assert_eq!(usize::from(header.frag_index), i);
             assert_eq!(usize::from(header.frag_count), dgrams.len());
             assert_eq!(header.frame_id, INFO.frame_id);
+        }
+    }
+
+    /// Sending the data before the parity is computed changes no byte on the wire.
+    #[test]
+    fn data_then_parity_are_the_datagrams_of_the_whole_frame() {
+        let frame: Vec<u8> = (0..30_000u32).map(|i| (i * 7) as u8).collect();
+        let mut f = Fragmenter::new();
+        assert_eq!(f.parity().unwrap().len(), 0, "no frame yet");
+        for fec in [0, 10, 100, 60] {
+            let whole: Vec<Vec<u8>> = Fragmenter::new()
+                .fragment(INFO, &frame, 1200, fec)
+                .unwrap()
+                .map(<[u8]>::to_vec)
+                .collect();
+            let mut parts: Vec<Vec<u8>> = f
+                .data(INFO, &frame, 1200, fec)
+                .unwrap()
+                .map(<[u8]>::to_vec)
+                .collect();
+            parts.extend(f.parity().unwrap().map(<[u8]>::to_vec));
+            assert!(parts == whole, "{fec} % parity");
         }
     }
 

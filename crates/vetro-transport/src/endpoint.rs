@@ -25,16 +25,17 @@ use rustls::crypto::CryptoProvider;
 use rustls::pki_types::CertificateDer;
 use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr};
+use std::slice::ChunksExact;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
-use vetro_protocol::Fragmenter;
 use vetro_protocol::datagram::{CursorPosition, FrameInfo, encode_cursor};
 use vetro_protocol::messages::{
     Bye, ByeReason, ControlMessage, Hello, InputMessage, PairToken, StreamMessage, TelemetryMessage,
 };
 use vetro_protocol::version::{ALPN, PROTOCOL_VERSION, Version, negotiate};
+use vetro_protocol::{Fragmenter, parity_count};
 
 /// SNI the client sends. Never checked: the host certificate is pinned by fingerprint.
 const SERVER_NAME: &str = "vetro";
@@ -548,12 +549,24 @@ impl HostSession {
             .conn
             .max_datagram_size()
             .ok_or(Error::Protocol("peer does not accept datagrams"))?;
-        let chunks = fragmenter.fragment(info, frame, max, fec_percent)?;
+        if std::env::var_os("VETRO_PARITY_FIRST").is_some() {
+            return self.queue(fragmenter.fragment(info, frame, max, fec_percent)?, 0);
+        }
+        // The data leaves while the parity is still being computed.
+        let data = fragmenter.data(info, frame, max, fec_percent)?;
+        let parity = parity_count(data.len(), fec_percent);
+        let sent = self.queue(data, parity)?;
+        Ok(sent + self.queue(fragmenter.parity()?, 0)?)
+    }
+
+    /// Copies equal-size datagrams into the pooled buffer and queues them, with room left for
+    /// `more` of the same frame: `reserve` could not reclaim the buffer between the two calls.
+    fn queue(&self, chunks: ChunksExact<'_, u8>, more: usize) -> Result<usize, Error> {
         let count = chunks.len();
         let stride = chunks.clone().next().map_or(0, <[u8]>::len);
         let all = {
             let mut bufs = self.bufs.lock().unwrap_or_else(PoisonError::into_inner);
-            bufs.datagrams.reserve(count * stride);
+            bufs.datagrams.reserve((count + more) * stride);
             chunks.for_each(|c| bufs.datagrams.extend_from_slice(c));
             bufs.datagrams.split().freeze()
         };

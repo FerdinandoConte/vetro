@@ -28,7 +28,7 @@ mod reassembly;
 pub mod version;
 
 pub use error::{DecodeError, EncodeError};
-pub use fragment::{FragmentError, Fragmenter, warm_up_fec};
+pub use fragment::{FragmentError, Fragmenter, parity_count, warm_up_fec};
 pub use reassembly::{
     Frame, PushOutcome, RESTART_WINDOW, Reassembler, ReassemblerConfig, ReassemblyError,
 };

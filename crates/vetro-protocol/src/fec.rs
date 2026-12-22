@@ -20,9 +20,9 @@ use reed_solomon_simd::{Error, ReedSolomonEncoder};
 /// arrived and solving for the missing ones is faster (measured, docs/performance/attempts.md).
 const DIRECT_MAX_MISSING: usize = 2;
 
-/// With `n` data shards, up to `√(8 n)` missing ones are solved for; above it the transform is faster
-/// (measured, same page).
-const SYNDROME_MAX_PER_SHARD: usize = 8;
+/// Solving costs `missing²` shard operations and the transform a few per position, so the first is
+/// used up to this ratio of the two (measured, same page).
+const SYNDROME_MAX_PER_POSITION: usize = 3;
 
 /// Positions one frame can use: 256 (parity, rounded up) + `MAX_FRAGMENTS`, to a power of two.
 const MAX_POSITIONS: usize = 16_384;
@@ -262,9 +262,11 @@ impl FecDecoder {
         shard_bytes: usize,
     ) -> Result<(), Error> {
         let missing = have[..data].iter().filter(|h| !**h).count();
+        let m = (have.len() - data).next_power_of_two();
+        let positions = (m + data).next_power_of_two();
         let method = if missing <= DIRECT_MAX_MISSING {
             Method::Direct
-        } else if missing * missing <= SYNDROME_MAX_PER_SHARD * data {
+        } else if missing * missing <= SYNDROME_MAX_PER_POSITION * positions {
             Method::Syndrome
         } else {
             Method::Transform
@@ -370,7 +372,7 @@ impl FecDecoder {
 
     fn scale(&mut self, log_m: GfElement) {
         // A single parity shard is the XOR of the data: every factor is 1.
-        if log_m % GF_MODULUS != 0 {
+        if !log_m.is_multiple_of(GF_MODULUS) {
             self.streamed.engine.mul(&mut self.acc, log_m);
         }
     }
@@ -483,23 +485,49 @@ mod tests {
 
     /// Our encoder gives the library's parity, and every method rebuilds the shards not in `have`.
     fn check(dec: &mut FecDecoder, all: &[u8], have: &[bool], data: usize, bytes: usize) {
+        let enough = have.iter().filter(|h| **h).count() >= data;
+        let library = enough.then(|| library_recovers(all, have, data, bytes));
         for method in [Method::Direct, Method::Syndrome, Method::Transform] {
             let mut got = all.to_vec();
             for (s, _) in got.chunks_exact_mut(bytes).zip(have).filter(|(_, h)| !**h) {
                 s.fill(0xEE);
             }
             let r = dec.recover_with(method, &mut got, have, data, bytes);
-            if have.iter().filter(|h| **h).count() < data {
+            let Some(library) = &library else {
                 assert!(matches!(r, Err(Error::NotEnoughShards { .. })), "{have:?}");
-            } else {
-                r.unwrap();
-                let n = data * bytes;
-                assert!(
-                    got[..n] == all[..n],
-                    "{method:?}: {data} data, {bytes} B, {have:?}"
-                );
-            }
+                continue;
+            };
+            r.unwrap();
+            let n = data * bytes;
+            assert!(
+                got[..n] == library[..] && got[..n] == all[..n],
+                "{method:?}: {data} data, {bytes} B, {have:?}"
+            );
         }
+    }
+
+    /// What `reed-solomon-simd` rebuilds from the same shards, as the reassembler used it.
+    fn library_recovers(all: &[u8], have: &[bool], data: usize, bytes: usize) -> Vec<u8> {
+        let received = || {
+            all.chunks_exact(bytes)
+                .enumerate()
+                .filter(|(i, _)| have[*i])
+        };
+        let restored = reed_solomon_simd::decode(
+            data,
+            have.len() - data,
+            received().filter(|(i, _)| *i < data),
+            received().filter_map(|(i, s)| Some((i.checked_sub(data)?, s))),
+        )
+        .unwrap();
+        let mut out = all[..data * bytes].to_vec();
+        for (s, _) in out.chunks_exact_mut(bytes).zip(have).filter(|(_, h)| !**h) {
+            s.fill(0xEE);
+        }
+        for (i, s) in restored {
+            out[i * bytes..][..bytes].copy_from_slice(&s);
+        }
+        out
     }
 
     /// Every loss pattern of every shape up to 10 shards, high and low rate, enough shards or not.

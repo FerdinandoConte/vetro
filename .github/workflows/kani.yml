@@ -1,0 +1,52 @@
+name: Kani
+
+# Runs the `cargo kani` proofs of docs/quality/invariants.md (#131). Linux only: Kani has no native Windows support.
+# Not a required check.
+on:
+  pull_request:
+    paths:
+      - crates/vetro-protocol/**
+      - crates/vetro-input/**
+      - Cargo.lock
+      - .github/workflows/kani.yml
+  workflow_dispatch:
+
+concurrency:
+  group: kani-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  KANI_VERSION: 0.68.0
+  # SHA-256 of kani-<version>-x86_64-unknown-linux-gnu.tar.gz in the project's GitHub release.
+  KANI_BUNDLE_SHA256: 32e2b484d73ede0bbf64a2cf0879c4259422497d8aec4ee67d448de9ae7843d3
+
+jobs:
+  kani:
+    name: kani (${{ matrix.package }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [vetro-protocol, vetro-input]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - name: Install Kani (pinned version, bundle checked against its SHA-256)
+        working-directory: ${{ runner.temp }}
+        run: |
+          bundle="kani-$KANI_VERSION-x86_64-unknown-linux-gnu.tar.gz"
+          curl --proto '=https' --tlsv1.2 -sSfLO "https://github.com/model-checking/kani/releases/download/kani-$KANI_VERSION/$bundle"
+          echo "$KANI_BUNDLE_SHA256  $bundle" | sha256sum --check --strict
+          cargo +stable install kani-verifier --version "$KANI_VERSION" --locked
+          cargo kani setup --use-local-bundle "$PWD/$bundle"
+      - run: cargo kani -p ${{ matrix.package }}

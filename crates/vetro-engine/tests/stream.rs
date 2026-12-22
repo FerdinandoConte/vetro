@@ -8,7 +8,7 @@ use std::net::{SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use vetro_client::clock::Clock;
 use vetro_client::session::{self, End};
@@ -424,10 +424,13 @@ impl Decoder for NullDecoder {
 
 /// A UDP relay to `engine`, standing in for the network. While `cut` is set the client gets
 /// nothing. The engine still hears the client, so its old session outlives the client's. Each
-/// client socket reaches the engine from an address of its own. Its threads end with the process.
-fn relay(engine: SocketAddr, cut: Arc<AtomicBool>) -> SocketAddr {
+/// client socket reaches the engine from an address of its own; the counter says how many there
+/// were. Its threads end with the process.
+fn relay(engine: SocketAddr, cut: Arc<AtomicBool>) -> (SocketAddr, Arc<AtomicUsize>) {
     let front = UdpSocket::bind("127.0.0.1:0").unwrap();
     let addr = front.local_addr().unwrap();
+    let sockets = Arc::new(AtomicUsize::new(0));
+    let seen = sockets.clone();
     std::thread::spawn(move || {
         let mut backs: HashMap<SocketAddr, UdpSocket> = HashMap::new();
         let mut buf = vec![0; 65_536];
@@ -437,6 +440,7 @@ fn relay(engine: SocketAddr, cut: Arc<AtomicBool>) -> SocketAddr {
                 continue;
             };
             let back = backs.entry(client).or_insert_with(|| {
+                seen.fetch_add(1, Relaxed);
                 let back = UdpSocket::bind("127.0.0.1:0").unwrap();
                 let (from, to) = (back.try_clone().unwrap(), front.try_clone().unwrap());
                 let cut = cut.clone();
@@ -455,7 +459,7 @@ fn relay(engine: SocketAddr, cut: Arc<AtomicBool>) -> SocketAddr {
             let _ = back.send_to(&buf[..n], engine);
         }
     });
-    addr
+    (addr, sockets)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -464,8 +468,9 @@ async fn a_lost_network_brings_the_session_back_by_itself() {
     let tele = dir.join("t.jsonl");
     let e = start_engine(&tele);
     let cut = Arc::new(AtomicBool::new(false));
+    let (host, sockets) = relay(e.addr, cut.clone());
     let cfg = session::Config {
-        host: relay(e.addr, cut.clone()),
+        host,
         host_fingerprint: e.fp,
         pair_token: Some(e.token.clone()),
         display: Display {
@@ -502,7 +507,8 @@ async fn a_lost_network_brings_the_session_back_by_itself() {
     until("first frames", &|s| s.frames_complete >= 10).await;
     // Back at once, while the engine still holds the old session, then only after a whole
     // failed attempt (5 s setup timeout).
-    for outage in [Duration::ZERO, Duration::from_secs(6)] {
+    for (outage, retries) in [(Duration::ZERO, 1), (Duration::from_secs(6), 2)] {
+        let before = sockets.load(Relaxed);
         cut.store(true, Relaxed);
         let seen = until("the loss is noticed", &|s| s.reconnecting).await;
         tokio::time::sleep(outage).await;
@@ -511,6 +517,8 @@ async fn a_lost_network_brings_the_session_back_by_itself() {
             !s.reconnecting && s.frames_complete >= seen + 10
         })
         .await;
+        let new = sockets.load(Relaxed) - before;
+        assert!(new >= retries, "{new} new sockets for {retries} retries");
     }
     // Leaving the screen stops a pending retry.
     cut.store(true, Relaxed);

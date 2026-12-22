@@ -28,7 +28,7 @@ If you start the engine from two different places (your own terminal and another
 
 ## The tablet shows "Connection lost: reconnecting..."
 
-Full text: "Connection lost: reconnecting... Check the Wi-Fi and that the PC engine is running." The tablet stopped hearing the PC during a session: its Wi-Fi went off, the PC went to sleep, or the engine was killed. **You do not need to do anything on the tablet:** it keeps trying, and the picture comes back a few seconds after the network (or the engine) does. Going back stops it. If it does not come back although both are on the same network, the PC may have a new address: go back and connect again.
+Full text: "Connection lost: reconnecting... Check the Wi-Fi and that the PC engine is running." The tablet stopped hearing the PC during a session: its Wi-Fi went off, the PC went to sleep, or the engine was killed. **You do not need to do anything on the tablet:** it keeps trying, and the picture comes back a few seconds after the network (or the engine) does. Going back stops it; until then the tablet's screen stays on, also when the PC is off for good. If another tablet connected to the PC meanwhile, the returning one takes its place. If it does not come back although both are on the same network, the PC may have a new address: go back and connect again.
 
 ## The tablet shows "Not paired"
 

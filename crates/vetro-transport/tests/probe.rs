@@ -6,19 +6,19 @@ use vetro_hil::probe::{Check, read};
 
 #[test]
 fn the_probe_measures_both_transports_over_loopback() {
-    // target/<profile>/deps/<this test> -> target/<profile>/examples/loopback_bench
-    let me = std::env::current_exe().unwrap();
-    let bench = me
-        .parent()
-        .and_then(|deps| deps.parent())
+    // In target/<profile>/examples; where under target/<profile> this test lies depends on cargo.
+    let name = format!("examples/loopback_bench{}", std::env::consts::EXE_SUFFIX);
+    let bench = std::env::current_exe()
         .unwrap()
-        .join("examples")
-        .join(format!("loopback_bench{}", std::env::consts::EXE_SUFFIX));
+        .ancestors()
+        .map(|dir| dir.join(&name))
+        .find(|p| p.is_file())
+        .expect("the example is built by a plain `cargo test`");
     let out = Command::new(&bench)
         .args(["probe", "127.0.0.1", "14", "20000"])
         .arg(&bench)
         .output()
-        .expect("the example is built by a plain `cargo test`");
+        .unwrap();
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(
         out.status.success(),
@@ -26,7 +26,7 @@ fn the_probe_measures_both_transports_over_loopback() {
         String::from_utf8_lossy(&out.stderr)
     );
     let p = read(&text);
-    println!("{p:?}");
+    println!("{p:#?}");
     // 14 s are three pairs, the first one a warm-up: too few for a verdict.
     assert_eq!((p.pairs, p.compared, p.check), (2, 2, Check::Incomplete));
     for side in [&p.quic, &p.udp] {

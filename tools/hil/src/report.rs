@@ -2,9 +2,9 @@
 //! labels only: no paths, addresses, serial numbers or names.
 
 use crate::analyze::{
-    Analysis, BASELINE_RUNS, Check, ENCODER_SWAP_US, Gate, MOTION_START_US, Pct, QUIC_BUDGET_MS,
-    QuicOverhead, SCRIPT_PHASE_US, SILENCE_US, Scripted, Transport, TransportBaseline, Verdict,
-    budget_p50_ms, threshold,
+    Analysis, BASELINE_RUNS, Check, ENCODER_SWAP_US, EPISODE_FRAMES, EPISODE_GAP_US, Gate,
+    MOTION_START_US, Pct, QUIC_BUDGET_MS, QuicOverhead, SCRIPT_PHASE_US, SILENCE_US, SLOW_MS,
+    Scripted, Transport, TransportBaseline, Verdict, budget_p50_ms, threshold,
 };
 use crate::parse::{Guard, Setup};
 use std::collections::BTreeMap;
@@ -283,6 +283,25 @@ pub fn render(
         q(&k.transport_other),
     );
 
+    let _ = writeln!(
+        m,
+        "### Transport episodes\n\nAt least {EPISODE_FRAMES} frames over {SLOW_MS} ms, each sent at most {} ms after the previous one (#154).\n\n- Transport p99: all frames {} ms, without episodes {} ms\n- Episodes: {}{}\n",
+        EPISODE_GAP_US / 1000,
+        f2(a.stages
+            .iter()
+            .find(|(n, _)| *n == "transport")
+            .and_then(|(_, p)| p.map(|p| p.p99))),
+        f2(a.transport_outside.map(|p| p.p99)),
+        a.episodes.len(),
+        a.episodes
+            .iter()
+            .map(|e| format!(
+                "\n  - at {:.1} s: {:.1} s, {} slow frames, peak {:.0} ms",
+                e.start_s, e.seconds, e.slow_frames, e.peak_ms
+            ))
+            .collect::<String>(),
+    );
+
     let _ = writeln!(m, "### Rate control\n");
     match &a.rate {
         None => {
@@ -481,7 +500,8 @@ pub fn baseline_summary(
 mod tests {
     use super::*;
     use crate::analyze::{
-        BaseRun, BaseStage, CapRow, Drops, GateRow, Keyframes, Phase, Silence, quic_overhead,
+        BaseRun, BaseStage, CapRow, Drops, Episode, GateRow, Keyframes, Phase, Silence,
+        quic_overhead,
     };
     use crate::parse::Policy;
 
@@ -512,6 +532,13 @@ mod tests {
             seconds: 60.0,
             clock: None,
             queueing: Some(p),
+            episodes: vec![Episode {
+                start_s: 37.8,
+                seconds: 2.3,
+                slow_frames: 127,
+                peak_ms: 53.2,
+            }],
+            transport_outside: Some(p),
             keyframes: Keyframes {
                 count: 2,
                 per_minute: 2.0,
@@ -651,6 +678,10 @@ mod tests {
         );
         assert!(md.contains("host 119.8 fps (baseline 120.0), client records 90.0 % of host frames · telemetry drops: engine 0, app no counter"), "{md}");
         assert!(md.contains("CPU 4 %, free RAM 5.5 GB → ok"), "{md}");
+        assert!(
+            md.contains("- Transport p99: all frames – ms, without episodes 3.00 ms\n- Episodes: 1\n  - at 37.8 s: 2.3 s, 127 slow frames, peak 53 ms"),
+            "{md}"
+        );
         assert!(
             md.contains("Setup keys: windows_build 10.0.26300 · information: gpu_driver Intel(R) Iris(R) Xe Graphics 31.0.101.5592x · changed since baseline: gpu_driver"),
             "{md}"

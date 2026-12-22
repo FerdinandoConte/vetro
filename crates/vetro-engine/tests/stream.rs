@@ -4,13 +4,19 @@
 
 use std::collections::HashMap;
 use std::io::BufRead;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
+use vetro_client::clock::Clock;
+use vetro_client::session::{self, End};
+use vetro_client::telemetry::{Stats, StatsSnapshot};
+use vetro_client::{Decoder, DecoderError, DecoderEvents};
 use vetro_engine::source::moving_bars;
 use vetro_engine::{Config, Engine};
-use vetro_protocol::datagram::{Datagram, FrameFlags, decode_datagram};
+use vetro_protocol::datagram::{Datagram, FrameFlags, FrameInfo, decode_datagram};
 use vetro_protocol::messages::{
     Bye, ByeReason, Capabilities, ClientFrameTimes, ClockSample, ClockSyncRequest, CodecSupport,
     Configure, ControlMessage, Display, InputMessage, KeyframeRequest, LinkFeedback, PairToken,
@@ -398,6 +404,128 @@ async fn sessions_are_refused_replaced_and_ended() {
         lines.iter().all(|l| field(l, "session") <= 1),
         "sessions without a stream send no frames"
     );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Takes every frame; the session's own counters are what the test reads.
+struct NullDecoder;
+
+impl Decoder for NullDecoder {
+    fn profiles(&self) -> Vec<Profile> {
+        vec![Profile::HevcMain]
+    }
+    fn configure(&mut self, _: &Configure, _: DecoderEvents) -> Result<(), DecoderError> {
+        Ok(())
+    }
+    fn decode(&mut self, _: &FrameInfo, _: &[u8]) -> Result<bool, DecoderError> {
+        Ok(true)
+    }
+}
+
+/// A UDP relay to `engine`, standing in for the network. While `cut` is set the client gets
+/// nothing. The engine still hears the client, so its old session outlives the client's. Each
+/// client socket reaches the engine from an address of its own. Its threads end with the process.
+fn relay(engine: SocketAddr, cut: Arc<AtomicBool>) -> SocketAddr {
+    let front = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = front.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let mut backs: HashMap<SocketAddr, UdpSocket> = HashMap::new();
+        let mut buf = vec![0; 65_536];
+        loop {
+            // Windows reports a closed peer port as an error on the next receive.
+            let Ok((n, client)) = front.recv_from(&mut buf) else {
+                continue;
+            };
+            let back = backs.entry(client).or_insert_with(|| {
+                let back = UdpSocket::bind("127.0.0.1:0").unwrap();
+                let (from, to) = (back.try_clone().unwrap(), front.try_clone().unwrap());
+                let cut = cut.clone();
+                std::thread::spawn(move || {
+                    let mut buf = vec![0; 65_536];
+                    loop {
+                        if let Ok((n, _)) = from.recv_from(&mut buf)
+                            && !cut.load(Relaxed)
+                        {
+                            let _ = to.send_to(&buf[..n], client);
+                        }
+                    }
+                });
+                back
+            });
+            let _ = back.send_to(&buf[..n], engine);
+        }
+    });
+    addr
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_network_brings_the_session_back_by_itself() {
+    let dir = scratch("network-loss");
+    let tele = dir.join("t.jsonl");
+    let e = start_engine(&tele);
+    let cut = Arc::new(AtomicBool::new(false));
+    let cfg = session::Config {
+        host: relay(e.addr, cut.clone()),
+        host_fingerprint: e.fp,
+        pair_token: Some(e.token.clone()),
+        display: Display {
+            width: 2960,
+            height: 1848,
+            refresh_mhz: REFRESH_MHZ,
+            density_dpi: 274,
+        },
+        clock: Clock::new(),
+        input: None,
+    };
+    let stats = Arc::new(Stats::default());
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let st = stats.clone();
+    let mut run = tokio::spawn(async move {
+        let stopped = async {
+            let _ = stopped.await;
+        };
+        session::run_reconnecting(&new_client(), &cfg, &mut NullDecoder, &st, stopped).await
+    });
+    // Waits for `want`; the session must not end meanwhile.
+    let mut until = async |what: &str, want: &dyn Fn(StatsSnapshot) -> bool| {
+        let deadline = Instant::now() + WAIT;
+        while !want(stats.snapshot()) {
+            assert!(Instant::now() < deadline, "timed out: {what}");
+            tokio::select! {
+                r = &mut run => panic!("the session ended ({r:?}) while waiting: {what}"),
+                () = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
+        }
+        stats.snapshot().frames_complete
+    };
+
+    until("first frames", &|s| s.frames_complete >= 10).await;
+    // Back at once, while the engine still holds the old session, then only after a whole
+    // failed attempt (5 s setup timeout).
+    for outage in [Duration::ZERO, Duration::from_secs(6)] {
+        cut.store(true, Relaxed);
+        let seen = until("the loss is noticed", &|s| s.reconnecting).await;
+        tokio::time::sleep(outage).await;
+        cut.store(false, Relaxed);
+        until("the picture is back", &|s| {
+            !s.reconnecting && s.frames_complete >= seen + 10
+        })
+        .await;
+    }
+    // Leaving the screen stops a pending retry.
+    cut.store(true, Relaxed);
+    until("the last loss is noticed", &|s| s.reconnecting).await;
+    let asked = Instant::now();
+    stop.send(()).unwrap();
+    assert_eq!(run.await.unwrap().unwrap(), End::Stopped);
+    assert!(asked.elapsed() < Duration::from_millis(400));
+
+    e.stop().await;
+    let sessions: std::collections::HashSet<u64> = telemetry(&tele)
+        .iter()
+        .map(|l| field(l, "session"))
+        .collect();
+    assert_eq!(sessions, [0, 1, 2].into());
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

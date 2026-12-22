@@ -21,10 +21,14 @@ Full text: "Connection failed. Check the Wi-Fi, the address and that the PC engi
 2. **Same network:** tablet and PC are on the same Wi-Fi, not a guest network, and not a router that isolates devices from each other.
 3. **The PC's network is Private** (see the firewall section). On the tablet's home screen, **No PC found** means the same.
 4. **The firewall did not block the engine** (see above).
-5. **The engine was killed or restarted** during the session: the tablet notices after about a second. Connect again.
+5. **The engine was stopped** with Ctrl+C during the session. Start it and connect again.
 6. **A wrong address** (manual entry or an old pairing): pair again by scanning the QR from the tray.
 
 If you start the engine from two different places (your own terminal and another app), each can have its own identity and paired list, and the tablet sees two different PCs. Always start it from the same place.
+
+## The tablet shows "Connection lost: reconnecting..."
+
+Full text: "Connection lost: reconnecting... Check the Wi-Fi and that the PC engine is running." The tablet stopped hearing the PC during a session: its Wi-Fi went off, the PC went to sleep, or the engine was killed. **You do not need to do anything on the tablet:** it keeps trying, and the picture comes back a few seconds after the network (or the engine) does. Going back stops it. If it does not come back although both are on the same network, the PC may have a new address: go back and connect again.
 
 ## The tablet shows "Not paired"
 
@@ -69,7 +73,7 @@ Vetro keeps the stream's shape and centres it on black bars, whatever the window
 ## The screen turns off
 
 - **The tablet's screen:** while the stream screen is open, Vetro asks Android to keep the screen on. If it turns off anyway, the app was no longer in front (another app, the app switcher, a power button press, a window in free-form mode behind another one), or a battery saver forced it off. A session ends when the app leaves the foreground, so bring Vetro back to the front and connect again.
-- **The PC's screen or the PC itself goes to sleep:** Windows follows its own power plan and Vetro does not keep the PC awake yet. When the PC sleeps, the stream stops and the tablet usually shows "Connection failed". On AC power set Settings, System, Power, **Screen and sleep** to **Never** (at least while you use the tablet).
+- **The PC's screen or the PC itself goes to sleep:** Windows follows its own power plan and Vetro does not keep the PC awake yet. When the PC sleeps, the stream stops and the tablet shows "Connection lost: reconnecting..." until the PC wakes up. On AC power set Settings, System, Power, **Screen and sleep** to **Never** (at least while you use the tablet).
 - **Laptop lid:** by default closing the lid puts the PC to sleep. To keep working on the tablet with the lid closed, set Control Panel, Power Options, **Choose what closing the lid does**, **When plugged in: Do nothing**. With the lid closed the virtual monitor can be the only screen. When you open the lid again and the laptop screen stays black, press **Win+P** and choose **PC screen only**.
 - **The laptop panel stays black after the stream:** the same **Win+P**, **PC screen only**. The virtual monitor leaves 10 seconds after the tablet disconnects.
 

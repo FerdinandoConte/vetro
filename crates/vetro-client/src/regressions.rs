@@ -46,7 +46,7 @@ proptest! {
         offset_us in 0u64..1_000_000_000,
         queue_us in 0u64..20_000,
     ) {
-        let mut m = LinkMeter::new(0);
+        let mut m = LinkMeter::new(0, 8_333);
         let mut id = 0;
         interval(&mut m, 0, &before, delay_us, offset_us, &mut id);
         m.report(500_000, 0);

@@ -1,34 +1,109 @@
 name: Deletion experiment
+
+# cargo-mutants on every function body, match arm and struct field: which deletions does no test notice?
+# Results and how to read them: docs/quality/deletion-audit.md (#131, goal 2). Never a required check: it takes about an
+# hour on 40 jobs, so it runs by hand, or when a push changes this file.
 on:
   push:
     branches-ignore: [main]
     paths: [.github/workflows/mutants.yml]
   workflow_dispatch:
+
+concurrency:
+  group: mutants-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "1"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  # Files only compiled on Windows: the linux job skips them, the windows job tests them. Mutants in other files' small
+  # `cfg(windows)` parts survive on linux and are tested on windows with the other survivors.
+  WINDOWS_ONLY: >-
+    crates/vetro-encode/src/d3d11.rs crates/vetro-encode/src/dda.rs crates/vetro-encode/src/ffi.rs
+    crates/vetro-encode/src/ffmpeg.rs crates/vetro-encode/src/mmcss.rs crates/vetro-display/src/vdd.rs
+    crates/vetro-input/src/win.rs crates/vetro-ipc/src/pipe.rs apps/tray/src/app.rs
+
 jobs:
-  list:
+  ffmpeg:
+    uses: ./.github/workflows/ffmpeg.yml
+
+  linux:
+    name: linux (${{ matrix.shard }})
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 58
+    strategy:
+      fail-fast: false
+      max-parallel: 14 # leaves runners for the CI of other pull requests
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
       - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-mutants@27.1.0
       - run: |
-          cargo mutants --list --json > all.json
-          cargo mutants --list > all.txt
-          python3 - <<'PY'
-          import json,collections
-          m=json.load(open('all.json'))
-          print(m[0])
-          print(collections.Counter(x['genre'] for x in m))
-          print(collections.Counter((x['package'],x['genre']) for x in m))
-          PY
+          export LIST_ARGS="--exclude ${WINDOWS_ONLY// / --exclude }"
+          bash tools/mutants/run-shard.sh ${{ matrix.shard }} 20 "$RUNNER_TEMP/out"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
         with:
-          name: list
-          path: all.*
+          name: linux-${{ matrix.shard }}
+          path: ${{ runner.temp }}/out
+          retention-days: 14
+
+  # What no test on Linux noticed, plus the files that only compile here.
+  windows:
+    name: windows (${{ matrix.shard }})
+    needs: [ffmpeg, linux]
+    if: ${{ !cancelled() && needs.ffmpeg.result == 'success' }}
+    runs-on: windows-latest
+    timeout-minutes: 58
+    strategy:
+      fail-fast: false
+      max-parallel: 14
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: cargo-mutants@27.1.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vetro-ffmpeg
+          path: third_party/ffmpeg-dist
+      - shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools/fetch-ffmpeg.ps1 -From third_party/ffmpeg-dist
+          "FFMPEG_DIR=$((Get-Location).Path)\third_party\ffmpeg" >> $env:GITHUB_ENV
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: linux-*
+          path: ${{ runner.temp }}/linux
+      - shell: bash
+        run: |
+          temp=$(cygpath -u "$RUNNER_TEMP")
+          cargo mutants --list --file ${WINDOWS_ONLY// / --file } > "$temp/windows-only.txt"
+          # A linux shard without survivors has no workspace run, so no file here.
+          mapfile -t missed < <(find "$temp/linux" -path '*/workspace/mutants.out/missed.txt')
+          bash tools/mutants/run-shard.sh ${{ matrix.shard }} 20 "$temp/out" "$temp/windows-only.txt" "${missed[@]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: windows-${{ matrix.shard }}
+          path: ${{ runner.temp }}/out
           retention-days: 14

@@ -318,9 +318,8 @@ mod tests {
         /// How many reads of the state fail.
         blind: Arc<Mutex<u32>>,
         blind_after_create: Arc<Mutex<bool>>,
-        /// Where the owner's monitors are, and where each removal was to put them.
+        /// Where the owner's monitors are.
         places: Arc<Mutex<Vec<(u32, i32, i32)>>>,
-        put_back: Arc<Mutex<Vec<Vec<(u32, i32, i32)>>>>,
     }
 
     impl Default for Fake {
@@ -335,7 +334,6 @@ mod tests {
                 blind: Arc::default(),
                 blind_after_create: Arc::default(),
                 places: Arc::default(),
-                put_back: Arc::default(),
             }
         }
     }
@@ -387,7 +385,9 @@ mod tests {
                 return Err(Error::OnlyDisplay);
             }
             self.calls.lock().unwrap().push("remove".into());
-            self.put_back.lock().unwrap().push(before.places.clone());
+            if !before.places.is_empty() {
+                self.places.lock().unwrap().clone_from(&before.places);
+            }
             match before.preset {
                 // Seen by this process, so exactly; after a crash it stays as it is.
                 Preset::Extend if before.layout.is_empty() => {}
@@ -567,25 +567,27 @@ mod tests {
     fn after_a_kill_the_owners_monitors_go_back_to_where_they_were_before_vetro() {
         let found = vec![(1, 0, 0), (2, -1920, -900)];
         let (fake, d, marker) = marked("places");
-        fake.set(Preset::Duplicate, DUPLICATE);
         *fake.places.lock().unwrap() = found.clone();
         let _first = d.acquire(mode(120)).unwrap();
         // Vetro's change moved the second one. Killed twice, with a session in between.
-        *fake.places.lock().unwrap() = vec![(1, 0, 0), (2, 1920, 0)];
+        let moved = vec![(1, 0, 0), (2, 1920, 0)];
+        fake.places.lock().unwrap().clone_from(&moved);
         let d = kill(&fake, d, &marker);
         let _second = d.acquire(mode(60)).unwrap();
         kill(&fake, d, &marker).recover();
-        assert_eq!(*fake.put_back.lock().unwrap(), [found.clone()]);
+        assert!(fake.is_off());
+        assert_eq!(*fake.places.lock().unwrap(), found);
 
         // Killed before it could note the layout: the owner may have moved them since.
         let (fake, d, marker) = marked("places-unnoted");
         fake.set(Preset::Extend, "on the way, or the owner's");
+        fake.places.lock().unwrap().clone_from(&moved);
         let mut m = Marker::new(Preset::PanelOnly, None);
         m.places = found;
         m.save(&marker).unwrap();
         d.recover();
         assert!(fake.is_off());
-        assert_eq!(*fake.put_back.lock().unwrap(), [vec![]]);
+        assert_eq!(*fake.places.lock().unwrap(), moved);
     }
 
     #[test]

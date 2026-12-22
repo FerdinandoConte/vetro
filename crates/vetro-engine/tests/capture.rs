@@ -173,6 +173,8 @@ struct Seen {
     frames: u32,
     keyframes: u32,
     cursors: u32,
+    /// Cursor positions that said "not visible" (#127).
+    hidden: u32,
     shapes: u32,
     states: Vec<CaptureState>,
     /// The newest cursor position (`seq`, x, y, visible).
@@ -369,6 +371,7 @@ async fn live_desktop_capture_is_damage_driven() {
                     }
                     Ok(Datagram::Cursor(p)) => {
                         seen.cursors += 1;
+                        seen.hidden += u32::from(!p.visible);
                         if seen.last.is_none_or(|l| p.seq.wrapping_sub(l.0) as i32 > 0) {
                             seen.last = Some((p.seq, p.x, p.y, p.visible));
                         }
@@ -379,12 +382,13 @@ async fn live_desktop_capture_is_damage_driven() {
         }
         let secs = start.elapsed().as_secs_f64();
         eprintln!(
-            "{name:>8}: {:4} frames ({:6.1}/s), {} keyframes, {:4} cursor positions ({:6.1}/s), {} shapes, states {:?}",
+            "{name:>8}: {:4} frames ({:6.1}/s), {} keyframes, {:4} cursor positions ({:6.1}/s, {} hidden), {} shapes, states {:?}",
             seen.frames,
             f64::from(seen.frames) / secs,
             seen.keyframes,
             seen.cursors,
             f64::from(seen.cursors) / secs,
+            seen.hidden,
             seen.shapes,
             seen.states
         );

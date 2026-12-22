@@ -1,5 +1,5 @@
 //! Faster recovery with the Reed–Solomon code of `reed-solomon-simd`: the same code, so the same
-//! bytes on the wire (docs/performance/attempts.md has the numbers).
+//! bytes on the wire (ARCHITECTURE section 7, *Recovery*).
 //!
 //! The library is built for up to 65 536 shards and pays for that on every decode: it evaluates the
 //! error locator over the whole field. A Vetro frame has far fewer shards, so [`FecDecoder`]
@@ -17,11 +17,11 @@ use reed_solomon_simd::engine::{
 use reed_solomon_simd::rate::{DefaultRateDecoder, RateDecoder};
 
 /// Up to this many missing shards are summed straight from the received ones; above it, encoding what
-/// arrived and solving for the missing ones is faster (measured, docs/performance/attempts.md).
+/// arrived and solving for the missing ones is faster (measured, PR for #131).
 const DIRECT_MAX_MISSING: usize = 2;
 
 /// Solving costs `missing²` shard operations and the transform a few per position, so the first is
-/// used up to this ratio of the two (measured, same page).
+/// used up to this ratio of the two (measured, same PR).
 const SYNDROME_MAX_PER_POSITION: usize = 5;
 
 /// Positions one frame can use: 256 (parity, rounded up) + `MAX_FRAGMENTS`, to a power of two.

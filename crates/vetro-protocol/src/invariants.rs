@@ -1,6 +1,6 @@
 //! Checks of the invariants the protocol code relies on but does not state where it uses them
 //! (`docs/quality/invariants.md`, ids `P-*`). Exhaustive loops are proofs for the domain they
-//! cover; the `kani` module holds bounded-model-checking proofs for `cargo kani`.
+//! cover; the `proofs` module holds the `cargo kani` harnesses.
 
 #[cfg(test)]
 mod tests {
@@ -116,8 +116,9 @@ mod tests {
                 }
                 if p < 255 {
                     assert!(p * 100 >= data * usize::from(pct), "rounded up");
-                    assert!((p.saturating_sub(1)) * 100 < data * usize::from(pct) || p == 0);
                 }
+                // Also at the cap: never more than rounding up asks for.
+                assert!(p == 0 || (p - 1) * 100 < data * usize::from(pct));
                 prev = p;
             }
         }
@@ -594,11 +595,13 @@ mod tests {
 /// the default toolchain; see `docs/quality/invariants.md`).
 #[cfg(kani)]
 mod proofs {
-    use crate::MAX_FRAGMENT_PAYLOAD;
-    use crate::MAX_FRAGMENTS;
-    use crate::datagram::{Datagram, FragmentHeader, FrameFlags, KIND_VIDEO, decode_datagram};
+    use crate::datagram::{
+        Datagram, FragmentHeader, FrameFlags, KIND_VIDEO, VIDEO_DATAGRAM_OVERHEAD, decode_datagram,
+    };
     use crate::fragment::parity_count;
+    use crate::messages::PairToken;
     use crate::version::{Version, negotiate};
+    use crate::{DecodeError, MAX_FRAGMENT_PAYLOAD, MAX_FRAGMENTS};
 
     #[kani::proof]
     fn p1_flags() {
@@ -610,16 +613,23 @@ mod proofs {
         }
     }
 
-    #[kani::proof]
-    fn p2_header_check() {
-        let h = FragmentHeader {
+    /// Any header the type can hold: every field value, and every flags value `from_bits` gives.
+    fn any_header() -> FragmentHeader {
+        let flags = FrameFlags::from_bits(kani::any());
+        kani::assume(flags.is_some());
+        FragmentHeader {
             frame_id: kani::any(),
             frag_index: kani::any(),
             frag_count: kani::any(),
             fec_parity: kani::any(),
-            flags: FrameFlags::empty(),
+            flags: flags.unwrap(),
             capture_ts_us: kani::any(),
-        };
+        }
+    }
+
+    #[kani::proof]
+    fn p2_header_check() {
+        let h = any_header();
         let payload: usize = kani::any();
         let ok = h.check(payload).is_ok();
         let spec = (1..=MAX_FRAGMENTS).contains(&h.frag_count)
@@ -635,32 +645,79 @@ mod proofs {
         }
     }
 
-    /// Any video datagram up to 23 bytes: an accepted one is consistent and its payload is
-    /// exactly the bytes after the header.
+    /// Any video datagram of 1..=2048 bytes: shorter than the overhead is `Truncated`; an accepted
+    /// one is consistent and its payload is exactly the bytes after the header. The bound is
+    /// memory: at the largest datagram (65,553 bytes) the solver needs more than a runner has.
     #[kani::proof]
     #[kani::unwind(25)]
     fn p3_decode_video_datagram() {
-        let mut buf: [u8; 23] = kani::any();
+        const N: usize = 2048;
+        let mut buf: [u8; N] = kani::any();
         buf[0] = KIND_VIDEO;
         let len: usize = kani::any();
-        kani::assume(len <= buf.len());
-        if let Ok(Datagram::Video { header, payload }) = decode_datagram(&buf[..len]) {
+        kani::assume(len >= 1 && len <= buf.len());
+        let decoded = decode_datagram(&buf[..len]);
+        if len < VIDEO_DATAGRAM_OVERHEAD {
+            assert!(matches!(decoded, Err(DecodeError::Truncated)));
+        } else if let Ok(d) = decoded {
+            let Datagram::Video { header, payload } = d else {
+                panic!("a video datagram decoded as something else");
+            };
+            kani::cover!(payload.len() > 1024, "a large datagram is accepted");
             assert!(header.check(payload.len()).is_ok());
-            assert_eq!(payload.len(), len - 19);
+            assert_eq!(payload.len(), len - VIDEO_DATAGRAM_OVERHEAD);
+            assert_eq!(payload.as_ptr(), buf[VIDEO_DATAGRAM_OVERHEAD..].as_ptr());
             assert!(header.frag_index < header.frag_count);
         }
+    }
+
+    /// Every valid header survives the wire: `write` then `decode_datagram` gives it back.
+    #[kani::proof]
+    #[kani::unwind(25)]
+    fn p3_header_roundtrip() {
+        let h = any_header();
+        kani::assume(h.check(2).is_ok());
+        let mut buf = [0u8; VIDEO_DATAGRAM_OVERHEAD + 2];
+        h.write(buf.first_chunk_mut().unwrap());
+        let Ok(Datagram::Video { header, payload }) = decode_datagram(&buf) else {
+            panic!("a valid header was refused");
+        };
+        kani::cover!(
+            header.frag_count == MAX_FRAGMENTS && header.flags.bits() == 0b11,
+            "the largest frame and both flags are in"
+        );
+        assert_eq!(header, h);
+        assert_eq!(payload.len(), 2);
     }
 
     #[kani::proof]
     fn p4_parity() {
         let data: usize = kani::any();
         let pct: u8 = kani::any();
-        kani::assume(data >= 1 && data < usize::from(MAX_FRAGMENTS));
+        kani::assume(data >= 1 && data <= usize::from(MAX_FRAGMENTS));
+        // True for every input (far below 2^64), so it excludes none: it spares the solver
+        // multiplying out.
+        kani::assume((data + 1) * usize::from(pct) == data * usize::from(pct) + usize::from(pct));
         let p = parity_count(data, pct);
+        kani::cover!(p == 255 && pct < 100, "the cap is reached");
         assert!(p <= 255);
         assert!(pct == 0 || p >= 1);
         assert!(p == 255 || p * 100 >= data * usize::from(pct));
+        assert!(p == 0 || (p - 1) * 100 < data * usize::from(pct));
         assert!(parity_count(data + 1, pct) >= p);
+    }
+
+    /// The constant-time comparison of pairing tokens is plain equality, for every two tokens.
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn p20_pair_token_eq() {
+        let (a, b): ([u8; 16], [u8; 16]) = (kani::any(), kani::any());
+        let i: usize = kani::any();
+        kani::assume(i < 16);
+        if PairToken(a) == PairToken(b) {
+            assert_eq!(a[i], b[i]);
+        }
+        assert!(PairToken(a) == PairToken(a));
     }
 
     #[kani::proof]

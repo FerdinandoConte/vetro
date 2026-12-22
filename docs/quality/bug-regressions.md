@@ -79,13 +79,14 @@ before, so there is no pre-fix run), **pending** (waits on an open PR).
 | 35 | `serde_json` with RUSTSEC-2026-0649/0650/0659 | PR #58 / #57 | `Cargo.lock` | `cargo deny check advisories`, `cargo audit` in CI | gate | the gate catches it |
 | 36 | Yanked `serde`, `serde_core`, `serde_derive`, `pin-project-lite` in the lock file | PR #73, #74 / #59 | `Cargo.lock`, `deny.toml` (`yanked = "deny"`) | `cargo deny check` | gate | the gate catches it since PR #74 |
 | 37 | A frame more than 64 ids back read as a numbering restart, and a late fragment of the old numbering then as a second one: about a thousand frames falsely counted lost, plus a forced keyframe request | PR #82 / #80, ADR-0019 | `vetro-protocol/src/reassembly.rs`, `vetro-client/src/session.rs`, `src/feedback.rs` | `vetro-protocol/src/invariants.rs::p17_a_backward_jump_loses_nothing` (new); `reassembly::tests::a_backward_jump_with_a_frame_in_flight_changes_nothing`, `fragments_of_older_frames_change_nothing`; `tests/session.rs::frames_older_than_the_newest_are_ignored` | property | new, fails before (revert `80-restart-detection.patch`) / passes after. Evidence: `protocol-80-fails-before.txt` |
+| 38 | The PC's pointer flickered while it moved fast: moved by translation only, it was clipped by the window's transparent region, which Android recomputes only at a layout | #127 | `android/.../StreamActivity.kt` | none automatic; `overlay::tests::the_pointer_is_visible_exactly_when_the_last_position_said_so` rules out the Rust side and also passes before the fix | device-only | needs the real view tree and SurfaceFlinger; the project has no Robolectric. Manual step 13 |
 
 ## Counts
 
-- Bugs: 37: 31 in product code and the HIL harness, 3 in tests only, 3 in CI or dependencies.
+- Bugs: 38: 32 in product code and the HIL harness, 3 in tests only, 3 in CI or dependencies.
 - New tests: 13 (11 property, 2 example), in rows 1, 2, 5, 7, 8, 13, 14, 15, 17, 25, 29, 30 and 37 (one property
   covers both #26 rows).
 - Proven to fail on the pre-fix code: 12 of the 13 new tests (not the row 8 conversion, which the fix did not
   change), plus 8 existing tests checked the same way (rows 9, 11, 13, 16, 17).
-- Device-only, covered by a manual step: rows 4, 8, 9 (view), 10, 11 (resize), 24 (timing); row 12 still has no
+- Device-only, covered by a manual step: rows 4, 8, 9 (view), 10, 11 (resize), 24 (timing), 38; row 12 still has no
   device to run on.

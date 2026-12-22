@@ -7,7 +7,7 @@ Machine: Galaxy Book2 Pro 360 (i7-1260P, Iris Xe), on AC, 2026-12-22 05:57–07:
 | Attempt | Stage alone, before → after | Verdict |
 |---|---|---|
 | Rebuild lost fragments over the frame's own positions | 100 KB frame, 5 % loss: 198 → 22 µs | **kept**, PR #151 |
-| Keep-awake thread during QSV encode | encode p99 20.4 → 9.1 ms, p50 unchanged, +3.9 W; confirmed in HIL | **kept, off by default**, PR #150 |
+| Keep-awake thread during QSV encode | encode p99 20.4 → 9.1 ms, p50 unchanged, +3.9 W; HIL confirms the p99, with p50 0.2–0.3 ms worse | **kept, off by default**, PR #150 |
 | Streamed FEC encoder | 100 KB: 19.4 → 17.9 µs; 1 MB: 262 → 280 µs | dropped |
 | GFNI instructions for FEC encode | 100 KB: 19.4 → 9.9 µs | dropped |
 | Another code (GF(2⁸)) for FEC | 100 KB, 8 missing: 20 → 27 µs | dropped |
@@ -127,7 +127,7 @@ The review of PR #150 found that EcoQoS does not lower the scheduling priority a
 The 4 clean rounds give 20.5 (18.8–21.7) and 9.1 ms (8.1–9.7).
 
 - **Kept, off by default:** `vetro_encode::awake`, PR #150. In this bench encode p99 is 2.2× lower and p50 is unchanged. Only one processor was measured.
-- **HIL** ([6 valid Wi-Fi runs](https://github.com/FerdinandoConte/vetro/pull/150#issuecomment-7940015404), 3 off and 3 on): encode p99 19.8–20.2 → 9.3–9.7 ms, encode p50 0.2–0.3 ms *worse*, total p95 28.1–32.3 → 23.8–24.3 ms, frames lost per run 35–39 → 9–16, 118 → 120 fps. **Raw total p99 does not improve** (35.2–49.8 against 37.1–48.8 ms), because stretches of slow Wi-Fi (#154) set it; without them it is 32.8–33.8 → 22.4–23.3 ms.
+- **HIL** ([6 valid Wi-Fi runs](https://github.com/FerdinandoConte/vetro/pull/150#issuecomment-7940015404), 3 off and 3 on): encode p99 19.8–20.2 → 9.3–9.7 ms, encode p50 0.2–0.3 ms *worse*, total p95 28.1–32.3 → 23.8–24.3 ms, frames lost per run 35–39 → 9–16, 118 → 120 fps. **Raw total p99 does not improve** (35.2–49.8 against 37.1–48.8 ms), because stretches of slow Wi-Fi (#154) set it; without them it is 32.8–33.8 → 22.4–23.3 ms. Those last figures read about 2 ms lower than the raw ones, because they count the fastest frame's transport as zero, and the rule that leaves the stretches out was written after the first pair of runs had been seen.
 - **Cost:** 3.9 W of package power while frames flow, about one of the 16 logical processors. It is off on battery and on a still screen. Heat and fan over a long session are not measured.
 - **Not built:** polling for the bitstream on the encode thread. FFmpeg waits for QSV inside `avcodec_send_frame`, so that needs a patched FFmpeg. `tpause` drew less in its single turn, but it is x86-only assembly and needs a repeat first.
 
@@ -143,7 +143,7 @@ No variant or counter explains why the thread works. What was ruled out, and wha
 ## What the kept changes add up to
 
 - **End to end, p50: no gain.** The FEC change acts only on frames that lost a fragment, and the HIL runs linked in [`floors.md`](floors.md) report 0.0 ‰ loss before FEC. The keep-awake thread does not improve the p50.
-- **End to end, high percentiles, only with the keep-awake switch on:** total p95 falls by 4 to 8 ms. Raw total p99 does not improve on Wi-Fi until #154 is solved; without the slow stretches it is about 1.4× lower (33 → 23 ms).
+- **End to end, high percentiles, only with the keep-awake switch on:** total p95 falls by 4 to 8 ms. Raw total p99 does not improve on Wi-Fi until #154 is solved; without the slow stretches it is about 1.4× lower (33 → 23 ms, with the two caveats given under HIL in the keep-awake section).
 - **The largest per-stage factor is about 9×** at a normal frame size (8.9× in the reassembler), about 75× in the decoder alone for the smallest case in section 1, one missing shard of a 26+2 frame. Not 100×.
 - **100× end to end cannot be reached with software.** Total p50 is 18.0 ms on USB, so 100× is 0.18 ms. The two hardware codecs alone take about 7 and 8 ms per frame. Send, client queue and present together are 0.12–0.20 ms, 0.7–1.1 % of it. Transport is another 2.5–2.7 ms; how much of that is software is not measured, but even all of it would leave the total above 15 ms ([`floors.md`](floors.md)). 100× would need an encoder and a decoder about 100× faster, a link with almost no queueing, and more than 120 Hz, since one frame lasts 8.33 ms.
 

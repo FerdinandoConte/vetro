@@ -40,7 +40,7 @@ HIL `total` runs from capture to the client's release of the frame to the displa
 | decode | USB 8.00–8.06 / 11.7–12.9 [H-USB]; Wi-Fi 7.2–7.4 / 11.1–12.2 [H-WIFI-Q] | Hardware decoder (`c2.qti.hevc.decoder`). The only floor available is a throughput spec: "4K HDR up to 120 fps" playback, about 1.0 Gpx/s, or about 5.5 ms per 5.5 Mpx frame. That is a throughput figure, so as a per-frame latency floor it is an **estimate**, not a bound. It is a third-party listing ([Android Authority](https://androidauthority.com/qualcomm-snapdragon-8-gen-1-3063350)); Qualcomm's [product brief](https://www.qualcomm.com/documents/snapdragon-8-gen-1-mobile-platform-product-brief) states capture rates only. **Not measured on the device in isolation** | ≤ 1.5× (**estimate**, against the throughput figure). Every low-latency key is already set (§6.2 *Decoder input*). No further software lever is known |
 | present | USB 0.09 / 0.85–1.07 [H-USB]; Wi-Fi not measured (n = 0 in H-WIFI-Q) | The measured part is a hand-off to the release thread. The vsync wait (avg 4.2 ms) is **not measured** (R12) | None in the measured part |
 | FEC recovery (client, per recovered frame) | On the PC, `fec_bench`, 12 runs, idle: 22 µs per 100 KB frame at 5 % loss and 41 µs at 16.7 %; 0.51 and 1.49 ms per 1 MB frame. Before #131's `vetro_protocol::fec`: 198, 201 µs, 1.00 and 1.66 ms. With no loss: 3 µs and 0.07 ms | The library's decoder transformed all 65 536 field elements on every decode. The new one works over the positions of the frame only, with the same code on the wire | Up to 8.9× per recovered frame, no change for frames without loss. Rare today (loss before FEC 0.0 ‰ in every HIL run linked above), so no effect on HIL percentiles is expected. Not measured on the tablet |
-| engine startup | **Not measured.** The part we know: `warm_up_fec` 4.9–6.1 ms, once per process [FB, main] | – | Measure first (see *What is needed*) |
+| engine startup | **Not measured.** The part we know: `warm_up_fec` 4.9–6.0 ms, once per process [FB, main] | – | Measure first (see *What is needed*) |
 | session setup | Loopback, PC: two identities 0.95–2.1 ms; bind + QUIC/TLS handshake + `Hello` exchange 10.1–18.3 ms [SETUP]. Virtual monitor creation and encoder open: **not measured** | Network: TLS 1.3 needs 1 RTT, `Hello` needs one more. That is about 4–6 ms on the real links (min RTT 2.0–3.0 ms [H-USB, H-WIFI-Q]). On loopback the RTT is about 0, so the 10–18 ms is CPU and scheduling | Up to about 10× on loopback, but the time is not split into parts yet and it is paid once per connection, not per frame. A profile comes first |
 
 ### Allocation on the hot path
@@ -62,7 +62,7 @@ ARCHITECTURE §10 says that steady-state fragmenting and reassembly allocate not
 | 1 000 000 B | 10 % | 5 % | 314.9 (288.6–365.1) | 1004.5 (880.6–1124.5) | 506.2 (481.2–579.2) |
 | 1 000 000 B | 25 % | 16.7 % | 407.8 (376.2–464.4) | 1660.5 (1512.5–1829.0) | 1489.1 (1395.5–1743.8) |
 
-`warm_up_fec` on main: 4989 µs (4881–6080). With `cold` (2026-12-21, noisy) the first recovery took 12 076 µs, because the tables are built on the frame path (#77).
+`warm_up_fec` on main: 4964 µs (4853–5992). With `cold` (2026-12-21, noisy) the first recovery took 12 076 µs, because the tables are built on the frame path (#77).
 
 `loopback_bench`, 2026-12-21, `1ef0a4f`, owner active (**noisy**):
 
@@ -96,7 +96,7 @@ The attempts with their numbers are in [`attempts.md`](attempts.md). In short:
 - **Sending data fragments before the parity is computed:** built and measured with `loopback_bench`: no gain at 52 KB, 2 % at 400 KB with overlapping ranges.
 - **client_queue:** already 0.00–0.01 ms.
 - **Allocations:** none in steady state (ALLOC above).
-- **Startup:** not measured end to end. `warm_up_fec` runs once per process. Moving the client's warm-up off the `Configure` path would win at most its own 4.9–6.1 ms (PC figure), once per app process. That is not worth a change before the whole setup has been measured.
+- **Startup:** not measured end to end. `warm_up_fec` runs once per process. Moving the client's warm-up off the `Configure` path would win at most its own 4.9–6.0 ms (PC figure), once per app process. That is not worth a change before the whole setup has been measured.
 
 ## What is needed next (lead / owner)
 

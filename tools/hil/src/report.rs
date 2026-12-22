@@ -480,10 +480,10 @@ pub fn baseline_summary(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analyze::tests::base;
     use crate::analyze::{
         BaseRun, BaseStage, CapRow, Drops, GateRow, Keyframes, Phase, Silence, quic_overhead,
     };
-    use crate::analyze::tests::base;
     use crate::parse::Policy;
 
     fn analysis() -> Analysis {
@@ -539,8 +539,6 @@ mod tests {
             free_ram_gb: 5.5,
             policy: Policy { bench_ok },
         }
-    }
-
     }
 
     fn gate(verdict: Verdict) -> Gate {

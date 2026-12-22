@@ -24,7 +24,10 @@ windows = { version = "0.62.2", features = [
     "Win32_Graphics_Gdi",
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
-    # timeBeginPeriod, for the encode_tail example (#131).
+    # timeBeginPeriod, the GPU clock (D3DKMTQueryAdapterInfo) and package power, for the
+    # encode_tail example (#131).
+    "Win32_System_Performance",
+    "Wdk_Graphics_Direct3D",
     "Win32_Media",
     # QueryThreadCycleTime, for the encode_bench example (R9).
     "Win32_System_WindowsProgramming",

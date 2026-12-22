@@ -185,6 +185,12 @@ impl Session {
             for (k, v) in self.backend.options(s.profile) {
                 lib.set(obj, k, &v).map_err(Error)?;
             }
+            // Experiment only (#131): one option set differently, "name=value".
+            if let Ok(o) = std::env::var("VETRO_QSV_OPT")
+                && let Some((k, v)) = o.split_once('=')
+            {
+                lib.set(obj, k, v).map_err(Error)?;
+            }
             self.apply_rate(s.bitrate_kbps)?;
             let r = (lib.av_buffer_ref)(frames);
             if r.is_null() {

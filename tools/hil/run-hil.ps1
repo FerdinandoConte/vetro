@@ -48,6 +48,9 @@
 
 .EXAMPLE
   powershell -NoProfile -ExecutionPolicy Bypass -File tools\hil\run-hil.ps1 -SelfTest
+
+.EXAMPLE
+  powershell -NoProfile -ExecutionPolicy Bypass -File tools\hil\run-hil.ps1 -Transport wifi -NoPost -Pattern desktop -MoveWindow
 #>
 [CmdletBinding(DefaultParameterSetName = 'Run')]
 param(
@@ -60,6 +63,9 @@ param(
     # Engine test pattern: gpu-bars (always moving) or scripted (moving 10 s / still 10 s, per-phase summary);
     # desktop: no pattern, the virtual monitor's real desktop (M1-9; frames only while something on it moves; not gated).
     [ValidateSet('gpu-bars', 'scripted', 'desktop', IgnoreCase = $false)][string]$Pattern = 'gpu-bars',
+    # With -Pattern desktop: the harness moves a window of its own on the virtual monitor (10 s moving, 10 s still;
+    # DeskMover.cs, #103), so nobody has to drag one. It never touches other windows, the mouse or the focus.
+    [switch]$MoveWindow,
     # How long to wait for the PC to become idle (bench_ok) before measuring anyway as NOISY.
     [ValidateRange(0, 240)][int]$WaitIdleMinutes = 30,
     # Engine listening address ip:port. Wi-Fi default: the engine's own choice. USB: must be the
@@ -280,6 +286,9 @@ function Get-Setup {
     [ordered]@{ keys = $keys; info = $info }
 }
 
+# DeskMover.cs: the window of -MoveWindow.
+function Import-Mover { Add-Type -Path (Join-Path $PSScriptRoot 'DeskMover.cs') -ReferencedAssemblies System, System.Core, System.Drawing, System.Windows.Forms }
+
 function Get-Nics {
     foreach ($a in @(Get-NetAdapter)) {
         $p = Get-NetConnectionProfile -InterfaceIndex $a.ifIndex -ErrorAction SilentlyContinue
@@ -388,6 +397,74 @@ function Invoke-SelfTest {
         Remove-Item -Recurse -Force $scratch
     }
 
+    # -MoveWindow (#103): which monitor, where the window goes, and when.
+    Import-Mover
+    function Monitor($Id, $X, $Y, $W, $H) { New-Object Vetro.Display -Property @{ Id = $Id; Name = "\\.\DISPLAY$X"; Hz = 120; Bounds = (New-Object System.Drawing.Rectangle $X, $Y, $W, $H) } }
+    function Virtual { $v = [Vetro.Display]::Virtual([Vetro.Display[]]$args); if ($v) { $v.Name } else { 'none' } }
+    $panel = Monitor 'PCI\VEN_8086&DEV_46A6' 0 0 1920 1080
+    $second = Monitor 'PCI\VEN_8086&DEV_46A6' -1920 0 1920 1080
+    $vdd = Monitor 'root\mttvdd' 1920 -300 2960 1848
+    Ok 'the virtual monitor is found by its driver, whatever the order' ((Virtual $panel $second $vdd) -eq $vdd.Name -and (Virtual $vdd $panel) -eq $vdd.Name)
+    Ok 'the virtual monitor alone (lid closed) is found' ((Virtual $vdd) -eq $vdd.Name)
+    Ok 'only the owner''s monitors: none, not the second one' ((Virtual $panel $second) -eq 'none')
+    Ok 'a virtual monitor that copies the panel (Duplicate) is refused' ((Virtual $panel (Monitor 'Root\MttVDD' 0 0 1920 1080)) -eq 'none')
+    Ok 'two virtual monitors are refused' ((Virtual $vdd (Monitor 'Root\MttVDD' 9000 0 1920 1080)) -eq 'none')
+    foreach ($b in $vdd.Bounds, (New-Object System.Drawing.Rectangle -800, 50, 800, 1280)) {
+        $outside = $stuck = $stillMoves = $lateMoves = 0
+        $was = [Vetro.MotionPath]::At($b, 0)
+        for ($i = 1; $i -lt 120 * 60; $i++) {   # one minute at 120 Hz
+            $us = [long]($i * 1e6 / 120)
+            $r = [Vetro.MotionPath]::At($b, [Vetro.MotionPath]::MovedSeconds($us))
+            $into = $us % 20000000
+            if (-not $b.Contains($r)) { $outside++ }
+            if ($into -lt 9950000 -and $into -gt 50000 -and $r -eq $was) { $stuck++ }
+            if ($into -ge 10000000 -and $r -ne $was) { $stillMoves++ }
+            if ($us -ge 20000000 -and $into -lt 40000 -and $r -ne $was) { $lateMoves++ }
+            $was = $r
+        }
+        Ok "the window stays inside $b, moves in every frame of a moving phase and never in a still one" (($outside + $stuck + $stillMoves + $lateMoves) -eq 0)
+    }
+    # The window itself, only on a CI runner: a developer's own monitors must never show it.
+    if ($env:GITHUB_ACTIONS) {
+        $on = [Vetro.Display]::All()[0]
+        $file = Join-Path ([IO.Path]::GetTempPath()) "vetro-hil-mover-$PID.jsonl"
+        $line = { param($us) '{"type":"host_frame","session":3,"frame_id":1,"keyframe":false,"capture_us":' + $us + ',"encode_start_us":1}' + "`n" }
+        function Start-Sleeper { [System.Diagnostics.Process]::Start('powershell', '-NoProfile -Command Start-Sleep 60') }   # stands for the engine
+        $child = Start-Sleeper
+        try {
+            [IO.File]::WriteAllText($file, (& $line 100) + '{"type":"host_fr')
+            $front = [Vetro.DeskMover]::GetForegroundWindow()
+            $m = New-Object Vetro.DeskMover $on, $child.Handle, $file, 3
+            Start-Sleep -Milliseconds 1500
+            [IO.File]::AppendAllText($file, 'ame","session":3,"capture_us":150}' + "`n" + (& $line 200) + (& $line 300))
+            $at = [Vetro.DeskMover]::Where($m.Window)
+            Start-Sleep -Milliseconds 300
+            $then = [Vetro.DeskMover]::Where($m.Window)
+            Ok "the window moves inside its monitor ($at, then $then, in $($on.Bounds)) $($m.Problem)" ($on.Bounds.Contains($at) -and $on.Bounds.Contains($then) -and $at -ne $then -and $at.Width -eq [int][math]::Floor($on.Bounds.Width / 2))
+            Ok 'it does not take the focus' ([Vetro.DeskMover]::GetForegroundWindow() -eq $front)
+            Start-Sleep -Seconds 3
+            Ok "it closes after its time ($($m.Moves) moves in $($m.Seconds) s, $($m.CpuPercent) % of one processor) $($m.Problem)" (-not $m.Running -and -not $m.Problem -and $m.Moves -gt 60 -and [Vetro.DeskMover]::Where($m.Window).IsEmpty)
+            Ok 'the phases start at the first frame after the first move' ($m.ReadStart() -and $m.Session -eq 3 -and $m.StartUs -eq 200)
+            $m = New-Object Vetro.DeskMover $on, $child.Handle, $file, 60
+            Start-Sleep -Seconds 1
+            Ok 'no frame after the first move: no start' ($m.Running -and -not $m.ReadStart())
+            $m.Stop()
+            Ok 'it closes when told' ([Vetro.DeskMover]::Where($m.Window).IsEmpty)
+            $m = New-Object Vetro.DeskMover $on, $child.Handle, $file, 60
+            Start-Sleep -Seconds 1
+            $child.Kill(); Start-Sleep -Seconds 1
+            Ok 'it closes when the engine exits' (-not $m.Running -and [Vetro.DeskMover]::Where($m.Window).IsEmpty)
+            $child = Start-Sleeper
+            $wrong = Monitor 'Root\MttVDD' $on.Bounds.X $on.Bounds.Y $on.Bounds.Width $on.Bounds.Height
+            $m = New-Object Vetro.DeskMover $wrong, $child.Handle, $file, 60
+            Start-Sleep -Seconds 1
+            Ok "it stops when the monitor under it is another one ($($m.Problem))" (-not $m.Running -and $m.Problem -and $m.Moves -eq 0)
+        } finally {
+            if (-not $child.HasExited) { $child.Kill() }
+            Remove-Item -Force $file -ErrorAction SilentlyContinue
+        }
+    }
+
     # The validity checks depend on idle-guard.ps1's policy and CPU averaging (#115).
     & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Repo 'tools\idle-guard.ps1') -SelfTest | Out-Null
     Ok 'idle-guard.ps1 -SelfTest passes (policy and CPU averaging)' ($LASTEXITCODE -eq 0)
@@ -408,6 +485,10 @@ function Invoke-SelfTest {
 if ($SelfTest) { Invoke-SelfTest; exit 0 }
 
 # ---- 1. Checks that need no build ---------------------------------------------------------
+if ($MoveWindow) {
+    if ($Pattern -cne 'desktop') { Stop-Run 2 '-MoveWindow serve solo con -Pattern desktop: aggiungilo, oppure togli -MoveWindow.' }
+    Import-Mover
+}
 if ($UpdateBaseline -and $Pattern -cne 'gpu-bars') { Stop-Run 2 'La base di confronto (-UpdateBaseline) si misura solo con -Pattern gpu-bars: togli uno dei due.' }
 if ($UpdateBaseline -and $Confirm) { Stop-Run 2 '-UpdateBaseline e -Confirm non vanno insieme: togli uno dei due.' }
 $commit = (& git rev-parse --short HEAD | Out-String).Trim()
@@ -602,10 +683,35 @@ if (-not $hit -or $hit -eq 'ENGINE EXITED') {
     $link = if ($Transport -eq 'usb') { 'il cavo sia collegato e il Tethering USB acceso' } else { 'PC e tablet siano sulla stessa rete (Wi-Fi Privata)' }
     Stop-Run 3 "Il tablet non si e' collegato entro 5 minuti. Controlla che $link e rilancia."
 }
+$mover = $motion = $null
+try {
+if ($MoveWindow) {
+    # The engine turns the monitor on and sets its mode after the tablet connects: let it settle.
+    $ended = Read-Engine 5 '(ended|EXITED)'
+    $on = [Vetro.Display]::Virtual([Vetro.Display]::All())
+    if ($ended -or -not $on) {
+        Stop-Engine
+        Stop-Run 3 'Non trovo il monitor virtuale come schermo a parte (modalita'' Estendi), quindi non apro nessuna finestra: guarda engine.log e scrivi a Claude.'
+    }
+    Say 'La finestra sul monitor virtuale si muove da sola: non serve toccare niente.'
+    $mover = New-Object Vetro.DeskMover $on, $engine.Handle, $tele, $Seconds
+}
 Say "Collegato. Misuro per $Seconds secondi."
 $ended = Read-Engine ($Seconds + $WarmupSec) '(ended|EXITED)'
 Stop-Engine
 if ($ended) { Stop-Run 3 'La sessione si e'' chiusa durante la misura: guarda engine.log e scrivi a Claude.' }
+} finally {
+    # Also on Ctrl+C or an error; the window goes with this process or the engine in any case.
+    if ($mover) { $mover.Stop() }
+}
+if ($mover) {
+    if ($mover.Problem) { Stop-Run 3 "La finestra che si muove da sola si e' fermata ($($mover.Problem)): rilancia; se si ripete, scrivi a Claude." }
+    if (-not $mover.ReadStart()) { Stop-Run 3 'La finestra si e'' mossa, ma il motore non ha mandato immagini: lo schermo del PC era spento o bloccato? Sbloccalo e rilancia.' }
+    $motion = [ordered]@{
+        session = $mover.Session; start_us = $mover.StartUs; seconds = $mover.Seconds
+        refresh_hz = $on.Hz; cpu_percent = $mover.CpuPercent
+    }
+}
 
 # Stop-Engine waited for the engine to exit; settle 5 s so its teardown (one reading of 57 % in
 # run 31) falls outside the 5 s mean that follows (#115).
@@ -615,6 +721,7 @@ $guardEnd = Join-Path $runDir 'guard-end.json'
 
 # ---- 7. Record, analyse and post ----------------------------------------------------------
 [ordered]@{
+    motion = $motion
     date = (Get-Date -Format 'yyyy-MM-dd HH:mm'); commit = $commit; transport = $Transport
     pattern = $Pattern; device = $model; setup = (Get-Setup)
 } | ConvertTo-Json -Depth 4 | Out-File -Encoding utf8 (Join-Path $runDir 'run.json')

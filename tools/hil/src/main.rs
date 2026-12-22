@@ -171,8 +171,9 @@ fn one_run(a: &Args) -> Result<u8, String> {
             confirm: confirm.as_deref(),
         },
     );
-    let scripted =
-        (r.info.pattern == "scripted").then(|| analyze::scripted(&r.telemetry, a.warmup_ms * 1000));
+    let motion = r.info.motion.as_ref();
+    let scripted = (r.info.pattern == "scripted" || motion.is_some())
+        .then(|| analyze::scripted(&r.telemetry, a.warmup_ms.saturating_mul(1000), motion));
     let info = Run {
         transport: r.transport,
         date: &r.info.date,
@@ -180,6 +181,7 @@ fn one_run(a: &Args) -> Result<u8, String> {
         device: &r.info.device,
         pattern: &r.info.pattern,
         setup: &r.info.setup,
+        motion,
     };
     let md = report::render(
         &info,

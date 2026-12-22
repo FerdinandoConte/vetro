@@ -6,7 +6,7 @@ use crate::analyze::{
     MOTION_START_US, Pct, QUIC_BUDGET_MS, QuicOverhead, SCRIPT_PHASE_US, SILENCE_US, SLOW_MS,
     Scripted, Transport, TransportBaseline, Verdict, budget_p50_ms, threshold,
 };
-use crate::parse::{Guard, Setup};
+use crate::parse::{Guard, Motion, Setup};
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
@@ -18,6 +18,7 @@ pub struct Run<'a> {
     pub device: &'a str,
     pub pattern: &'a str,
     pub setup: &'a Setup,
+    pub motion: Option<&'a Motion>,
 }
 
 /// Short free text from the command line, reduced to characters that cannot break the Markdown.
@@ -351,7 +352,11 @@ pub fn render(
         let secs = SCRIPT_PHASE_US / 1_000_000;
         let _ = writeln!(
             m,
-            "### Scripted pattern (moving {secs} s, still {secs} s, after warm-up)\n\n| Stage (ms) | moving n | moving p50 | moving p99 | still n | still p50 | still p99 |\n|---|---|---|---|---|---|---|"
+            "### {} (moving {secs} s, still {secs} s, after warm-up)\n\n| Stage (ms) | moving n | moving p50 | moving p99 | still n | still p50 | still p99 |\n|---|---|---|---|---|---|---|",
+            match run.motion {
+                Some(_) => "Automatic motion on the real desktop",
+                None => "Scripted pattern",
+            }
         );
         for ((name, mv), (_, st)) in s.moving.stages.iter().zip(&s.still.stages) {
             let _ = writeln!(
@@ -369,19 +374,28 @@ pub fn render(
         for (name, p) in [("Moving", &s.moving), ("Still", &s.still)] {
             let _ = writeln!(
                 m,
-                "- {name}: {:.0} s, keyframes {:.1}/min, bitrate changes {:.1}/min",
+                "- {name}: {:.0} s, {} frames ({:.1} fps), keyframes {:.1}/min, bitrate changes {:.1}/min",
                 p.seconds,
+                p.frames,
+                p.per_minute(p.frames) / 60.0,
                 p.per_minute(p.keyframes),
                 p.per_minute(p.bitrate_changes),
             );
         }
         let _ = writeln!(
             m,
-            "- Still→moving transitions {}, bitrate cuts within {} s after one {} (false overuse at motion start; frames up to {} ms later count, a replacement encoder's lag)\n\nA still phase sends no frames (as a still desktop), so its stages hold forced keyframes only and its bitrate changes are zero by construction: a decision taken while still shows on the next moving frame.\n",
+            "- Still→moving transitions {}, bitrate cuts within {} s after one {} (false overuse at motion start; frames up to {} ms later count, a replacement encoder's lag)\n\n{}\n",
             s.motion_starts,
             MOTION_START_US / 1_000_000,
             s.motion_start_cuts,
             ENCODER_SWAP_US / 1000,
+            match run.motion {
+                Some(m) => format!(
+                    "The motion was automatic: the harness moved a window of its own on the virtual monitor ({} Hz), nobody dragged one. Moving it took {:.2} % of one logical processor, without the work of the Windows desktop compositor. The window stands still in a still phase: the frames there are forced keyframes or something else that changed on that monitor (the taskbar clock, for example).",
+                    m.refresh_hz, m.cpu_percent
+                ),
+                None => "A still phase sends no frames (as a still desktop), so its stages hold forced keyframes only and its bitrate changes are zero by construction: a decision taken while still shows on the next moving frame.".into(),
+            },
         );
     }
 
@@ -631,6 +645,7 @@ mod tests {
             device: "SM-X906B",
             pattern: "gpu-bars",
             setup,
+            motion: None,
         }
     }
 
@@ -781,6 +796,7 @@ mod tests {
         let a = analysis();
         let phase = |seconds, keyframes| Phase {
             seconds,
+            frames: 3 * keyframes,
             stages: a.stages.clone(),
             keyframes,
             bitrate_changes: 6,
@@ -810,10 +826,32 @@ mod tests {
             "{md}"
         );
         assert!(
-            md.contains("- Moving: 30 s, keyframes 6.0/min, bitrate changes 12.0/min\n- Still: 20 s, keyframes 0.0/min, bitrate changes 18.0/min\n"),
+            md.contains("- Moving: 30 s, 9 frames (0.3 fps), keyframes 6.0/min, bitrate changes 12.0/min\n- Still: 20 s, 0 frames (0.0 fps), keyframes 0.0/min, bitrate changes 18.0/min\n"),
             "{md}"
         );
         assert!(md.contains("transitions 2, bitrate cuts within 1 s after one 1 "));
+        assert!(md.contains("### Scripted pattern (moving 10 s") && !md.contains("automatic"));
+        let motion = Motion {
+            session: 0,
+            start_us: 0,
+            seconds: 50.0,
+            refresh_hz: 120,
+            cpu_percent: 0.42,
+        };
+        let desktop = Run {
+            pattern: "desktop",
+            motion: Some(&motion),
+            ..run(&st)
+        };
+        let md = render(&desktop, &[], &a, Some(&s), &g, &q);
+        assert!(md.contains("### Automatic motion on the real desktop (moving 10 s, still 10 s"));
+        assert!(
+            md.contains("The motion was automatic")
+                && md.contains("(120 Hz)")
+                && md.contains("0.42 %"),
+            "{md}"
+        );
+        assert!(md.contains("- Still: 20 s, 0 frames (0.0 fps)") && !md.contains("Scripted"));
         let plain = render(&run(&st), &[], &a, None, &gate(Verdict::Noisy), &q);
         assert!(plain.contains("### Feedback silence") && !plain.contains("Scripted"));
     }

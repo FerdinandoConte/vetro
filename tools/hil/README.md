@@ -10,6 +10,7 @@ tracking issue. Rules: [ARCHITECTURE §11](../../ARCHITECTURE.md#11-telemetry-an
 - `run-hil.ps1`: the driver (build, install, wait for an idle PC, benches, engine session, post).
 - `vetro-hil` (this crate): reads the files and writes the summary. Unit- and property-tested,
   no device needed: `cargo test -p vetro-hil`.
+- `DeskMover.cs`: the window of `-MoveWindow`, compiled by the driver.
 
 ## How to run
 
@@ -25,7 +26,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\hil\run-hil.ps1 -Trans
 | `-Issue <n>` | Tracking issue to comment on (M1: 14). Required unless `-NoPost`. |
 | `-NoPost` | Write the summary locally only. |
 | `-Seconds <n>` | Measured time after the tablet connects (default 120, ADR-0018; the first 2 s are warm-up). |
-| `-Pattern gpu-bars\|scripted\|desktop` | Engine test pattern (default `gpu-bars`, always moving). `scripted`: moving 10 s, then still 10 s (no frames, as a still desktop), repeated from the session's first frame; adds the per-phase section. Use it with `-Seconds 120` (six motion starts). `desktop` (M1-9): no pattern, the engine creates the virtual monitor and streams its real desktop, so frames come only while something on it moves (play a video or drag a window there); never gated. |
+| `-Pattern gpu-bars\|scripted\|desktop` | Engine test pattern (default `gpu-bars`, always moving). `scripted`: moving 10 s, then still 10 s (no frames, as a still desktop), repeated from the session's first frame; adds the per-phase section. Use it with `-Seconds 120` (six motion starts). `desktop` (M1-9): no pattern, the engine creates the virtual monitor and streams its real desktop, so frames come only while something on it moves (add `-MoveWindow`, or play a video or drag a window there); never gated. |
+| `-MoveWindow` | With `-Pattern desktop` only: the harness moves a window of its own on the virtual monitor, moving 10 s, then still 10 s, and the summary splits the run by phase (see "Automatic motion"). |
 | `-WaitIdleMinutes <n>` | How long to wait for `bench_ok` before measuring anyway as NOISY (default 30). |
 | `-Bind <ip:port>` | Engine address. Wi-Fi: optional. USB: must be the tethering adapter's IPv4; left out, the driver finds it and uses port 47800. |
 | `-SkipBuild` | Use the binaries already in `target/`. |
@@ -138,6 +140,8 @@ the error is constant within a session and differs between sessions. The summary
   after the first second of a moving phase still count, because a replacement encoder's IDR
   (QSV/AMF/MF) comes about 200 ms after the decision. A scripted run is never gated and
   `-UpdateBaseline` refuses it: the baseline is gpu-bars only;
+- **automatic motion** (`-MoveWindow` only): the same per-phase table and lines, on the window's own
+  schedule, with the frames and the frame rate of each phase;
 - **ADR-0006 exit check**: `loopback_bench` (`crates/vetro-transport/examples`) runs QUIC and then
   raw UDP with the same fragments on the PC and, cross-compiled, on the tablet; the sum of the two
   p99 differences must be ≤ 1 ms. Each loopback pays send and receive on one device, so the sum
@@ -176,6 +180,33 @@ end check first waits for the engine to exit and settles 5 s, then takes the mea
 engine's teardown cannot mark a quiet run NOISY (#115). With no CPU reading at all the guard prints
 `cpu_load_pct` -1 and `bench_ok` false. The
 summary's commit gets `-dirty` only when a tracked file is changed; untracked files do not count.
+
+## Automatic motion (`-Pattern desktop -MoveWindow`, #103)
+
+Five seconds after the tablet connects, the driver opens one window on the virtual monitor and
+moves it for `-Seconds`: half the monitor's width and height, 600 and 400 pixels a second, bouncing
+between the edges.
+
+- **Which monitor:** the one whose adapter has the driver's hardware id (`Root\MttVDD`), as
+  `vetro-display` finds it. None, more than one, or one that copies another monitor (Duplicate): a
+  message, exit 3 and no window. Before every step the window checks that this monitor is still
+  under it, at the same place and size; if not, it closes and the run stops with exit 3. When
+  Windows itself moves windows (a monitor that goes away), this one stays where it is. If the
+  layout changes while it is open, it can show for one step (under 10 ms) at its old coordinates.
+- **What it never does:** take the focus, show a taskbar button, touch another window, send input,
+  change a display setting. It is above the other windows of the virtual monitor, so a maximised
+  program there does not hide it.
+- **When it goes away:** after `-Seconds`, when the engine exits, on Ctrl+C or an error, and with
+  the driver's process if that is killed (it is a thread of it).
+- **Pace:** a high-resolution waitable timer, at 1.25 steps per refresh: the timer and the monitor
+  do not run in step, and one step per refresh would leave some refreshes with nothing new. The
+  summary gives the CPU cost of the thread; the work of the desktop window manager is not in it.
+- **Phases:** they start at the first frame the engine wrote after the first move. The window stops
+  40 ms before the end of a moving phase and starts 40 ms late (the first one on time), so none of
+  its frames counts as still; the frame rate while moving reads up to 0.8 % low for it. Frames in a
+  still phase are forced keyframes or something else that changed there, such as the taskbar clock.
+- **The PC's screen must be on and unlocked:** Windows composes no desktop otherwise. No frame after
+  the first move stops the run with exit 3.
 
 ## Files
 

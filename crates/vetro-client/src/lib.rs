@@ -28,6 +28,8 @@ mod decoder;
 pub mod discovery;
 mod feedback;
 pub mod input;
+#[cfg(test)]
+mod invariants;
 pub mod overlay;
 #[cfg(test)]
 mod regressions;

@@ -4230,6 +4230,7 @@ dependencies = [
 name = "vetro-display"
 version = "0.0.0"
 dependencies = [
+ "proptest",
  "windows",
 ]
 

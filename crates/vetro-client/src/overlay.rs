@@ -80,6 +80,39 @@ pub fn shape_ints(s: &CursorShape) -> Vec<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        /// #127: only a position that says so hides the pointer, never a shape or the secure
+        /// desktop, whatever the order.
+        #[test]
+        fn the_pointer_is_visible_exactly_when_the_last_position_said_so(
+            ops in prop::collection::vec((0..3u8, any::<i16>(), any::<i16>(), any::<bool>()), 0..64)
+        ) {
+            let o = Overlay::default();
+            let mut want = 0;
+            for (op, x, y, on) in ops {
+                match op {
+                    0 => {
+                        o.set_position(x.into(), y.into(), on);
+                        want = u64::from(x as u16)
+                            | u64::from(y as u16) << 16
+                            | u64::from(on) << 32
+                            | 1 << 33;
+                    }
+                    1 => o.set_shape(CursorShape {
+                        width: 1,
+                        height: 1,
+                        hotspot_x: 0,
+                        hotspot_y: 0,
+                        rgba: vec![0; 4],
+                    }),
+                    _ => o.set_secure(on),
+                }
+                prop_assert_eq!(o.word() & 0x3_ffff_ffff, want);
+            }
+        }
+    }
 
     #[test]
     fn the_word_carries_position_flags_and_generation() {

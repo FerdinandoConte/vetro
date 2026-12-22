@@ -212,6 +212,25 @@ fn overlap(a: &DISPLAYCONFIG_SOURCE_MODE, b: &DISPLAYCONFIG_SOURCE_MODE) -> bool
         || apart(b.position.y, b.height, a.position.y))
 }
 
+/// Whether they share a part of an edge; a corner is not enough.
+fn touch(a: &DISPLAYCONFIG_SOURCE_MODE, b: &DISPLAYCONFIG_SOURCE_MODE) -> bool {
+    let end = |p: i32, len: u32| i64::from(p) + i64::from(len);
+    let meet = |p, len, q, q_len| end(p, len) == i64::from(q) || end(q, q_len) == i64::from(p);
+    let beside = |p, len, q, q_len| end(p, len) > i64::from(q) && end(q, q_len) > i64::from(p);
+    let (p, q) = (a.position, b.position);
+    (meet(p.x, a.width, q.x, b.width) && beside(p.y, a.height, q.y, b.height))
+        || (meet(p.y, a.height, q.y, b.height) && beside(p.x, a.width, q.x, b.width))
+}
+
+/// Whether the monitors form one group without a gap, as Windows wants them.
+fn connected(mut rest: Vec<DISPLAYCONFIG_SOURCE_MODE>) -> bool {
+    let mut group: Vec<_> = rest.pop().into_iter().collect();
+    while let Some(i) = rest.iter().position(|s| group.iter().any(|g| touch(g, s))) {
+        group.push(rest.swap_remove(i));
+    }
+    rest.is_empty()
+}
+
 impl Layout {
     /// Reads the active layout (changes nothing).
     pub fn active() -> Result<Self, Error> {
@@ -350,6 +369,38 @@ impl Layout {
             .collect();
         monitors.sort_unstable();
         monitors.join(" ")
+    }
+
+    /// [`Snapshot::places`].
+    fn places(&self, is_vdd: impl Fn(&DISPLAYCONFIG_PATH_INFO) -> bool) -> Vec<(u32, i32, i32)> {
+        let others = self.paths.iter().filter(|p| !is_vdd(p));
+        let mut places: Vec<_> = others
+            .filter_map(|p| self.source(p).map(|s| (p.targetInfo.id, s.position)))
+            .map(|(id, at)| (id, at.x, at.y))
+            .collect();
+        places.sort_unstable();
+        places
+    }
+
+    /// This layout with its monitors moved to `places`. `None` when they are there already, when
+    /// `places` is of other monitors, or when they would overlap or leave a gap (a size can have
+    /// changed since, or the virtual monitor was between them).
+    fn moved_to(&self, places: &[(u32, i32, i32)]) -> Option<Self> {
+        let now = self.places(|_| false);
+        if now == places || !now.iter().map(|p| p.0).eq(places.iter().map(|p| p.0)) {
+            return None;
+        }
+        let mut out = self.clone();
+        for p in &self.paths {
+            let &(_, x, y) = places.iter().find(|at| at.0 == p.targetInfo.id)?;
+            let m = out.modes.get_mut(source_idx(p) as usize)?;
+            let mut s = as_source(m)?;
+            s.position = POINTL { x, y };
+            m.Anonymous = DISPLAYCONFIG_MODE_INFO_0 { sourceMode: s };
+        }
+        let all: Vec<_> = out.modes.iter().filter_map(as_source).collect();
+        let clash = (1..all.len()).any(|i| all[..i].iter().any(|s| overlap(s, &all[i])));
+        (!clash && connected(all)).then_some(out)
     }
 
     /// The same monitors in the same modes and places.
@@ -761,6 +812,24 @@ fn take_off(
     result
 }
 
+/// [`take_off`], then the owner's monitors back where they were `before`: Windows places them when
+/// the virtual one comes and when it goes, and may choose other places (#162).
+fn take_off_and_place(
+    d: &mut impl Desktop,
+    active: &Layout,
+    before: &Snapshot,
+    is_vdd: impl Fn(&DISPLAYCONFIG_PATH_INFO) -> bool,
+) -> Result<(), Error> {
+    take_off(d, active, is_vdd)?;
+    // The virtual monitor is off, which is what counts: a place that is refused is only logged.
+    if let Some(l) = d.active().ok().and_then(|now| now.moved_to(&before.places))
+        && let Err(e) = d.apply(&l)
+    {
+        eprintln!("vetro-display: the other monitors did not go back to their places: {e}");
+    }
+    Ok(())
+}
+
 /// What [`put_back`] and `remove` do to the desktop, so that a test can refuse each step.
 trait Desktop {
     fn active(&mut self) -> Result<Layout, Error>;
@@ -875,7 +944,7 @@ fn remove_on(
     }
     let others = active.other_targets(&is_vdd);
     match (&before.exact, before.preset) {
-        (_, Preset::PanelOnly) => take_off(d, &active, is_vdd),
+        (_, Preset::PanelOnly) => take_off_and_place(d, &active, before, is_vdd),
         (Some(found), _) if found.other_targets(&is_vdd) == others => {
             if !put_back_on(d, found, is_vdd)? {
                 eprintln!("vetro-display: the earlier layout came back only in part");
@@ -896,7 +965,7 @@ fn remove_on(
             // Nobody sees the copy: off is the next best, better than a desktop nobody sees.
             let now = d.active()?;
             match now.find(&is_vdd) {
-                Some(_) => take_off(d, &now, is_vdd),
+                Some(_) => take_off_and_place(d, &now, before, is_vdd),
                 None => Ok(()),
             }
         }
@@ -943,6 +1012,7 @@ impl VirtualDisplay for Vdd {
             preset: now.preset(),
             layout: now.text(),
             only: now.has_vdd() && now.other_targets(is_vdd).is_empty(),
+            places: now.places(is_vdd),
             exact: Some(now),
         })
     }
@@ -1349,6 +1419,81 @@ mod tests {
         assert_eq!((d.requests.len(), &d.notes[..]), (1, &[None][..]));
     }
 
+    /// #162: the virtual monitor duplicated the panel, and extending the desktop onto it moved the
+    /// external monitor. The next engine knows only what the marker keeps.
+    #[test]
+    fn after_a_kill_a_moved_external_monitor_goes_back_to_its_place() {
+        let found = layout(&[PANEL, EXTERNAL, (VDD, 0, 0, 0, 1920, 1080)]);
+        let moved = (2, 1, 1920, 0, 1920, 1080);
+        // As `attach` does, with the layout Windows makes for its Extend preset.
+        let windows = layout(&[PANEL, moved, (VDD, 4, 3840, 0, 800, 600)]);
+        let others = found.others_once(&windows, vdd);
+        let on = others.with(windows.paths[2], None, M60).unwrap();
+        assert_eq!(monitors(&on)[..2], [PANEL, moved], "moved by Vetro");
+        for before in [Preset::PanelOnly, Preset::Duplicate] {
+            for refused in 0..3 {
+                let mut d = fake(&on);
+                d.refuse_off = refused;
+                let mut before = Snapshot::new(before, "");
+                before.places = found.places(vdd);
+                remove_on(&mut d, &before, vdd).unwrap();
+                assert_eq!(monitors(&d.now), [PANEL, EXTERNAL], "{refused} refused");
+            }
+        }
+        // A place that Windows refuses does not keep the virtual monitor on.
+        let mut d = fake(&on);
+        d.refuse_apply = true;
+        let mut before = Snapshot::new(Preset::PanelOnly, "");
+        before.places = found.places(vdd);
+        assert_eq!(remove_on(&mut d, &before, vdd), Ok(()));
+        assert_eq!(monitors(&d.now), [PANEL, moved]);
+    }
+
+    #[test]
+    fn places_of_another_set_of_monitors_or_that_overlap_are_not_used() {
+        let now = layout(&[PANEL, (2, 1, 1920, 0, 1920, 1080)]);
+        let there = [(1, 0, 0), (2, -1920, -900)];
+        assert_eq!(
+            monitors(&now.moved_to(&there).unwrap()),
+            [PANEL, EXTERNAL],
+            "same monitors"
+        );
+        for (places, why) in [
+            (&[][..], "nothing known"),
+            (&[(1, 0, 0)], "one was plugged in"),
+            (&[(1, 0, 0), (2, -1920, -900), (3, 1920, 0)], "one is gone"),
+            (&[(1, 0, 0), (3, -1920, -900)], "another one"),
+            (&[(1, 0, 0), (2, 1919, 0)], "they would overlap"),
+            (&[(1, 0, 0), (2, 1920, 0)], "already there"),
+        ] {
+            assert!(now.moved_to(places).is_none(), "{why}");
+        }
+        // Two graphics cards can number their monitors alike: no telling which is which.
+        let twins = layout(&[PANEL, (1, 1, 1920, 0, 1920, 1080)]);
+        assert!(twins.moved_to(&[(1, -1920, 0), (1, 0, 0)]).is_none());
+    }
+
+    #[test]
+    fn places_that_would_leave_a_gap_are_not_used() {
+        let hd = |id, x, y| (id, id, x, y, 1920, 1080);
+        // Dragged to the far side of the virtual monitor, 2960 pixels wide, which is now off.
+        let now = layout(&[hd(1, 0, 0), hd(2, 1920, 0)]);
+        assert!(now.moved_to(&[(1, 0, 0), (2, 4880, 0)]).is_none());
+        assert!(
+            now.moved_to(&[(1, 0, 0), (2, 1920, 1080)]).is_none(),
+            "a corner"
+        );
+        // The panel had 1920 pixels when the other one was put beside it.
+        let shrunk = layout(&[(1, 1, 0, 0, 1280, 720), hd(2, -1920, 0)]);
+        assert!(shrunk.moved_to(&[(1, 0, 0), (2, 1920, 0)]).is_none());
+        // The last of a chain need not touch the panel, but a second group must not exist.
+        let four = layout(&[hd(1, 0, 0), hd(2, 1920, 0), hd(3, 0, 1080), hd(4, 0, 2160)]);
+        let chain = [(1, 0, 0), (2, 1920, 0), (3, 3840, 0), (4, 3840, 1080)];
+        assert_eq!(four.moved_to(&chain).unwrap().places(vdd), chain);
+        let pairs = [(1, 0, 0), (2, 1920, 0), (3, 4880, 0), (4, 6800, 0)];
+        assert!(four.moved_to(&pairs).is_none());
+    }
+
     #[test]
     fn removing_goes_back_to_how_the_monitor_was() {
         let dup = layout(&[PANEL, (VDD, 0, 0, 0, 1920, 1080)]);
@@ -1357,6 +1502,7 @@ mod tests {
             preset: l.preset_with(vdd),
             layout: l.text(),
             only: false,
+            places: l.places(vdd),
             exact: Some(l.clone()),
         };
         let remove = |d: &mut Fake, before: &Snapshot| remove_on(d, before, vdd);

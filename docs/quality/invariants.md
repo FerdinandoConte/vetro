@@ -87,6 +87,8 @@ Note on IPC-1: the RID is parsed with `u32::parse`, which also takes `+8192` or 
 | D-2 | Taking it off gives back exactly the owner's layout (ADR-0021 round trip). | `vdd.rs:411` | same test | tested (512) |
 | D-3 | Removing any monitor keeps a monitor at the origin (Windows always has a primary) and moves the others only by one translation. | `vdd.rs:411`, `:508` | `d3_removing_any_monitor_keeps_a_primary_and_the_arrangement` | tested (512) |
 | D-4 | The marker file round-trips, and any bytes are read without a panic. | `marker.rs:63` | existing `any_marker_round_trips`, `any_bytes_are_read_without_a_panic` | tested |
+| D-5 | Once the virtual monitor is off, the owner's monitors are where they were before Vetro, if they are the same monitors and would neither overlap nor leave a gap; after a kill, only if the desktop is still the layout the marker notes (#162). | `vdd.rs` `moved_to`, `take_off_and_place`; `vetro-engine/src/display.rs` `adopt` | `d5_places_bring_back_any_arrangement`; `places_that_would_leave_a_gap_are_not_used`, `after_a_kill_a_moved_external_monitor_goes_back_to_its_place`, `after_a_kill_the_owners_monitors_go_back_to_where_they_were_before_vetro` | tested (512 pairs of arrangements; what Windows does is a test double) |
+| D-6 | A monitor that the owner moves during a session is where the owner put it once the virtual one is back, at a normal stop and after a kill, also if the tablet reconnected in between (ADR-0024). | `vetro-engine/src/display.rs` `keep_moves` | `a_monitor_the_owner_moved_stays_there_at_a_normal_stop`, `a_monitor_the_owner_moved_stays_there_after_a_kill`, `places_around_a_primary_virtual_monitor_are_not_kept`, `a_closed_lid_is_not_a_move` | tested (examples: the three earlier states, both ends; test double) |
 
 ## Encoder (`crates/vetro-encode`)
 
@@ -106,7 +108,7 @@ Note on IPC-1: the RID is parsed with `u32::parse`, which also takes `+8192` or 
 
 ## Counts
 
-50 invariants: 19 proved (7 of them by Kani, 12 by an exhaustive check on their domain), 28 tested by property or example tests, 3 counterexamples, all fixed (#80 in PR #82; #136 and #137 in the PR that added this file), 0 not checked.
+52 invariants: 19 proved (7 of them by Kani, 12 by an exhaustive check on their domain), 30 tested by property or example tests, 3 counterexamples, all fixed (#80 in PR #82; #136 and #137 in the PR that added this file), 0 not checked.
 
 ## Kani
 

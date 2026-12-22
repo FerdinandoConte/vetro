@@ -176,6 +176,13 @@ mod tests {
 
     struct Fake(Arc<Mutex<Vec<Vec<Touch>>>>);
 
+    impl Drop for Fake {
+        /// Slow, so dropping [`Input`] without waiting for its thread shows.
+        fn drop(&mut self) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
     impl Injector for Fake {
         fn monitor_rect(&mut self, _: &str) -> Option<vetro_input::Rect> {
             Some(Rect {
@@ -273,6 +280,7 @@ mod tests {
         tokio::task::spawn_blocking(move || drop(input))
             .await
             .unwrap();
+        assert_eq!(Arc::strong_count(&log), 1, "the injector is gone too");
         assert_eq!(
             log.lock().unwrap().len(),
             n,

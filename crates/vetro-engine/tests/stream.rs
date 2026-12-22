@@ -2,10 +2,13 @@
 //! `Capabilities` → `Configure`, clock sync, keyframe request, frames through the Reassembler,
 //! telemetry JSONL, session replacement and ending, and clean shutdown.
 
+mod common;
+
+use common::{field, scratch, unhex};
 use std::collections::HashMap;
 use std::io::BufRead;
 use std::net::{SocketAddr, UdpSocket};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
@@ -20,7 +23,7 @@ use vetro_protocol::datagram::{Datagram, FrameFlags, FrameInfo, decode_datagram}
 use vetro_protocol::messages::{
     Bye, ByeReason, Capabilities, ClientFrameTimes, ClockSample, ClockSyncRequest, CodecSupport,
     Configure, ControlMessage, Display, InputMessage, KeyframeRequest, LinkFeedback, PairToken,
-    Profile, TelemetryMessage,
+    Profile, TelemetryDrops, TelemetryMessage,
 };
 use vetro_protocol::{PushOutcome, Reassembler, ReassemblerConfig};
 use vetro_transport::{Client, ClientSession, Error, Fingerprint, Identity};
@@ -30,13 +33,6 @@ const FRAMES: usize = 30;
 const WAIT: Duration = Duration::from_secs(10);
 /// A session's first keyframe must reach the client within this many complete frames.
 const KEYFRAME_WINDOW: usize = 10;
-
-fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("vetro-engine-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
 
 fn new_client() -> Client {
     Client::bind(
@@ -123,6 +119,8 @@ async fn start_stream(c: &mut ClientSession) {
         rtt_us: 7,
     });
     c.telemetry_tx.send(&sample).await.unwrap();
+    let drops = TelemetryMessage::Drops(TelemetryDrops { dropped: 8 });
+    c.telemetry_tx.send(&drops).await.unwrap();
 }
 
 /// Receives `FRAMES` complete frames, checking every byte; asks for a keyframe halfway and
@@ -186,19 +184,6 @@ async fn close_code(c: &ClientSession) -> u64 {
         }
         e => panic!("unexpected end: {e}"),
     }
-}
-
-fn field(line: &str, name: &str) -> u64 {
-    let key = format!("\"{name}\":");
-    let start = line
-        .find(&key)
-        .unwrap_or_else(|| panic!("{name} in {line}"))
-        + key.len();
-    let digits: String = line[start..]
-        .chars()
-        .take_while(char::is_ascii_digit)
-        .collect();
-    digits.parse().unwrap()
 }
 
 /// The host frame records, after checking that every line is a whole record (host frames, what
@@ -338,6 +323,7 @@ async fn in_process_engine_streams_and_shuts_down_cleanly() {
         r#"{"type":"link_feedback","session":0,"#,
         r#"{"type":"client_frame","session":0,"frame_id":0,"received_us":1,"decode_in_us":2,"decode_out_us":3,"rendered_us":4,"fec_recovered":0}"#,
         r#"{"type":"clock_sample","session":0,"client_us":5,"offset_us":-6,"rtt_us":7}"#,
+        r#"{"type":"client_telemetry_drops","session":0,"dropped":8}"#,
     ] {
         assert!(text.contains(l), "{l} is logged");
     }
@@ -535,11 +521,6 @@ async fn a_lost_network_brings_the_session_back_by_itself() {
         .collect();
     assert_eq!(sessions, [0, 1, 2].into());
     std::fs::remove_dir_all(&dir).unwrap();
-}
-
-fn unhex<const N: usize>(s: &str) -> [u8; N] {
-    assert_eq!(s.len(), 2 * N, "{s}");
-    std::array::from_fn(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap())
 }
 
 /// Kills the child even when an assertion fails.

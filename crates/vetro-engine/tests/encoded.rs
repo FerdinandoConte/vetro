@@ -9,7 +9,10 @@
 //! `cargo test --release -p vetro-engine --test encoded -- --ignored --nocapture`.
 #![cfg(windows)]
 
-use std::path::{Path, PathBuf};
+mod common;
+
+use common::{field, scratch};
+use std::path::Path;
 use std::time::{Duration, Instant};
 use vetro_engine::{Config, Engine, TestPattern};
 use vetro_protocol::datagram::{Datagram, FrameFlags, decode_datagram};
@@ -40,13 +43,6 @@ fn have_encoder() -> bool {
             false
         }
     }
-}
-
-fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("vetro-enc-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
 }
 
 struct Running {
@@ -187,16 +183,6 @@ fn nal_types(au: &[u8]) -> Vec<u8> {
         .filter(|w| w[..3] == [0, 0, 1])
         .map(|w| (w[3] >> 1) & 0x3f)
         .collect()
-}
-
-fn field(line: &str, name: &str) -> u64 {
-    let key = format!("\"{name}\":");
-    let start = line.find(&key).unwrap() + key.len();
-    let digits: String = line[start..]
-        .chars()
-        .take_while(char::is_ascii_digit)
-        .collect();
-    digits.parse().unwrap()
 }
 
 /// Rate control holds while a stream sends under half its target (app-limited). The 720p bars

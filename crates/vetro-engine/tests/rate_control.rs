@@ -3,6 +3,9 @@
 //! drives the host's rate control, and the bitrate follows a capacity drop and its recovery
 //! (ARCHITECTURE section 7).
 
+mod common;
+
+use common::{field, scratch};
 use std::collections::VecDeque;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
@@ -168,21 +171,9 @@ fn recovered(end: u32, settled_max: u32) -> bool {
     end > DROP_KBPS && end >= 2 * settled_max
 }
 
-fn field(line: &str, name: &str) -> u64 {
-    let key = format!("\"{name}\":");
-    let start = line.find(&key).unwrap() + key.len();
-    let digits: String = line[start..]
-        .chars()
-        .take_while(char::is_ascii_digit)
-        .collect();
-    digits.parse().unwrap()
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn bitrate_follows_a_capacity_drop_and_recovery() {
-    let dir = std::env::temp_dir().join(format!("vetro-engine-rate-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = scratch("rate");
     let tele = dir.join("t.jsonl");
     let cfg = Config {
         bind: "127.0.0.1:0".parse().unwrap(),

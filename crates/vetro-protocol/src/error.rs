@@ -62,3 +62,27 @@ impl fmt::Display for EncodeError {
 }
 
 impl std::error::Error for EncodeError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::discovery::AdvertError;
+    use crate::version::{Version, VersionMismatch};
+
+    /// The logs and the tray show these texts: each names the field or the numbers at fault.
+    #[test]
+    fn errors_say_what_was_wrong() {
+        let (local, remote) = (
+            Version { major: 1, minor: 0 },
+            Version { major: 2, minor: 0 },
+        );
+        for (text, says) in [
+            (DecodeError::Invalid("mode.size").to_string(), "mode.size"),
+            (EncodeError::TooLong { len: 9, max: 8 }.to_string(), "9"),
+            (AdvertError::Missing("fp").to_string(), "fp"),
+            (VersionMismatch { local, remote }.to_string(), "2"),
+        ] {
+            assert!(text.contains(says), "{text:?} does not say {says:?}");
+        }
+    }
+}

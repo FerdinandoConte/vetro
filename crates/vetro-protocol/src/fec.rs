@@ -17,11 +17,11 @@ use reed_solomon_simd::engine::{
 use reed_solomon_simd::rate::{DefaultRateDecoder, RateDecoder};
 
 /// Up to this many missing shards are summed straight from the received ones; above it, encoding what
-/// arrived and solving for the missing ones is faster (measured, PR for #131).
+/// arrived and solving for the missing ones is faster (measured, #131).
 const DIRECT_MAX_MISSING: usize = 2;
 
 /// Solving costs `missing²` shard operations and the transform a few per position, so the first is
-/// used up to this ratio of the two (measured, same PR).
+/// used up to this ratio of the two (measured, #131).
 const SYNDROME_MAX_PER_POSITION: usize = 5;
 
 /// Positions one frame can use: 256 (parity, rounded up) + `MAX_FRAGMENTS`, to a power of two.

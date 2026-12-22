@@ -274,6 +274,53 @@ mod tests {
     }
 
     #[test]
+    fn stalls_that_only_quic_has_withhold_the_pass() {
+        let with = |quic: usize, udp: usize| {
+            let mut d = vec![0.5; 26 - quic - udp];
+            d.extend(vec![30.0; quic]);
+            d.extend(vec![-30.0; udp]);
+            compare(&pairs(&d), 100).check
+        };
+        assert_ne!(with(7, 0), Check::Pass);
+        assert_ne!(with(5, 0), Check::Pass, "1 chance in 32");
+        // Stalls that hit both alike are the link's, and four pairs can be chance (1 in 16).
+        assert_eq!(with(7, 7), Check::Pass);
+        assert_eq!(with(4, 0), Check::Pass);
+    }
+
+    #[test]
+    fn a_connection_that_dies_never_passes() {
+        let text = output(10);
+        // Both receivers stop with the QUIC connection, so nothing arrives from some pair on.
+        let until = |pairs: usize, text: &str| -> String {
+            text.lines()
+                .filter(|l| match serde_json::from_str(l) {
+                    Ok(Line::ProbeFrame(f)) => f.id < pairs * 100,
+                    _ => true,
+                })
+                .map(|l| format!("{l}\n"))
+                .collect()
+        };
+        assert_eq!(read(&text).check, Check::Pass);
+        assert_eq!(read(&until(8, &text)).check, Check::Incomplete);
+        assert_eq!(read(&until(9, &text)).check, Check::Incomplete);
+        // Every pair has frames, but some could not be sent.
+        let errors = text.replace("\"send_errors\":0", "\"send_errors\":3");
+        assert_eq!(read(&errors).check, Check::Incomplete);
+    }
+
+    #[test]
+    fn one_episode_that_loses_frames_neither_decides_nor_blocks() {
+        for (d, check) in [(0.5, Check::Pass), (2.0, Check::Over)] {
+            for lossy in [0, 1] {
+                let mut v = pairs(&[d; 26]);
+                v[9][lossy].truncate(100 - 63);
+                assert_eq!(compare(&v, 100).check, check, "{d} {lossy}");
+            }
+        }
+    }
+
+    #[test]
     fn a_constant_cost_is_seen() {
         // Every QUIC frame 2 ms later: the spread over each block's fastest frame would hide it.
         let v: Vec<_> = (0..8).map(|_| [block(7.0, 8.0), block(5.0, 8.0)]).collect();

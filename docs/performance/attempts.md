@@ -6,8 +6,8 @@ Machine: Galaxy Book2 Pro 360 (i7-1260P, Iris Xe), on AC, 2026-12-22 05:57–07:
 
 | Attempt | Stage alone, before → after | Verdict |
 |---|---|---|
-| Rebuild lost fragments over the frame's own positions | 100 KB frame, 5 % loss: 201 → 21 µs | **kept**, PR #151 |
-| Keep-awake thread during QSV encode | encode p99 20.4 → 9.1 ms, p50 unchanged, +3.9 W | **proposed**, PR #150, off by default; HIL pending |
+| Rebuild lost fragments over the frame's own positions | 100 KB frame, 5 % loss: 198 → 22 µs | **kept**, PR #151 |
+| Keep-awake thread during QSV encode | encode p99 20.4 → 9.1 ms, p50 unchanged, +3.9 W; confirmed in HIL | **kept, off by default**, PR #150 |
 | Streamed FEC encoder | 100 KB: 19.4 → 17.9 µs; 1 MB: 262 → 280 µs | dropped |
 | GFNI instructions for FEC encode | 100 KB: 19.4 → 9.9 µs | dropped |
 | Another code (GF(2⁸)) for FEC | 100 KB, 8 missing: 20 → 27 µs | dropped |
@@ -34,16 +34,18 @@ Machine: Galaxy Book2 Pro 360 (i7-1260P, Iris Xe), on AC, 2026-12-22 05:57–07:
 
 The three methods are `vetro_protocol::fec`. The syndrome method is used up to `missing² ≤ 6 × positions` (rounded up to a power of two): that picks the faster method in all ten cases measured near the limit.
 
-In the reassembler (`fec_bench`, main against the branch, 12 runs each in A B B A order, 06:43–06:46, CPU 0–40 %, `bench_ok: true` in 22 of the 24 runs), time per frame in µs:
+In the reassembler (`fec_bench`, main against the branch, 12 runs each in A B B A order, 07:38–07:41, CPU 0–29 %, `bench_ok: true` in 21 of the 24 runs), time per frame in µs:
 
 | Frame | Parity | Loss | Before | After | |
 |---|---|---|---|---|---|
-| 100 KB | 10 % | 5 % | 201.1 (195.8–223.4) | 20.6 (19.6–22.8) | 9.8× |
-| 100 KB | 25 % | 16.7 % | 204.1 (196.7–239.6) | 39.5 (37.2–42.7) | 5.2× |
-| 1 MB | 10 % | 5 % | 957.2 (887.2–1151.8) | 491.9 (469.5–538.0) | 1.9× |
-| 1 MB | 25 % | 16.7 % | 1642.2 (1560.9–1751.1) | 1458.2 (1397.5–1612.1) | 1.1× |
+| 100 KB | 10 % | 5 % | 198.2 (187.7–220.8) | 22.2 (19.3–37.2) | 8.9× |
+| 100 KB | 25 % | 16.7 % | 201.3 (194.2–223.6) | 41.4 (36.3–52.1) | 4.9× |
+| 1 MB | 10 % | 5 % | 1004.5 (880.6–1124.5) | 506.2 (481.2–579.2) | 2.0× |
+| 1 MB | 25 % | 16.7 % | 1660.5 (1512.5–1829.0) | 1489.1 (1395.5–1743.8) | 1.1×; the ranges overlap |
 
-Without loss nothing changes beyond the spread. `fec_bench` also prints a shorter `warm_up_fec` (5.0 → 0.5 ms); that is not a gain, because creating the reassembler, which the bench does before that timer starts, now builds the same tables. These runs had the method limit at `3 ×`; the four shapes pick the same method at `6 ×`.
+Without loss nothing changes beyond the spread. `fec_bench` also prints a shorter `warm_up_fec` (5.0 → 0.5 ms); that is not a gain, because creating the reassembler, which the bench does before that timer starts, now builds the same tables.
+
+With cold caches (`fec_attempts cold`, 07:41, CPU 5 % at the start, 7 repetitions) the gain is smaller but holds: 85+9 with 1 missing 266.7 → 27.3 µs and with 5 missing 245.0 → 40.7; 849+85 with 42 missing 1182.5 → 495.4.
 
 ## 2. FEC encode
 
@@ -124,7 +126,8 @@ The review of PR #150 found that EcoQoS does not lower the scheduling priority a
 
 The 4 clean rounds give 20.5 (18.8–21.7) and 9.1 ms (8.1–9.7).
 
-- **Proposed:** `vetro_encode::awake`, PR #150, **off by default**. In this bench encode p99 is 2.2× lower and p50 is unchanged. HIL has not confirmed it yet, and only one processor was measured.
+- **Kept, off by default:** `vetro_encode::awake`, PR #150. In this bench encode p99 is 2.2× lower and p50 is unchanged. Only one processor was measured.
+- **HIL** ([6 valid Wi-Fi runs](https://github.com/FerdinandoConte/vetro/pull/150#issuecomment-7940015404), 3 off and 3 on): encode p99 19.8–20.2 → 9.3–9.7 ms, encode p50 0.2–0.3 ms *worse*, total p95 28.1–32.3 → 23.8–24.3 ms, frames lost per run 35–39 → 9–16, 118 → 120 fps. **Raw total p99 does not improve** (35.2–49.8 against 37.1–48.8 ms), because stretches of slow Wi-Fi (#154) set it; without them it is 32.8–33.8 → 22.4–23.3 ms.
 - **Cost:** 3.9 W of package power while frames flow, about one of the 16 logical processors. It is off on battery and on a still screen. Heat and fan over a long session are not measured.
 - **Not built:** polling for the bitstream on the encode thread. FFmpeg waits for QSV inside `avcodec_send_frame`, so that needs a patched FFmpeg. `tpause` drew less in its single turn, but it is x86-only assembly and needs a repeat first.
 
@@ -139,13 +142,14 @@ No variant or counter explains why the thread works. What was ruled out, and wha
 
 ## What the kept changes add up to
 
-- **End to end, p50: nothing measurable.** The FEC change acts only on frames that lost a fragment, and the HIL runs linked in [`floors.md`](floors.md) lost none. The keep-awake thread does not move the encode p50.
-- **End to end, p99: not measured.** The encoder alone goes from 20.4 to 9.1 ms. Encode is the largest part of the gap between total p50 and p99, so total p99 should fall, but only the HIL A/B of PR #150 can say by how much, and only with the switch on.
-- **The largest per-stage factor is about 10×** at a normal frame size (9.8× in the reassembler), about 75× in the decoder alone for the smallest case in section 1, one missing shard of a 26+2 frame. Not 100×.
+- **End to end, p50: no gain.** The FEC change acts only on frames that lost a fragment, and the HIL runs linked in [`floors.md`](floors.md) report 0.0 ‰ loss before FEC. The keep-awake thread does not improve the p50.
+- **End to end, high percentiles, only with the keep-awake switch on:** total p95 falls by 4 to 8 ms. Raw total p99 does not improve on Wi-Fi until #154 is solved; without the slow stretches it is about 1.4× lower (33 → 23 ms).
+- **The largest per-stage factor is about 9×** at a normal frame size (8.9× in the reassembler), about 75× in the decoder alone for the smallest case in section 1, one missing shard of a 26+2 frame. Not 100×.
 - **100× end to end cannot be reached with software.** Total p50 is 18.0 ms on USB, so 100× is 0.18 ms. The two hardware codecs alone take about 7 and 8 ms per frame. Send, client queue and present together are 0.12–0.20 ms, 0.7–1.1 % of it. Transport is another 2.5–2.7 ms; how much of that is software is not measured, but even all of it would leave the total above 15 ms ([`floors.md`](floors.md)). 100× would need an encoder and a decoder about 100× faster, a link with almost no queueing, and more than 120 Hz, since one frame lasts 8.33 ms.
 
 ## Still open
 
-- The HIL A/B of PR #150, and the owner's decision on its default.
-- FEC recovery with cold caches, and on the tablet's CPU.
+- The owner's decision on the default of the keep-awake thread; its heat and fan over a long session.
+- The stretches of slow Wi-Fi (#154), which now set total p99.
+- FEC recovery on the tablet's CPU.
 - The source of the 15 ms cycle, and why the keep-awake thread works.

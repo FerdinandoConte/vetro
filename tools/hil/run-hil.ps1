@@ -454,8 +454,8 @@ function Invoke-SelfTest {
         $md = @(Format-Watch $w)
         $md | Write-Host
         Ok 'the watch counts the host frames and their encode time' ($w.Frames -eq 1 -and $w.EncodeMsPerFrame -eq 6)
-        Ok 'the watch sees the CPU time of a busy thread' ($w.Samples -gt 5 -and $w.Threads[0].CpuMsPerFrame -gt 100 -and $w.Threads[0].BasePriority -eq 8)
-        Ok 'the watch prints one line per thread that did anything' (@($md | Where-Object { $_ -match '^\| .* 8 / ' }).Count -ge 2)
+        Ok 'the watch sees the CPU time of a busy thread' ($w.Samples -gt 5 -and $w.Threads[0].CpuMsPerFrame -gt 100 -and $w.Threads[0].BasePriority -eq (Get-Process -Id $PID).BasePriority)
+        Ok 'the watch prints one line per thread that did anything' (@($md | Where-Object { $_ -match '^\| .* \d+ / \d+ \|' }).Count -ge 2)
     } finally { Remove-Item -Force $bad -ErrorAction SilentlyContinue }
 
     # This PC, read only: what a run would pick now. Informational, never fails.

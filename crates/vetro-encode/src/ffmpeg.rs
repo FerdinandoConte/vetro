@@ -6,6 +6,7 @@
 //! QSV surfaces, so its pool is derived from the D3D11 one: the same textures, mapped, never
 //! copied. No staging texture and no CPU readback exist anywhere in this path.
 
+use crate::awake::Awake;
 use crate::backend::Backend;
 use crate::d3d11::Device;
 use crate::ffi::{self, AVBufferRef, AVCodecContext, AVFrame, AVHWFramesContext, AVPacket, Lib};
@@ -325,6 +326,8 @@ pub struct FfmpegEncoder {
     target_kbps: u32,
     replacement: Option<JoinHandle<Result<Session, Error>>>,
     retry: Retry,
+    /// QSV only: measured on Iris Xe, unknown on other vendors' GPUs.
+    awake: Option<Awake>,
 }
 
 impl FfmpegEncoder {
@@ -334,11 +337,13 @@ impl FfmpegEncoder {
     }
 
     fn open_backend(device: &Device, backend: Backend, settings: &Settings) -> Result<Self, Error> {
+        let live = Session::open_backend(device, backend, settings)?;
         Ok(Self {
-            live: Session::open_backend(device, backend, settings)?,
+            live,
             target_kbps: settings.bitrate_kbps,
             replacement: None,
             retry: Retry::default(),
+            awake: (backend == Backend::Qsv).then(Awake::start).flatten(),
         })
     }
 
@@ -419,6 +424,9 @@ impl Encoder for FfmpegEncoder {
         out: &mut Vec<u8>,
     ) -> Result<bool, Error> {
         self.swap_if_ready()?;
+        if let Some(a) = &self.awake {
+            a.frame();
+        }
         self.live.encode(fill, force_keyframe, out)
     }
 

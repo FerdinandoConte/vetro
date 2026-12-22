@@ -1,6 +1,5 @@
 package dev.vetro.app
 
-import android.app.Activity
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
@@ -26,6 +25,8 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.addCallback
 import kotlin.math.roundToInt
 
 /**
@@ -35,9 +36,10 @@ import kotlin.math.roundToInt
  * picture go to the PC ([InputMapper], unbuffered: every sample as the panel reports it); a
  * three-finger tap also shows or hides the HUD (ARCHITECTURE section 6.1). The PC's pointer is drawn
  * over the picture (it travels apart from the video), and a banner says when the PC shows its secure
- * desktop (M1-9). Back, by gesture or key, ends the session and returns to [MainActivity] (#129).
+ * desktop (M1-9). Back, by gesture or key, ends the session and returns to [MainActivity] (#129); during a
+ * live stream only a second Back does, after a hint (#147, [LeaveGate]).
  */
-class StreamActivity : Activity(), SurfaceHolder.Callback {
+class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
     companion object {
         const val EXTRA_HOST = "host"
         const val EXTRA_PORT = "port"
@@ -68,6 +70,8 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
     private var showPicture = true
     private var streamedAt = 0L // elapsedRealtime of the session start or of the last poll that saw it streaming
     private lateinit var banner: TextView
+    private var askedToLeaveAt: Long? = null
+    private var leaveHint: Toast? = null
     private var shapeGeneration = 0
     private var hotspotX = 0
     private var hotspotY = 0
@@ -190,6 +194,7 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
         setContentView(root)
         root.requestUnbufferedDispatch(InputDevice.SOURCE_CLASS_POINTER) // once attached to the window
         hideSystemBars() // after setContentView: before it there is no decor view and the platform getter throws (issue #20)
+        onBackPressedDispatcher.addCallback(this) { onBack() } // gesture and key, on every Android version
         showHud()
     }
 
@@ -209,6 +214,19 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
         Choreographer.getInstance().removeFrameCallback(vsync)
         ui.removeCallbacks(fpsTick)
         super.onPause()
+    }
+
+    private fun onBack() {
+        val state = if (handle == 0L) VetroCore.STATE_ENDED else VetroCore.nativeState(handle)
+        val now = SystemClock.elapsedRealtime()
+        if (LeaveGate.leaves(state, now, askedToLeaveAt)) {
+            leaveHint?.cancel() // or it would stay over the home screen
+            finish()
+        } else {
+            askedToLeaveAt = now
+            // A Toast: screen readers announce it.
+            leaveHint = Toast.makeText(this, "Go back again to leave", Toast.LENGTH_LONG).also { it.show() }
+        }
     }
 
     private fun onPointer(event: MotionEvent): Boolean {

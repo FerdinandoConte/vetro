@@ -29,6 +29,8 @@ mod marker;
 pub mod overlay;
 pub mod paired;
 mod pump;
+#[cfg(test)]
+mod regressions;
 pub mod source;
 pub mod telemetry;
 

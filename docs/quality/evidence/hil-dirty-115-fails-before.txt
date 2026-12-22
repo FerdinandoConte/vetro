@@ -1,0 +1,7 @@
+# revert: Test-Dirty without --untracked-files=no (git status --porcelain, the pre-#116 command)
+# powershell -File tools/hil/run-hil.ps1 -SelfTest
+SelfTest FAILED: an untracked file does not make the commit dirty (#115)
++ ... at, $Cond) { if (-not $Cond) { throw "SelfTest FAILED: $What" }; Writ ...
+    + CategoryInfo          : OperationStopped: (SelfTest FAILED...it dirty (#115):String) [], RuntimeException
+    + FullyQualifiedErrorId : SelfTest FAILED: an untracked file does not make the commit dirty (#115)
+# exit 1

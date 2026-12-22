@@ -1,0 +1,26 @@
+diff --git a/crates/vetro-client/src/telemetry.rs b/crates/vetro-client/src/telemetry.rs
+index 0ffe836..b3fd449 100644
+--- a/crates/vetro-client/src/telemetry.rs
++++ b/crates/vetro-client/src/telemetry.rs
+@@ -117,9 +117,8 @@ impl Stats {
+     pub(crate) fn frame_complete(&self, fec_recovered: u16, now_us: u64) {
+         self.frames_complete.fetch_add(1, Relaxed);
+         // The session thread is the only writer.
+-        if self.waiting_since_us.load(Relaxed) == 0 {
+-            self.waiting_since_us.store(now_us, Relaxed);
+-        }
++        // REVERT #91: the wait counts from the newest complete frame.
++        self.waiting_since_us.store(now_us, Relaxed);
+         self.fec_recovered
+             .fetch_add(u64::from(fec_recovered), Relaxed);
+     }
+@@ -209,7 +208,8 @@ impl FrameTimes {
+     pub(crate) fn rendered(&mut self, frame_id: u32, at_us: u64) -> Option<ClientFrameTimes> {
+         let t = self.get(frame_id)?;
+         t.rendered_us = at_us;
+-        self.slot(frame_id).take().filter(|t| t.decode_out_us != 0)
++        // REVERT #91: a record goes out without its decode time.
++        self.slot(frame_id).take()
+     }
+ }
+ 

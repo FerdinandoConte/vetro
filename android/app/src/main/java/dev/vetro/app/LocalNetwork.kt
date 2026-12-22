@@ -39,6 +39,18 @@ object LocalNetwork {
     }
 
     /**
+     * The persisted [reply] flag after Android's current answer: a grant clears it, a rationale on screen (after a
+     * refusal in the app, or a revoke in the app settings) sets it, anything else keeps it. MainActivity applies it on
+     * every refresh (create, resume, after each answer), so a refusal is on record before the answer that makes it
+     * permanent.
+     */
+    fun refusedOnRecord(granted: Boolean, rationale: Boolean, before: Boolean) = when {
+        granted -> false
+        rationale -> true
+        else -> before
+    }
+
+    /**
      * Ask when the screen first opens, not when it is recreated (rotation): a recreated screen would
      * ask again after a refusal, or turn a dialog still open into an empty, fake refusal.
      */

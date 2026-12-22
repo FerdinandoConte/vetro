@@ -87,9 +87,9 @@ class MainActivity : ComponentActivity() {
     private fun refreshNet() {
         val granted = ContextCompat.checkSelfPermission(this, LocalNetwork.PERMISSION) == PackageManager.PERMISSION_GRANTED
         // Android shows the rationale after a refusal in the app and after a revoke in the settings: both are on record.
-        val prefs = getPreferences(MODE_PRIVATE).edit()
-        if (granted) prefs.remove(PREF_NET_REFUSED) else if (shouldShowRequestPermissionRationale(LocalNetwork.PERMISSION)) prefs.putBoolean(PREF_NET_REFUSED, true)
-        prefs.apply()
+        val prefs = getPreferences(MODE_PRIVATE)
+        val refused = LocalNetwork.refusedOnRecord(granted, shouldShowRequestPermissionRationale(LocalNetwork.PERMISSION), prefs.getBoolean(PREF_NET_REFUSED, false))
+        prefs.edit().putBoolean(PREF_NET_REFUSED, refused).apply()
         net = LocalNetwork.access(Build.VERSION.SDK_INT, granted, netReply.refused)
         netCanAsk = netReply != LocalNetwork.Reply.Permanent
     }

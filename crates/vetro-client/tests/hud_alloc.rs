@@ -36,7 +36,7 @@ fn recording_a_frame_allocates_nothing() {
     let second = |s: u64, ids: std::ops::Range<u32>| {
         COUNTING.store(true, Relaxed);
         for frame_id in ids {
-            let t = s * 1_000_000 + u64::from(frame_id);
+            let t = s * 1_000_000 + 1 + u64::from(frame_id);
             hud.record(Record::Host(HostFrameTimes {
                 frame_id,
                 capture_us: t,

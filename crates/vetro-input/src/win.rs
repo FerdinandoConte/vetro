@@ -104,7 +104,9 @@ impl<D: Sys> Slot<D> {
     }
 
     fn get(&mut self) -> Result<&D, Error> {
-        // REVERT #175: a device that is gone stays gone.
+        if self.dev.is_none() {
+            self.make()?;
+        }
         self.dev.as_ref().ok_or(Error("no pointer device".into()))
     }
 

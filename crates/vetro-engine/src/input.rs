@@ -121,13 +121,8 @@ fn run(mut rx: MsgReceiver<InputMessage>, mut cx: Context, rt: &Handle) {
             }
             Next::Msg(Ok(Some(InputMessage::Batch(events)))) => {
                 let recv_us = cx.clock.now_us();
-                if !(cx.paired)() {
-                    // Still read, so the client sees the session's own close, not a broken stream.
-                    if let Some(i) = inj.as_deref_mut() {
-                        t.cancel_all(i);
-                    }
-                    continue;
-                }
+                // REVERT #175: only the session loop ends an unpaired device's input.
+                let _ = (cx.paired)();
                 if inj.is_none()
                     && monitor.is_some()
                     && let Some(f) = factory.take()
@@ -144,8 +139,8 @@ fn run(mut rx: MsgReceiver<InputMessage>, mut cx: Context, rt: &Handle) {
                     continue;
                 };
                 let rect = monitor.as_deref().and_then(|m| i.monitor_rect(m));
-                if rect != t.rect() {
-                    t.cancel_all(i);
+                // REVERT #175: a gesture keeps the rectangle it started with.
+                if t.idle() {
                     t.set_rect(rect);
                 }
                 let c = t.apply(&events, i);

@@ -388,7 +388,7 @@ vetro/
 |---|---|---|
 | Unit | every crate; protocol round-trips | CI (Windows + Linux) |
 | Property + fuzz | protocol parsers, fragment reassembly, FEC | CI Linux (fuzz smoke), longer runs nightly |
-| Invariants | the implicit invariants of every crate and the app's pure logic, each proved on a stated domain, property-tested, or a counterexample issue; Kani harnesses behind `cfg(kani)` ([`docs/quality/invariants.md`](docs/quality/invariants.md)) | CI with the unit tests; `PROPTEST_CASES=100000` for a deep run |
+| Invariants | the implicit invariants of every crate and the app's pure logic, each proved on a stated domain, property-tested, or a counterexample issue; Kani harnesses behind `cfg(kani)` ([`docs/quality/invariants.md`](docs/quality/invariants.md)) | CI with the unit tests; `PROPTEST_CASES=100000` for a deep run; Kani in `.github/workflows/kani.yml` (Linux, on changes to `vetro-protocol` or `vetro-input`) |
 | Integration | synthetic source → encoder → QUIC over loopback → software decode, checking frame order and checksums | CI Windows |
 | Client core | Rust client against a mock decoder on x86 | CI |
 | HIL | real tablet + real PC, per-stage percentiles, performance gate | local, nightly or on demand |

@@ -10,7 +10,7 @@ use std::time::Duration;
 use vetro_engine::host_times::{HostTimes, POLL, QUEUE};
 use vetro_engine::telemetry::Telemetry;
 use vetro_protocol::datagram::{Datagram, FrameFlags, FrameInfo, decode_datagram};
-use vetro_protocol::messages::{HostFrameTimes, TelemetryMessage};
+use vetro_protocol::messages::HostFrameTimes;
 use vetro_protocol::{Fragmenter, PushOutcome, Reassembler, ReassemblerConfig};
 use vetro_transport::{Client, Host, Identity};
 
@@ -68,13 +68,11 @@ async fn a_client_that_never_reads_its_telemetry_holds_up_nothing() {
     );
 
     // Use up the stream's flow-control credit, which takes minutes of real frames: the client
-    // never accepts the stream, so in the end a write no longer returns.
+    // never accepts the stream, so 1 MiB does not fit and the write does not return.
     let mut stream = h.telemetry_tx.take().unwrap();
-    let filler = TelemetryMessage::HostFrame(times(0));
-    let long = Duration::from_millis(500);
-    while let Ok(sent) = tokio::time::timeout(long, stream.send(&filler)).await {
-        sent.unwrap();
-    }
+    let filler = vec![0; 1 << 20];
+    let r = tokio::time::timeout(Duration::from_secs(1), stream.send_raw(&filler)).await;
+    assert!(r.is_err(), "the credit is used up");
 
     let sink = Telemetry::disabled();
     let out = HostTimes::start(stream, sink.recorder());

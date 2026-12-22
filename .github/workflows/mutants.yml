@@ -1,0 +1,162 @@
+name: Deletion experiment
+
+# cargo-mutants on every function body, match arm and struct field: which deletions does no test notice?
+# Results and how to read them: docs/quality/deletion-audit.md (#131, goal 2). Never a required check: it takes about an
+# hour on 50 jobs, so it only runs by hand.
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: mutants-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "1"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  # Function bodies, match arms and (always listed) struct fields; operator swaps are not deletions.
+  DELETIONS: ': (replace .* with \(\)$|replace .* -> |delete match arm )'
+  # Test code outside `#[cfg(test)]`, and the Android JNI and codec code, which only builds for Android.
+  SKIP: --exclude **/invariants.rs --exclude **/hw_tests.rs --exclude crates/vetro-client/src/android/**
+  # A passing suite can take 126 s; the automatic limit is taken from the baseline, which may be a crate with few tests.
+  MUTANTS: --in-place --cap-lints=true
+  # Files only compiled on Windows: linux skips them. Small `cfg(windows)` parts of other files survive on linux and are
+  # tested on windows with the other survivors.
+  WINDOWS_ONLY: >-
+    crates/vetro-encode/src/d3d11.rs crates/vetro-encode/src/dda.rs crates/vetro-encode/src/ffi.rs
+    crates/vetro-encode/src/ffmpeg.rs crates/vetro-encode/src/mmcss.rs crates/vetro-display/src/vdd.rs
+    crates/vetro-input/src/win.rs crates/vetro-ipc/src/pipe.rs apps/tray/src/app.rs
+
+jobs:
+  ffmpeg:
+    uses: ./.github/workflows/ffmpeg.yml
+
+  # Every deletion against the tests of its own crate.
+  own:
+    name: own (${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 58
+    strategy:
+      fail-fast: false
+      max-parallel: 14 # leaves runners for the CI of other pull requests
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: cargo-mutants@27.1.0
+      - shell: bash
+        run: |
+          set -f # the globs are for cargo-mutants
+          code=0
+          cargo mutants $MUTANTS $SKIP --exclude ${WINDOWS_ONLY// / --exclude } --minimum-test-timeout 60 --re "$DELETIONS" --shard ${{ matrix.shard }}/12 -o "$RUNNER_TEMP/own" || code=$?
+          # 2 = some mutants survived, 3 = some timed out: both are results. Anything else (4: failing baseline) is an error.
+          [[ $code == 0 || $code == 2 || $code == 3 ]]
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: own-${{ matrix.shard }}
+          path: ${{ runner.temp }}/own
+          retention-days: 14
+
+  # The survivors against the tests of every crate.
+  workspace:
+    name: workspace (${{ matrix.shard }})
+    needs: own
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 58
+    strategy:
+      fail-fast: false
+      max-parallel: 14 # leaves runners for the CI of other pull requests
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: cargo-mutants@27.1.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: own-*
+          path: ${{ runner.temp }}/in
+      - shell: bash
+        run: |
+          mapfile -t missed < <(find "$RUNNER_TEMP/in" -name missed.txt)
+          python tools/mutants/survivors.py "$RUNNER_TEMP/survivors.toml" "${missed[@]}"
+          set -f # the globs are for cargo-mutants
+          code=0
+          cargo mutants $MUTANTS $SKIP --exclude ${WINDOWS_ONLY// / --exclude } --config "$RUNNER_TEMP/survivors.toml" --test-workspace=true --timeout 300 --shard ${{ matrix.shard }}/14 -o "$RUNNER_TEMP/workspace" || code=$?
+          # 2 = some mutants survived, 3 = some timed out: both are results. Anything else (4: failing baseline) is an error.
+          [[ $code == 0 || $code == 2 || $code == 3 ]]
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: workspace-${{ matrix.shard }}
+          path: ${{ runner.temp }}/workspace
+          retention-days: 14
+
+  # What no test on Linux noticed, plus the files that only compile here, against the tests of every crate.
+  windows:
+    name: windows (${{ matrix.shard }})
+    needs: [ffmpeg, workspace]
+    if: ${{ !cancelled() && needs.ffmpeg.result == 'success' }}
+    runs-on: windows-latest
+    timeout-minutes: 58
+    strategy:
+      fail-fast: false
+      max-parallel: 14 # leaves runners for the CI of other pull requests
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: cargo-mutants@27.1.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vetro-ffmpeg
+          path: third_party/ffmpeg-dist
+      - shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools/fetch-ffmpeg.ps1 -From third_party/ffmpeg-dist
+          "FFMPEG_DIR=$((Get-Location).Path)\third_party\ffmpeg" >> $env:GITHUB_ENV
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: workspace-*
+          path: ${{ runner.temp }}/in
+      - shell: bash
+        run: |
+          mapfile -t missed < <(find "$RUNNER_TEMP/in" -name missed.txt)
+          cargo mutants --list --file ${WINDOWS_ONLY// / --file } --re "$DELETIONS" > "$RUNNER_TEMP/windows-only.txt"
+          python tools/mutants/survivors.py "$RUNNER_TEMP/survivors.toml" "$RUNNER_TEMP/windows-only.txt" "${missed[@]}"
+          set -f # the globs are for cargo-mutants
+          code=0
+          cargo mutants $MUTANTS $SKIP --config "$RUNNER_TEMP/survivors.toml" --test-workspace=true --timeout 300 --shard ${{ matrix.shard }}/28 -o "$RUNNER_TEMP/windows" || code=$?
+          # 2 = some mutants survived, 3 = some timed out: both are results. Anything else (4: failing baseline) is an error.
+          [[ $code == 0 || $code == 2 || $code == 3 ]]
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: windows-${{ matrix.shard }}
+          path: ${{ runner.temp }}/windows
+          retention-days: 14

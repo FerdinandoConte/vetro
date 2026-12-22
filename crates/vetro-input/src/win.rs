@@ -250,3 +250,51 @@ impl Injector for Synthetic {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What Windows is told for each phase, in the constants of its headers.
+    #[test]
+    fn entries_carry_the_contact_to_windows() {
+        for (phase, want) in [
+            (Phase::Down, 0x1_0006), // DOWN, INRANGE, INCONTACT
+            (Phase::Move, 0x2_0006), // UPDATE, INRANGE, INCONTACT
+            (Phase::Up, 0x4_0000),
+        ] {
+            assert_eq!(touch_flags(phase).0, want, "{phase:?}");
+        }
+        let pen = Pen {
+            x: -5,
+            y: 7,
+            phase: PenPhase::Down,
+            pressure: 900,
+            tilt_x: 30,
+            tilt_y: -20,
+            rotation: 359,
+            barrel: true,
+            eraser: true,
+        };
+        for (phase, inverted, flags, pen_flags, pressure) in [
+            // BARREL, INVERTED and, in contact, ERASER.
+            (PenPhase::Down, true, 0x1_0006, 7, 900),
+            (PenPhase::Move, false, 0x2_0006, 1, 900),
+            (PenPhase::Hover, true, 0x2_0002, 3, 0),
+            (PenPhase::Up, false, 0x4_0000, 1, 0),
+            (PenPhase::Leave, false, 0x2_0000, 1, 0),
+        ] {
+            let e = Synthetic::pen_entry(&pen, phase, inverted);
+            assert_eq!(e.r#type, PT_PEN);
+            // SAFETY: `pen_entry` fills the pen member of the union.
+            let p = unsafe { e.Anonymous.penInfo };
+            let at = p.pointerInfo.ptPixelLocation;
+            assert_eq!((p.pointerInfo.pointerType, at.x, at.y), (PT_PEN, -5, 7));
+            assert_eq!(p.pointerInfo.pointerFlags.0, flags, "{phase:?}");
+            assert_eq!((p.penFlags, p.pressure), (pen_flags, pressure), "{phase:?}");
+            assert_eq!((p.rotation, p.tiltX, p.tiltY), (359, 30, -20));
+            assert_eq!(p.penMask, 0xF, "pressure, rotation and both tilts are set");
+        }
+        assert_eq!(info(PT_TOUCH, 3, 0, 0, POINTER_FLAG_UP).pointerId, 3);
+    }
+}

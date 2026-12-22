@@ -209,7 +209,11 @@ impl Session {
     }
 
     fn apply_rate(&mut self, kbps: u32) -> Result<(), Error> {
-        for (k, v) in self.backend.rate_options(kbps, self.settings.refresh_mhz) {
+        let s = self.settings;
+        for (k, v) in self
+            .backend
+            .rate_options(kbps, s.refresh_mhz, s.width * s.height)
+        {
             // SAFETY: `ctx` is a live codec context.
             unsafe { self.lib.set_int(self.ctx.cast(), k, v) }.map_err(Error)?;
         }
@@ -367,6 +371,15 @@ impl FfmpegEncoder {
         Ok(())
     }
 
+    /// Makes `new` the live encoder. Closing a QSV session takes milliseconds: not on the frame
+    /// thread.
+    fn swap(&mut self, new: Session) {
+        let old = std::mem::replace(&mut self.live, new);
+        let _ = std::thread::Builder::new()
+            .name("vetro-encoder-close".into())
+            .spawn(move || drop(old));
+    }
+
     /// Swaps in a finished replacement (never waits for one still opening), and starts a
     /// retry when one is due.
     fn swap_if_ready(&mut self) -> Result<(), Error> {
@@ -375,11 +388,7 @@ impl FfmpegEncoder {
         };
         match t.join() {
             Ok(Ok(new)) => {
-                let old = std::mem::replace(&mut self.live, new);
-                // Closing a QSV session takes milliseconds: not on the frame thread.
-                let _ = std::thread::Builder::new()
-                    .name("vetro-encoder-close".into())
-                    .spawn(move || drop(old));
+                self.swap(new);
                 self.retry.succeeded();
             }
             failed => {
@@ -427,6 +436,13 @@ impl Encoder for FfmpegEncoder {
     /// The bitrate of the encoder producing frames now (a replacement may be on its way).
     fn bitrate_kbps(&self) -> u32 {
         self.live.settings.bitrate_kbps
+    }
+
+    fn reset(&mut self) -> Result<(), Error> {
+        let l = &self.live;
+        let new = Session::open_backend(&l.device, l.backend, &l.settings)?;
+        self.swap(new);
+        Ok(())
     }
 }
 

@@ -312,6 +312,7 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
             VetroCore.STATE_NOT_PAIRED -> "Not paired: the code was wrong, used or expired. Go back and pair again."
             VetroCore.STATE_HOST_ERROR -> "PC error: the PC could not start or keep the stream. Open Vetro on the PC to see why, then connect again."
             VetroCore.STATE_RECONNECTING -> "PC error: reconnecting..."
+            VetroCore.STATE_NETWORK_LOST -> "Connection lost: reconnecting... Check the Wi-Fi and that the PC engine is running."
             VetroCore.STATE_STALLED -> "No picture: the stream is stuck. Go back and connect again."
             VetroCore.STATE_HOST_SETUP -> "The PC is not ready for this tablet: its virtual monitor is missing or does not offer this screen mode. Look at Vetro on the PC to fix it, then connect again."
             else -> "Connection failed. Check the Wi-Fi, the address and that the PC engine is running."
@@ -347,7 +348,7 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
 
     private fun showHud() {
         // Problems stay on screen even with the HUD switched off.
-        val problem = message.startsWith("Not paired") || message.startsWith("PC error") || message.startsWith("Connection failed") || message.startsWith("No picture") || message.startsWith("Invalid")
+        val problem = message.startsWith("Not paired") || message.startsWith("PC error") || message.startsWith("Connection failed") || message.startsWith("Connection lost") || message.startsWith("No picture") || message.startsWith("Invalid")
         hud.visibility = if (hudVisible || problem) View.VISIBLE else View.GONE
         val rate = display?.refreshRate?.roundToInt() ?: 0
         hud.text = "$message\npanel $rate Hz, vsync $vsyncFps/s"

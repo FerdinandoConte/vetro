@@ -11,7 +11,7 @@
 use crate::Error;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::thread::Thread;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::SystemInformation::{
@@ -46,7 +46,7 @@ impl Shared {
 /// The thread that keeps the processor awake; dropping it ends the thread.
 pub struct Awake {
     shared: Arc<Shared>,
-    thread: Thread,
+    thread: JoinHandle<()>,
 }
 
 impl Awake {
@@ -77,17 +77,14 @@ impl Awake {
             .name("vetro-awake".into())
             .spawn(move || run(&s, on_ac))
             .map_err(|e| Error(format!("keep-awake thread: {e}")))?;
-        Ok(Self {
-            shared,
-            thread: thread.thread().clone(),
-        })
+        Ok(Self { shared, thread })
     }
 
     /// Call it before every encode. Never blocks.
     pub fn frame(&self) {
         let until = self.shared.now_us() + HOLD.as_micros() as u64;
         self.shared.until_us.store(until, Ordering::Release);
-        self.thread.unpark();
+        self.thread.thread().unpark();
     }
 }
 
@@ -96,7 +93,7 @@ impl Drop for Awake {
     /// PC, and it owns all it uses.
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
-        self.thread.unpark();
+        self.thread.thread().unpark();
     }
 }
 
@@ -189,7 +186,7 @@ mod tests {
     fn used(a: &Awake) -> Duration {
         let mut t = [FILETIME::default(); 4];
         let [created, exited, kernel, user] = &mut t;
-        let h = HANDLE(a.thread.as_ref().unwrap().as_raw_handle());
+        let h = HANDLE(a.thread.as_raw_handle());
         // SAFETY: a live thread handle and four live out-parameters.
         unsafe { GetThreadTimes(h, created, exited, kernel, user) }.unwrap();
         let ticks = |f: &FILETIME| u64::from(f.dwHighDateTime) << 32 | u64::from(f.dwLowDateTime);

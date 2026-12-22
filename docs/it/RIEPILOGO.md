@@ -57,7 +57,7 @@ Questo file racconta in parole semplici cosa è stato fatto, cosa manca e cosa s
 ## Cosa è successo il 14 dicembre
 - **#79 unita:** test che mancavano (il timer di scadenza, il riavvio con fotogrammi in viaggio, il controllo della qualità sulla scheda grafica). Chiude #78.
 - **#81 unita:** FFmpeg ora lo costruiamo noi, ridotto e solo LGPL. L'installer passa da 31,8 a 4,5 MB. Una revisione avversaria ha trovato un problema nei passi di pubblicazione e l'ha fatto correggere. Chiude #67. Per fare una release serve ancora la tua pubblicazione di FFmpeg (GUIDA §13) e la firma (#29).
-- **#82 in bozza:** il tablet non si blocca più per un numero di fotogramma sbagliato (#80). Diversi giri di revisione; i due revisori hanno approvato. Serve la misura HIL prima e dopo, con te presente. La regola nuova (ADR-0019) la confermi all'approvazione di M1.
+- **#82 in bozza:** il tablet non si blocca più per un numero di fotogramma sbagliato (#80). Diversi giri di revisione; i due revisori hanno approvato. Serve la misura HIL prima e dopo, con te presente. La regola nuova (ADR-0019) l'hai accettata il 21 dicembre 2026.
 - **#77 aperta:** il tablet scarta fotogrammi completi dopo un blocco, il tempo limite non guarda la dimensione del fotogramma e le tabelle del recupero pacchetti si costruiscono durante lo stream. Tocca la parte più delicata; serve la HIL con te presente, quindi non è iniziata.
 
 ## Cosa è successo dal 15 al 19 dicembre

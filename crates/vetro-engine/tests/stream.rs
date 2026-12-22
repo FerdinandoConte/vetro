@@ -2,10 +2,13 @@
 //! `Capabilities` → `Configure`, clock sync, keyframe request, frames through the Reassembler,
 //! telemetry JSONL, session replacement and ending, and clean shutdown.
 
+mod common;
+
+use common::{field, scratch, unhex};
 use std::collections::HashMap;
 use std::io::BufRead;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use vetro_engine::source::moving_bars;
@@ -24,13 +27,6 @@ const FRAMES: usize = 30;
 const WAIT: Duration = Duration::from_secs(10);
 /// A session's first keyframe must reach the client within this many complete frames.
 const KEYFRAME_WINDOW: usize = 10;
-
-fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("vetro-engine-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
 
 fn new_client() -> Client {
     Client::bind(
@@ -180,19 +176,6 @@ async fn close_code(c: &ClientSession) -> u64 {
         }
         e => panic!("unexpected end: {e}"),
     }
-}
-
-fn field(line: &str, name: &str) -> u64 {
-    let key = format!("\"{name}\":");
-    let start = line
-        .find(&key)
-        .unwrap_or_else(|| panic!("{name} in {line}"))
-        + key.len();
-    let digits: String = line[start..]
-        .chars()
-        .take_while(char::is_ascii_digit)
-        .collect();
-    digits.parse().unwrap()
 }
 
 /// The host frame records, after checking that every line is a whole record (host frames, what
@@ -399,11 +382,6 @@ async fn sessions_are_refused_replaced_and_ended() {
         "sessions without a stream send no frames"
     );
     std::fs::remove_dir_all(&dir).unwrap();
-}
-
-fn unhex<const N: usize>(s: &str) -> [u8; N] {
-    assert_eq!(s.len(), 2 * N, "{s}");
-    std::array::from_fn(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap())
 }
 
 /// Kills the child even when an assertion fails.

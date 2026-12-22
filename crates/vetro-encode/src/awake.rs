@@ -1,8 +1,8 @@
 //! Keeps the processor from idling deeply while frames are being encoded (#131).
 //!
-//! On the reference PC about 10 % of QSV encodes take 12 ms or more longer than the rest, while the
-//! CPU is otherwise idle. One thread spinning on an efficiency core removes nearly all of them
-//! (docs/performance/attempts.md). [`Awake`] is that thread. It spins only while frames keep
+//! On the reference PC about 10 % of QSV encodes take over 12 ms (median 7) while the CPU is
+//! otherwise idle. One thread spinning under EcoQoS removes nearly all of them, for 5 to 6 W of
+//! package power (docs/performance/attempts.md). [`Awake`] is that thread. It spins only while frames keep
 //! coming and the PC is on AC power, and sleeps otherwise.
 
 use crate::Error;
@@ -85,8 +85,8 @@ impl Drop for Awake {
 }
 
 fn run(s: &Shared, on_ac: fn() -> bool) {
-    // Without it the thread would take a performance core at full clock: 8 W more for a worse
-    // result (measured, same page). So without it, do nothing at all.
+    // At normal quality of service the thread takes a performance core at full clock: 5 W more
+    // for a worse result (measured, same page). Then better not to spin at all.
     if let Err(e) = efficient() {
         eprintln!("vetro-encode: keep-awake thread not used: {e}");
         return;

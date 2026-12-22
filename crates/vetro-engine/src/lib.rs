@@ -1386,7 +1386,7 @@ mod tests {
                 // One interval at the cap, so the report is not app-limited.
                 f.data.resize(CAP as usize * 1_000 / 8 / 10, 0);
                 engine
-                    .send(&h, 0, &mut Fragmenter::new(), &mut st, f)
+                    .send(&h, 0, &mut Fragmenter::new(), &mut st, f, None)
                     .unwrap();
                 let report = LinkFeedback {
                     delay_gradient_us: 11_000 + pc_us(i) as i32 - pc_us(i - 1) as i32,
@@ -1468,7 +1468,7 @@ mod tests {
         let mut one = async |stream: &mut Option<Stream>, h: &HostSession, lose: bool| {
             let st = stream.as_mut().unwrap();
             let frame = next_frame(Some(&st.pump)).await.unwrap();
-            engine.send(h, 0, &mut fragmenter, st, frame).unwrap();
+            engine.send(h, 0, &mut fragmenter, st, frame, None).unwrap();
             let (mut got, mut complete) = (0, false);
             loop {
                 let d = tokio::time::timeout(WAIT, c.read_datagram()).await;

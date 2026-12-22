@@ -1,7 +1,7 @@
 //! Keeps the processor from idling deeply while frames are being encoded (#131).
 //!
 //! On the reference PC about 10 % of QSV encodes take over 12 ms (median 7) while the CPU is
-//! otherwise idle. One thread spinning under EcoQoS removes nearly all of them, for 5 to 6 W of
+//! otherwise idle. One thread spinning under EcoQoS removes nearly all of them, for about 4 W of
 //! package power (measured in PR #150). [`Awake`] is that thread. It spins only while frames keep
 //! coming and the PC is on AC power, and sleeps otherwise.
 //!
@@ -104,7 +104,7 @@ impl Drop for Awake {
 }
 
 fn run(s: &Shared, on_ac: fn() -> bool) {
-    // At normal quality of service the thread takes a performance core at full clock: 5 W more
+    // At normal quality of service the thread takes a performance core at full clock: more power
     // for a worse result (same measurements). Then better not to spin at all.
     if let Err(e) = efficient() {
         eprintln!("vetro-encode: keep-awake thread not used: {e}");

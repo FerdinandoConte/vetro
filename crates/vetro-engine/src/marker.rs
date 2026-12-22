@@ -1,6 +1,7 @@
 //! The marker file of the virtual monitor (ADR-0021): what the engine must still know after it
-//! was killed. `{"v":1,"before":"off|duplicate|extended","left":"<layout>"|null}`, written before
-//! the engine changes the desktop and deleted once the monitor is back to how it was.
+//! was killed. `{"v":1,"before":"off|duplicate|extended","places":[[<monitor>,<x>,<y>],...],
+//! "left":"<layout>"|null}`, written before the engine changes the desktop and deleted once the
+//! monitor is back to how it was. Files from before #162 have no `places`.
 //!
 //! Read strictly. A file that is not exactly this says nothing, so nothing is changed for it.
 
@@ -20,6 +21,9 @@ pub struct Marker {
     /// How the monitor was before Vetro used it.
     #[serde(with = "Before")]
     pub before: Preset,
+    /// Where the owner's monitors were then (`Snapshot::places`).
+    #[serde(default)]
+    pub places: Vec<(u32, i32, i32)>,
     /// The layout Vetro made (`Snapshot::layout`); `None` while it is changing the desktop.
     pub left: Option<String>,
 }
@@ -37,8 +41,12 @@ enum Before {
 
 impl Marker {
     pub fn new(before: Preset, left: Option<String>) -> Self {
-        let v = VERSION;
-        Self { v, before, left }
+        Self {
+            v: VERSION,
+            before,
+            places: Vec::new(),
+            left,
+        }
     }
 
     /// `None`: no file. `InvalidData`: not a marker of this version.
@@ -98,8 +106,10 @@ mod tests {
         fn any_marker_round_trips(
             before in prop::sample::select(vec![Preset::PanelOnly, Preset::Duplicate, Preset::Extend]),
             left in prop::option::of(".{0,200}"),
+            places in prop::collection::vec(any::<(u32, i32, i32)>(), 0..9),
         ) {
-            let m = Marker::new(before, left);
+            let mut m = Marker::new(before, left);
+            m.places = places;
             prop_assert_eq!(parse(&serde_json::to_vec(&m).unwrap()), Ok(m));
         }
 

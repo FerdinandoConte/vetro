@@ -127,7 +127,7 @@ impl State {
             Some(b) => b.clone(),
             None => self.vdd.state()?,
         };
-        self.mark(before.preset, None)?;
+        self.mark(&before, None)?;
         self.before = Some(before.clone());
         let created = self.vdd.create(mode);
         let same = |now: Snapshot| now.layout == before.layout;
@@ -191,7 +191,8 @@ impl State {
         // Vetro always leaves the monitor extended. Killed in the middle of a change it could not
         // note the layout: then that has to be enough. As the only screen (lid closed) it cannot be
         // compared yet: `remove` fails then, and the next try compares again.
-        let left_by_vetro = marker.left.is_none_or(|l| l == now.layout);
+        let noted = marker.left.as_ref().map(|l| *l == now.layout);
+        let left_by_vetro = noted.unwrap_or(true);
         if now.only || (now.preset == Preset::Extend && left_by_vetro) {
             if self.failure.is_none() {
                 log(format_args!(
@@ -199,7 +200,12 @@ impl State {
                     marker.before
                 ));
             }
-            self.before = Some(Snapshot::new(marker.before, ""));
+            let mut before = Snapshot::new(marker.before, "");
+            // Without a layout to compare with, the owner may have moved a monitor since.
+            if noted == Some(true) {
+                before.places = marker.places;
+            }
+            self.before = Some(before);
         } else {
             log(format_args!(
                 "the screens changed since the last engine was killed: they stay as they are"
@@ -212,7 +218,7 @@ impl State {
     /// Notes the layout Vetro made.
     fn record(&self) {
         if let (Some(before), Ok(now)) = (&self.before, self.vdd.state())
-            && let Err(e) = self.mark(before.preset, Some(now.layout))
+            && let Err(e) = self.mark(before, Some(now.layout))
         {
             log(format_args!("{e}"));
         }
@@ -224,11 +230,13 @@ impl State {
     }
 
     /// On disk before the desktop changes, so it also survives a power cut.
-    fn mark(&self, before: Preset, left: Option<String>) -> Result<(), Error> {
+    fn mark(&self, before: &Snapshot, left: Option<String>) -> Result<(), Error> {
         let Some(path) = &self.marker else {
             return Ok(());
         };
-        Marker::new(before, left)
+        let mut marker = Marker::new(before.preset, left);
+        marker.places.clone_from(&before.places);
+        marker
             .save(path)
             .map_err(|e| Error::Os(format!("{}: {e}", path.display())))
     }
@@ -309,6 +317,9 @@ mod tests {
         /// How many reads of the state fail.
         blind: Arc<Mutex<u32>>,
         blind_after_create: Arc<Mutex<bool>>,
+        /// Where the owner's monitors are, and where each removal was to put them.
+        places: Arc<Mutex<Vec<(u32, i32, i32)>>>,
+        put_back: Arc<Mutex<Vec<Vec<(u32, i32, i32)>>>>,
     }
 
     impl Default for Fake {
@@ -322,6 +333,8 @@ mod tests {
                 half: Arc::default(),
                 blind: Arc::default(),
                 blind_after_create: Arc::default(),
+                places: Arc::default(),
+                put_back: Arc::default(),
             }
         }
     }
@@ -336,6 +349,7 @@ mod tests {
             let (preset, layout) = self.now();
             let mut now = Snapshot::new(preset, layout);
             now.only = now.layout == ONLY;
+            now.places = self.places.lock().unwrap().clone();
             Ok(now)
         }
 
@@ -372,6 +386,7 @@ mod tests {
                 return Err(Error::OnlyDisplay);
             }
             self.calls.lock().unwrap().push("remove".into());
+            self.put_back.lock().unwrap().push(before.places.clone());
             match before.preset {
                 // Seen by this process, so exactly; after a crash it stays as it is.
                 Preset::Extend if before.layout.is_empty() => {}
@@ -545,6 +560,31 @@ mod tests {
             eventually(|| !marker.exists());
             assert_eq!(fake.now(), (preset, layout.into()));
         }
+    }
+
+    #[test]
+    fn after_a_kill_the_owners_monitors_go_back_to_where_they_were_before_vetro() {
+        let found = vec![(1, 0, 0), (2, -1920, -900)];
+        let (fake, d, marker) = marked("places");
+        fake.set(Preset::Duplicate, DUPLICATE);
+        *fake.places.lock().unwrap() = found.clone();
+        let _first = d.acquire(mode(120)).unwrap();
+        // Vetro's change moved the second one. Killed twice, with a session in between.
+        *fake.places.lock().unwrap() = vec![(1, 0, 0), (2, 1920, 0)];
+        let d = kill(&fake, d, &marker);
+        let _second = d.acquire(mode(60)).unwrap();
+        kill(&fake, d, &marker).recover();
+        assert_eq!(*fake.put_back.lock().unwrap(), [found.clone()]);
+
+        // Killed before it could note the layout: the owner may have moved them since.
+        let (fake, d, marker) = marked("places-unnoted");
+        fake.set(Preset::Extend, "on the way, or the owner's");
+        let mut m = Marker::new(Preset::PanelOnly, None);
+        m.places = found;
+        m.save(&marker).unwrap();
+        d.recover();
+        assert!(fake.is_off());
+        assert_eq!(*fake.put_back.lock().unwrap(), [vec![]]);
     }
 
     #[test]

@@ -91,6 +91,20 @@ proptest! {
         prop_assert_eq!(monitors(&back), mons);
     }
 
+    /// D-5: wherever Windows put the owner's monitors, their places from before bring back exactly
+    /// the earlier layout (#162).
+    #[test]
+    fn d5_places_bring_back_any_arrangement(mons in owners(1), other in owners(4)) {
+        // The same monitors in the same modes, arranged differently, maybe on top of each other.
+        let mut moved = mons.clone();
+        for (m, o) in moved.iter_mut().zip(&other) {
+            (m.2, m.3) = (o.2, o.3);
+        }
+        let back = layout(&moved).moved_to(&layout(&mons).places(vdd));
+        prop_assert_eq!(back.is_none(), moved == mons);
+        prop_assert_eq!(back.map_or(moved, |l| monitors(&l)), mons);
+    }
+
     /// D-3: removing any one monitor keeps the others' arrangement (a pure translation) and
     /// puts a monitor at the origin, so Windows always gets a primary.
     #[test]

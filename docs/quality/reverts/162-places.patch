@@ -1,0 +1,30 @@
+diff --git a/crates/vetro-display/src/vdd.rs b/crates/vetro-display/src/vdd.rs
+index 80ab67c..f2e0a24 100644
+--- a/crates/vetro-display/src/vdd.rs
++++ b/crates/vetro-display/src/vdd.rs
+@@ -801,8 +801,9 @@ fn take_off_and_place(
+     is_vdd: impl Fn(&DISPLAYCONFIG_PATH_INFO) -> bool,
+ ) -> Result<(), Error> {
+     take_off(d, active, is_vdd)?;
+-    // The virtual monitor is off, which is what counts: a place that is refused is only logged.
+-    if let Some(l) = d.active().ok().and_then(|now| now.moved_to(&before.places))
++    // REVERT #162: the monitors stay where Windows put them.
++    let places = &before.places[..0];
++    if let Some(l) = d.active().ok().and_then(|now| now.moved_to(places))
+         && let Err(e) = d.apply(&l)
+     {
+         eprintln!("vetro-display: the other monitors did not go back to their places: {e}");
+diff --git a/crates/vetro-engine/src/display.rs b/crates/vetro-engine/src/display.rs
+index 92b425f..c185db0 100644
+--- a/crates/vetro-engine/src/display.rs
++++ b/crates/vetro-engine/src/display.rs
+@@ -203,7 +203,8 @@ impl State {
+             let mut before = Snapshot::new(marker.before, "");
+             // Without a layout to compare with, the owner may have moved a monitor since.
+             if noted == Some(true) {
+-                before.places = marker.places;
++                // REVERT #162: the next engine does not know the places.
++                before.places = Vec::new();
+             }
+             self.before = Some(before);
+         } else {

@@ -203,6 +203,7 @@ pub const EPISODE_MARGIN_US: u64 = 100_000;
 /// sent at most [`EPISODE_GAP_US`] after the one before it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Episode {
+    pub session: u32,
     /// From the session's first frame to the first slow one.
     pub start_s: f64,
     /// From the first slow frame to the last.
@@ -211,9 +212,9 @@ pub struct Episode {
     pub peak_ms: f64,
 }
 
-/// The episodes in `frames` (send time, transport in ms; one session, in send order), and the
+/// The episodes in `frames` (send time, transport in ms; one `session`, in send order), and the
 /// transport of the frames outside them.
-fn episodes(first_us: u64, frames: &[(u64, f64)]) -> (Vec<Episode>, Vec<f64>) {
+fn episodes(session: u32, first_us: u64, frames: &[(u64, f64)]) -> (Vec<Episode>, Vec<f64>) {
     let slow: Vec<_> = frames.iter().copied().filter(|f| f.1 > SLOW_MS).collect();
     let runs: Vec<_> = slow
         .chunk_by(|a, b| b.0.saturating_sub(a.0) <= EPISODE_GAP_US)
@@ -228,6 +229,7 @@ fn episodes(first_us: u64, frames: &[(u64, f64)]) -> (Vec<Episode>, Vec<f64>) {
     let outside = frames.iter().filter(|f| !inside(f.0)).map(|f| f.1);
     let outside = outside.collect();
     let list = runs.iter().map(|r| Episode {
+        session,
         start_s: r[0].0.saturating_sub(first_us) as f64 / 1e6,
         seconds: (r[r.len() - 1].0 - r[0].0) as f64 / 1e6,
         slow_frames: r.len(),
@@ -258,7 +260,8 @@ pub struct Analysis {
     /// of the host send-queue delay (ARCHITECTURE section 9).
     pub queueing: Option<Pct>,
     pub episodes: Vec<Episode>,
-    /// Transport (ms) of the frames outside the episodes. For comparing runs; never gated.
+    /// Transport (ms) of the frames outside the episodes. For comparing runs; never gated. The
+    /// transport stage's `n` minus this one's is the number of frames left out.
     pub transport_outside: Option<Pct>,
     pub keyframes: Keyframes,
     pub rate: Option<Rate>,
@@ -359,7 +362,7 @@ pub fn analyze(t: &Telemetry, warmup_us: u64) -> Analysis {
                 }
             }
         }
-        let (e, o) = episodes(first, &sent);
+        let (e, o) = episodes(*session, first, &sent);
         all_episodes.extend(e);
         outside.extend(o);
     }
@@ -1328,10 +1331,11 @@ mod tests {
                 .map(|i| (i * 10_000, if slow(i) { 50.0 } else { 5.0 }))
                 .collect()
         };
-        let (e, out) = episodes(0, &run(&|i| (500..540).contains(&i)));
+        let (e, out) = episodes(3, 0, &run(&|i| (500..540).contains(&i)));
         assert_eq!(
             e,
             [Episode {
+                session: 3,
                 start_s: 5.0,
                 seconds: 0.39,
                 slow_frames: 40,
@@ -1341,18 +1345,29 @@ mod tests {
         assert_eq!(out.len(), 2000 - 40 - 20);
         assert!(out.iter().all(|&t| t == 5.0));
 
-        let (e, out) = episodes(0, &run(&|i| (500..539).contains(&i)));
+        let (e, out) = episodes(0, 0, &run(&|i| (500..539).contains(&i)));
         assert!(e.is_empty() && out.len() == 2000, "39 slow frames stay in");
 
         let halves = |second: u64| {
             let slow = move |i| (500..520).contains(&i) || (second..second + 20).contains(&i);
-            episodes(0, &run(&slow)).0.len()
+            episodes(0, 0, &run(&slow)).0.len()
         };
         assert_eq!((halves(559), halves(560)), (1, 0), "400 ms, then 410 ms");
 
         let at_limit = [(0, SLOW_MS); 100];
-        assert!(episodes(0, &at_limit).0.is_empty(), "20 ms is not slow");
-        assert_eq!(episodes(0, &[]), (vec![], vec![]));
+        assert!(episodes(0, 0, &at_limit).0.is_empty(), "20 ms is not slow");
+        assert_eq!(episodes(0, 0, &[]), (vec![], vec![]));
+
+        // At the very start and the very end there is a margin on one side only.
+        let (e, out) = episodes(0, 0, &run(&|i| !(40..1960).contains(&i)));
+        let at: Vec<_> = e.iter().map(|e| (e.start_s, e.slow_frames)).collect();
+        assert_eq!(at, [(0.0, 40), (19.6, 40)]);
+        assert_eq!(out.len(), 2000 - 80 - 20);
+
+        // The known weakness (README): 41 slow frames 400 ms apart take 16 s out of the figure.
+        let (e, out) = episodes(0, 0, &run(&|i| i <= 1600 && i % 40 == 0));
+        assert_eq!((e.len(), e[0].slow_frames), (1, 41));
+        assert_eq!(out.len(), 2000 - 1601 - 10);
     }
 
     #[test]
@@ -1368,6 +1383,41 @@ mod tests {
         let outside = a.transport_outside.unwrap();
         assert_eq!(outside.n, 1000 - 100 - 20);
         assert!(outside.p99 < 1.1, "{outside:?}");
+    }
+
+    #[test]
+    fn episodes_name_their_session_and_count_only_received_frames() {
+        let mut t = run();
+        for c in &mut t.client[400..500] {
+            c.received_us += 50_000;
+        }
+        let mut second = run();
+        second.host.iter_mut().for_each(|h| h.session = 1);
+        second.client.iter_mut().for_each(|c| c.session = 1);
+        second.clock.iter_mut().for_each(|s| s.session = 1);
+        for c in &mut second.client[600..700] {
+            c.received_us += 50_000;
+        }
+        // Half of the second session's slow frames never arrived.
+        second
+            .client
+            .retain(|c| !(600..700).contains(&c.frame_id) || c.frame_id % 2 == 0);
+        t.host.extend(second.host);
+        t.client.extend(second.client);
+        t.clock.extend(second.clock);
+        let a = analyze(&t, 0);
+        let got: Vec<_> = a
+            .episodes
+            .iter()
+            .map(|e| (e.session, e.start_s.round(), e.slow_frames))
+            .collect();
+        assert_eq!(got, [(0, 4.0, 100), (1, 6.0, 50)]);
+        assert_eq!(stage(&a, "transport").n, 1950);
+        // The second one ends with frame 698, so its margin after ends with 708.
+        assert_eq!(a.transport_outside.unwrap().n, 1950 - 120 - 69);
+
+        // Slow frames of the warm-up do not count.
+        assert_eq!(analyze(&t, 5_000_000).episodes.len(), 1);
     }
 
     #[test]

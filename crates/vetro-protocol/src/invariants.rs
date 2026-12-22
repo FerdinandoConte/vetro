@@ -206,7 +206,7 @@ mod tests {
                         done = true;
                     }
                     Ok(_) => {}
-                    Err(e) => prop_assert!(false, "{e}"),
+                    Err(e) => prop_assert!(false, "{e:?}"),
                 }
             }
             prop_assert!(done);
@@ -305,7 +305,7 @@ mod tests {
                         delivered.push(id);
                     }
                     Ok(_) => {}
-                    Err(e) => prop_assert!(false, "{e}"),
+                    Err(e) => prop_assert!(false, "{e:?}"),
                 }
             }
             // Let every frame still in flight time out.

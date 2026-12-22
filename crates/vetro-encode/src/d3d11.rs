@@ -183,3 +183,25 @@ impl Bars {
         };
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The latency runs need a picture that changes in every frame, in luma a limited-range
+    /// decoder keeps (16 to 235).
+    #[test]
+    fn the_bars_are_eight_levels_and_move_one_bar_per_frame() {
+        let mut levels: Vec<u8> = (0..8).map(|bar| bar_luma(0, bar * BAR)).collect();
+        for seq in [0, 5, 7, u32::MAX - 1] {
+            for x in 0..16 * BAR {
+                assert_eq!(bar_luma(seq, x), bar_luma(seq, x / BAR * BAR), "flat bars");
+                assert_eq!(bar_luma(seq + 1, x), bar_luma(seq, x + BAR));
+            }
+        }
+        levels.sort_unstable();
+        levels.dedup();
+        assert_eq!(levels.len(), 8, "neighbours differ, so every frame does");
+        assert!(levels.iter().all(|l| (16..=235).contains(l)));
+    }
+}

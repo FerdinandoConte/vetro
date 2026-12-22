@@ -15,13 +15,13 @@ pub struct Stats {
     /// When the first frame since the decoder last put one out was complete; 0: none since.
     waiting_since_us: AtomicU64,
     reconnecting: AtomicBool,
+    network_lost: AtomicBool,
     frames_complete: AtomicU64,
     frames_decoded: AtomicU64,
     frames_lost: AtomicU64,
     fec_recovered: AtomicU64,
     decoder_drops: AtomicU64,
     keyframe_requests: AtomicU64,
-    stream_restarts: AtomicU64,
     bad_datagrams: AtomicU64,
     clock_offset_us: AtomicI64,
     /// 0 until the first clock sample, then the sample's RTT + 1.
@@ -36,9 +36,11 @@ pub struct StatsSnapshot {
     /// The host sent `Configure`: the session is set up and, on a first connection, the
     /// pairing is confirmed (the host redeems the token before it sends anything else).
     pub streaming: bool,
-    /// The host failed and the client is reconnecting (`session::run_reconnecting`), until the
-    /// next `Configure`.
+    /// The host failed or the network was lost, and the client is reconnecting
+    /// (`session::run_reconnecting`), until the next `Configure`.
     pub reconnecting: bool,
+    /// The last reason to reconnect was a lost network, not a host error.
+    pub network_lost: bool,
     /// Session clock at the last sign of life of the session thread (every 100 ms once it is
     /// connected); 0 before the first.
     pub alive_us: u64,
@@ -55,7 +57,6 @@ pub struct StatsSnapshot {
     /// Complete frames the decoder had no room for.
     pub decoder_drops: u64,
     pub keyframe_requests: u64,
-    pub stream_restarts: u64,
     /// Datagrams that failed to decode or reassemble (a host bug), discarded.
     pub bad_datagrams: u64,
     pub clock: Option<ClockEstimate>,
@@ -80,6 +81,7 @@ impl Stats {
         StatsSnapshot {
             streaming: self.streaming.load(Relaxed),
             reconnecting: self.reconnecting.load(Relaxed),
+            network_lost: self.network_lost.load(Relaxed),
             alive_us: self.alive_us.load(Relaxed),
             waiting_since_us: self.waiting_since_us.load(Relaxed),
             frames_complete: self.frames_complete.load(Relaxed),
@@ -88,7 +90,6 @@ impl Stats {
             fec_recovered: self.fec_recovered.load(Relaxed),
             decoder_drops: self.decoder_drops.load(Relaxed),
             keyframe_requests: self.keyframe_requests.load(Relaxed),
-            stream_restarts: self.stream_restarts.load(Relaxed),
             bad_datagrams: self.bad_datagrams.load(Relaxed),
             clock: (rtt > 0).then(|| ClockEstimate {
                 offset_us: self.clock_offset_us.load(Relaxed),
@@ -110,7 +111,8 @@ impl Stats {
         self.overlay.set_secure(false);
     }
 
-    pub(crate) fn set_reconnecting(&self) {
+    pub(crate) fn set_reconnecting(&self, network_lost: bool) {
+        self.network_lost.store(network_lost, Relaxed);
         self.reconnecting.store(true, Relaxed);
     }
 
@@ -129,9 +131,8 @@ impl Stats {
         self.waiting_since_us.store(0, Relaxed);
     }
 
-    pub(crate) fn set_lost(&self, lost: u64, restarts: u64) {
+    pub(crate) fn set_lost(&self, lost: u64) {
         self.frames_lost.store(lost, Relaxed);
-        self.stream_restarts.store(restarts, Relaxed);
     }
 
     pub(crate) fn decoder_drop(&self) {

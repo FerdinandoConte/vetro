@@ -29,6 +29,8 @@ mod marker;
 pub mod overlay;
 pub mod paired;
 mod pump;
+#[cfg(test)]
+mod regressions;
 pub mod source;
 pub mod telemetry;
 
@@ -613,8 +615,8 @@ impl Engine {
             ControlMessage::Capabilities(caps) => {
                 // shortcut: a later Capabilities (mode change) is ignored; the tablet reconnects
                 // to change mode. A second stream on one connection must continue the frame
-                // numbering across its `Configure` (section 7.1), or the client's new reassembler
-                // takes late fragments of the old stream for new frames.
+                // numbering across its `Configure` (section 7.1, ADR-0019), or the client's new
+                // reassembler takes late fragments of the old stream for new frames.
                 if stream.is_none() {
                     *stream = Some(self.start_stream(s, caps).await?);
                 }

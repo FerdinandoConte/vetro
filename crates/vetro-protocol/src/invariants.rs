@@ -16,6 +16,7 @@ mod tests {
         MAX_INPUT_EVENTS, PairToken, PointerAction, PointerEvent, PointerTool, Profile,
         StreamMessage, TelemetryMessage, decode_framed, encode_framed,
     };
+    use crate::reassembly::is_newer;
     use crate::version::{Version, negotiate};
     use crate::{
         DecodeError, Fragmenter, MAX_FRAGMENT_PAYLOAD, MAX_FRAGMENTS, MAX_FRAME_BYTES, PushOutcome,
@@ -271,10 +272,10 @@ mod tests {
     proptest! {
         #![proptest_config(cases(64))]
 
-        /// P-7 (reassembly, tested from outside, PR #82 owns the file): with a +1 host
-        /// numbering and only local reordering, delivered frames come out with strictly
-        /// increasing ids and their exact bytes, no restart is ever detected, and every frame
-        /// id up to the newest finished one is either delivered or counted lost, exactly once.
+        /// P-7 (reassembly, tested from outside): with a +1 host numbering and only local
+        /// reordering, delivered frames come out with strictly increasing ids and their exact
+        /// bytes, and every frame id up to the newest finished one is either delivered or counted
+        /// lost, exactly once.
         #[test]
         fn p7_every_frame_is_delivered_or_lost_exactly_once(
             sizes in proptest::collection::vec(0usize..4000, 1..48),
@@ -311,13 +312,72 @@ mod tests {
                 now += r.expire_period_us();
                 r.expire(now);
             }
-            prop_assert_eq!(r.stream_restarts(), 0);
             let newest = delivered.iter().copied().chain(r.last_lost_frame()).max().unwrap();
             prop_assert_eq!(
                 delivered.len() as u64 + r.lost_frames(),
                 u64::from(newest) + 1,
                 "delivered {:?} lost {} newest {}", delivered, r.lost_frames(), newest
             );
+        }
+
+        /// P-17 (#80, ADR-0019): `head` is done and `head + 1` in flight when a whole frame from
+        /// `back` ids earlier arrives, then the rest of `head + 1`. Before ADR-0019 a `back` over
+        /// 64 read as a numbering restart, and the rest of `head + 1` as about `back` lost frames.
+        /// Up to 64 frame intervals after `head`: later the watchdog may act, by design.
+        #[test]
+        fn p17_a_backward_jump_loses_nothing(
+            head: u32,
+            back in prop_oneof![1u32..=2_000, 1u32..=1 << 31],
+            now in 0u64..=64 * 8_333,
+        ) {
+            let mut f = Fragmenter::new();
+            let mut frame = |id: u32, len: usize| -> Vec<Vec<u8>> {
+                let info = FrameInfo { frame_id: id, flags: FrameFlags::empty(), capture_ts_us: 0 };
+                f.fragment(info, &vec![1; len], 1200, 0).expect("fits").map(<[u8]>::to_vec).collect()
+            };
+            let next = head.wrapping_add(1);
+            let in_flight = frame(next, 5_000);
+            let mut wire = vec![(0, frame(head, 10).remove(0)), (now, in_flight[0].clone())];
+            wire.extend(frame(head.wrapping_sub(back), 10).into_iter().map(|d| (now, d)));
+            wire.extend(in_flight[1..].iter().map(|d| (now, d.clone())));
+
+            let mut r = Reassembler::new(ReassemblerConfig::for_refresh(120_000));
+            let mut delivered = Vec::new();
+            for (at, d) in &wire {
+                let Ok(Datagram::Video { header, payload }) = decode_datagram(d) else {
+                    panic!("bad datagram");
+                };
+                if let Ok(PushOutcome::Complete(got)) = r.push(*at, &header, payload) {
+                    delivered.push(got.info.frame_id);
+                }
+            }
+            for k in 1..=8 {
+                r.expire(now + k * r.expire_period_us());
+            }
+            prop_assert_eq!(r.lost_frames(), 0, "delivered {:?}", delivered);
+            prop_assert_eq!(delivered, [head, next]);
+        }
+
+        /// P-18: `is_newer` depends only on the wrapped distance, which
+        /// `p18_is_newer_every_distance` covers in full.
+        #[test]
+        fn p18_is_newer_depends_only_on_the_distance(a: u32, b: u32) {
+            prop_assert_eq!(is_newer(a, b), is_newer(a.wrapping_sub(b), 0));
+        }
+    }
+
+    /// P-18: over all 2^32 distances, exactly one of two ids is newer, except when they are equal
+    /// or 2^31 apart: then neither is.
+    /// `cargo test --release -p vetro-protocol p18 -- --ignored`
+    #[test]
+    #[ignore = "over a minute in a debug build"]
+    fn p18_is_newer_every_distance() {
+        for d in 0..=u32::MAX {
+            // Without it the optimiser folds the whole loop away.
+            let d = std::hint::black_box(d);
+            let (ahead, behind) = (is_newer(d, 0), is_newer(0, d));
+            assert_eq!(ahead, (1..1 << 31).contains(&d), "{d}");
+            assert_eq!(behind, d > 1 << 31, "{d}");
         }
     }
 

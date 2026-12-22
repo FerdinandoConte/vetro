@@ -1,0 +1,11 @@
+# revert: docs/quality/reverts/80-restart-detection.patch
+# cargo test -p vetro-protocol --lib p17
+   Compiling vetro-protocol v0.0.0 (%USERPROFILE%/Progetto_senza_nome/.claude/worktrees/agent-a8408cd58cab1d66c/crates/vetro-protocol)
+test invariants::tests::p17_a_backward_jump_loses_nothing ... FAILED
+thread 'invariants::tests::p17_a_backward_jump_loses_nothing' (17908) panicked at crates/vetro-protocol/src/invariants.rs:272:5:
+Test failed: assertion failed: `(left == right)`
+  left: `67`,
+ right: `0`: delivered [0, 4294967231] at crates/vetro-protocol/src/invariants.rs:357.
+minimal failing input: head = 0, back = 65, now = 0
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 83 filtered out; finished in 0.02s
+# exit 101

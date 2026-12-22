@@ -181,33 +181,6 @@ engine's teardown cannot mark a quiet run NOISY (#115). With no CPU reading at a
 `cpu_load_pct` -1 and `bench_ok` false. The
 summary's commit gets `-dirty` only when a tracked file is changed; untracked files do not count.
 
-## Automatic motion (`-Pattern desktop -MoveWindow`, #103)
-
-Five seconds after the tablet connects, the driver opens one window on the virtual monitor and
-moves it for `-Seconds`: half the monitor's width and height, 600 and 400 pixels a second, bouncing
-between the edges.
-
-- **Which monitor:** the one whose adapter has the driver's hardware id (`Root\MttVDD`), as
-  `vetro-display` finds it. None, more than one, or one that copies another monitor (Duplicate): a
-  message, exit 3 and no window. Before every step the window checks that this monitor is still
-  under it, at the same place and size; if not, it closes and the run stops with exit 3. When
-  Windows itself moves windows (a monitor that goes away), this one stays where it is. If the
-  layout changes while it is open, it can show for one step (under 10 ms) at its old coordinates.
-- **What it never does:** take the focus, show a taskbar button, touch another window, send input,
-  change a display setting. It is above the other windows of the virtual monitor, so a maximised
-  program there does not hide it.
-- **When it goes away:** after `-Seconds`, when the engine exits, on Ctrl+C or an error, and with
-  the driver's process if that is killed (it is a thread of it).
-- **Pace:** a high-resolution waitable timer, at 1.25 steps per refresh: the timer and the monitor
-  do not run in step, and one step per refresh would leave some refreshes with nothing new. The
-  summary gives the CPU cost of the thread; the work of the desktop window manager is not in it.
-- **Phases:** they start at the first frame the engine wrote after the first move. The window stops
-  40 ms before the end of a moving phase and starts 40 ms late (the first one on time), so none of
-  its frames counts as still; the frame rate while moving reads up to 0.8 % low for it. Frames in a
-  still phase are forced keyframes or something else that changed there, such as the taskbar clock.
-- **The PC's screen must be on and unlocked:** Windows composes no desktop otherwise. No frame after
-  the first move stops the run with exit 3.
-
 ## Files
 
 Each run writes `bench/hil/raw/<time>/` (git-ignored): `guard-start.json`, `guard-end.json`,
@@ -256,6 +229,33 @@ Per stage: p50, p95 and p99 are each the median of the five runs, n the smallest
 the spread S (max − min) of the five p99s; a stage missing in any run is `null` and never gates.
 Per transport: the median frame rate and R_base (the largest per-session min RTT of the runs).
 Times are ms.
+
+## Automatic motion (`-Pattern desktop -MoveWindow`, #103)
+
+Five seconds after the tablet connects, the driver opens one window on the virtual monitor and
+moves it for `-Seconds`: half the monitor's width and height, 600 and 400 pixels a second, bouncing
+between the edges.
+
+- **Which monitor:** the one whose adapter has the driver's hardware id (`Root\MttVDD`), as
+  `vetro-display` finds it. None, more than one, or one that copies another monitor (Duplicate): a
+  message, exit 3 and no window. Before every step the window checks that this monitor is still
+  under it, at the same place and size; if not, it closes and the run stops with exit 3. When
+  Windows itself moves windows (a monitor that goes away), this one stays where it is. If the
+  layout changes while it is open, it can show for one step (under 10 ms) at its old coordinates.
+- **What it never does:** take the focus, show a taskbar button, touch another window, send input,
+  change a display setting. It is above the other windows of the virtual monitor, so a maximised
+  program there does not hide it.
+- **When it goes away:** after `-Seconds`, when the engine exits, on Ctrl+C or an error, and with
+  the driver's process if that is killed (it is a thread of it).
+- **Pace:** a high-resolution waitable timer, at 1.25 steps per refresh: the timer and the monitor
+  do not run in step, and one step per refresh would leave some refreshes with nothing new. The
+  summary gives the CPU cost of the thread; the work of the desktop window manager is not in it.
+- **Phases:** they start at the first frame the engine wrote after the first move. The window stops
+  40 ms before the end of a moving phase and starts 40 ms late (the first one on time), so none of
+  its frames counts as still; the frame rate while moving reads up to 0.8 % low for it. Frames in a
+  still phase are forced keyframes or something else that changed there, such as the taskbar clock.
+- **The PC's screen must be on and unlocked:** Windows composes no desktop otherwise. No frame after
+  the first move stops the run with exit 3.
 
 ## Limits
 

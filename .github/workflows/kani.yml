@@ -49,4 +49,4 @@ jobs:
           echo "$KANI_BUNDLE_SHA256  $bundle" | sha256sum --check --strict
           cargo +stable install kani-verifier --version "$KANI_VERSION" --locked
           cargo kani setup --use-local-bundle "$PWD/$bundle"
-      - run: cargo kani -p ${{ matrix.package }}
+      - run: cargo kani -p ${{ matrix.package }} -Z unstable-options --harness-timeout 10m --output-format terse

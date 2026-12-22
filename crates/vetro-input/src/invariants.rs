@@ -123,10 +123,11 @@ mod tests {
 /// `cargo kani -p vetro-input` (see `docs/quality/invariants.md`).
 #[cfg(kani)]
 mod proofs {
-    use crate::Rect;
+    use crate::{Rect, axis};
 
+    /// `map` is `axis` on each side, so the two harnesses below hold for both coordinates.
     #[kani::proof]
-    fn i1_any_position_maps_inside_any_rectangle() {
+    fn i1_map_is_axis_on_each_side() {
         let r = Rect {
             left: kani::any(),
             top: kani::any(),
@@ -135,12 +136,21 @@ mod proofs {
         };
         let (vx, vy): (u16, u16) = (kani::any(), kani::any());
         let (x, y) = r.map(vx, vy);
-        let last =
-            |o: i32, s: u32| (i64::from(o) + i64::from(s.saturating_sub(1))).min(i32::MAX.into());
-        assert!(i64::from(x) >= i64::from(r.left) && i64::from(x) <= last(r.left, r.width));
-        assert!(i64::from(y) >= i64::from(r.top) && i64::from(y) <= last(r.top, r.height));
-        if vx < u16::MAX {
-            assert!(r.map(vx + 1, vy).0 >= x);
-        }
+        assert!(x == axis(r.left, r.width, vx) && y == axis(r.top, r.height, vy));
+    }
+
+    #[kani::proof]
+    fn i1_any_position_maps_inside_any_rectangle() {
+        let (origin, size, v): (i32, u32, u16) = (kani::any(), kani::any(), kani::any());
+        let x = i64::from(axis(origin, size, v));
+        let last = i64::from(origin) + i64::from(size.saturating_sub(1));
+        assert!(x >= i64::from(origin) && x <= last.min(i32::MAX.into()));
+    }
+
+    #[kani::proof]
+    fn i1_positions_never_go_backwards() {
+        let (origin, size, v): (i32, u32, u16) = (kani::any(), kani::any(), kani::any());
+        kani::assume(v < u16::MAX);
+        assert!(axis(origin, size, v + 1) >= axis(origin, size, v));
     }
 }

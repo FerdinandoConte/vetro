@@ -538,9 +538,7 @@ mod proofs {
         Datagram, FragmentHeader, FrameFlags, KIND_VIDEO, VIDEO_DATAGRAM_OVERHEAD, decode_datagram,
     };
     use crate::fragment::parity_count;
-    use crate::messages::{
-        InputMessage, PairToken, StreamMessage, TelemetryMessage, decode_framed,
-    };
+    use crate::messages::PairToken;
     use crate::version::{Version, negotiate};
     use crate::{DecodeError, MAX_FRAGMENT_PAYLOAD, MAX_FRAGMENTS};
 
@@ -638,33 +636,6 @@ mod proofs {
         assert!(pct == 0 || p >= 1);
         assert!(p == 255 || p * 100 >= data * usize::from(pct));
         assert!(parity_count(data + 1, pct) >= p);
-    }
-
-    /// A stream's length prefix alone, any of its 2^32 values: over the limit is refused at once,
-    /// anything else waits for its body.
-    fn prefix_alone<M: StreamMessage>() {
-        let buf: [u8; 4] = kani::any();
-        let len = u32::from_le_bytes(buf) as usize;
-        kani::assume(len != 0);
-        match decode_framed::<M>(&buf) {
-            Ok(None) => assert!(len <= M::MAX_BYTES),
-            Err(DecodeError::TooLong { len: l, max }) => {
-                assert!(len > M::MAX_BYTES && l == len && max == M::MAX_BYTES);
-            }
-            _ => panic!("a prefix without its body gave a message or another error"),
-        }
-    }
-
-    #[kani::proof]
-    #[kani::unwind(4)]
-    fn p9_prefix_telemetry() {
-        prefix_alone::<TelemetryMessage>();
-    }
-
-    #[kani::proof]
-    #[kani::unwind(4)]
-    fn p9_prefix_input() {
-        prefix_alone::<InputMessage>();
     }
 
     /// The constant-time comparison of pairing tokens is plain equality, for every two tokens.

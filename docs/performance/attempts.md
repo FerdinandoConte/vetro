@@ -2,7 +2,7 @@
 
 What was tried to make each software stage faster, with its numbers, whether it was kept or not. A speed-up here is always of **one stage**, never end to end; [the last section](#what-the-kept-changes-add-up-to) says what they add up to.
 
-Machine: Galaxy Book2 Pro 360 (i7-1260P, Iris Xe), on AC, 2026-12-22 05:57–07:10, PC idle unless a table says otherwise (`tools/idle-guard.ps1`). Values are medians (lowest–highest). The tablet's CPU was not measured.
+Machine: Galaxy Book2 Pro 360 (i7-1260P, Iris Xe), on AC, 2026-12-22 05:57–07:10, PC idle unless a table says otherwise (`tools/idle-guard.ps1`). Values are medians (lowest–highest). The tablet's CPU was not measured. The benches `fec_attempts` and `copy_bench`, with the rejected code and the raw output behind sections 1 to 4, are on the branch [`m1/131-fec-bench`](https://github.com/FerdinandoConte/vetro/tree/m1/131-fec-bench), which is not for merge.
 
 | Attempt | Stage alone, before → after | Verdict |
 |---|---|---|
@@ -17,13 +17,14 @@ Machine: Galaxy Book2 Pro 360 (i7-1260P, Iris Xe), on AC, 2026-12-22 05:57–07:
 
 ## 1. FEC recovery
 
-`fec_attempts` (`cargo run --release -p vetro-protocol --example fec_attempts`), 06:53, CPU 2 % at the start, `bench_ok: true`, 7 repetitions, 1178-byte shards, hot caches. "Before" is `reed-solomon-simd`'s decoder. Times in µs; "85+9" is data + parity shards.
+`fec_attempts` ([raw output](https://github.com/FerdinandoConte/vetro/blob/m1/131-fec-bench/docs/performance/raw/fec_attempts-hot-2026-12-22.txt)), 06:53, CPU 2 % at the start, `bench_ok: true`, 7 repetitions, 1178-byte shards, hot caches. "Before" is `reed-solomon-simd`'s decoder. Times in µs; "85+9" is data + parity shards.
 
 | Hypothesis | Change | Shape, missing | Before | After | Verdict |
 |---|---|---|---|---|---|
 | The time goes into a 65 536-point transform that depends only on the loss pattern | the same decoder, that transform only over the positions in use | 85+9, 8 | 208.9 (195.0–214.8) | 64.3 (59.7–173.5) | kept for many losses |
 | | | 849+85, 85 | 929.7 (831.1–1028.0) | 782.0 (757.1–1055.0) | kept; the ranges overlap |
-| One or two lost shards need no transform | direct sum over the received shards | 85+9, 1 | 215.3 (199.1–230.1) | 7.0 (6.8–8.2) | kept |
+| One or two lost shards need no transform | direct sum over the received shards | 26+2, 1 | 151.4 (141.6–159.3) | 2.0 (1.8–2.2) | kept |
+| | | 85+9, 1 | 215.3 (199.1–230.1) | 7.0 (6.8–8.2) | kept |
 | | | 849+85, 1 | 1024.6 (868.3–2167.8) | 84.9 (70.2–107.8) | kept |
 | For a few more, encode again and solve on the parity | syndrome method | 85+9, 5 | 216.5 (209.9–223.5) | 21.0 (17.0–22.7) | kept |
 | | | 849+85, 42 | 870.5 (814.3–1153.4) | 433.7 (404.0–465.9) | kept |
@@ -66,7 +67,7 @@ The numbers of the streamed encoder come from code that is no longer in the tree
 
 ## 4. Encode tail
 
-This is the largest real lever: HIL encode p99 is 20–34 ms against a p50 of about 7 ms. All of it was measured with `encode_tail` (branch `m1/131-encode-tail`): the encoder alone with the `gpu-bars` pattern, 2960 × 1848 at 120 Hz, variants taking turns inside one run. No administrator rights are needed for any reading: GPU clock from `D3DKMTQueryAdapterInfo`, package power from Windows' energy meter (RAPL), idle states from the *Processor Information* counters.
+This is the largest real lever: HIL encode p99 is 21–29 ms against a p50 of 5.5–7.1 ms (USB and Wi-Fi runs linked in [`floors.md`](floors.md)). All of it was measured with `encode_tail` (branch `m1/131-encode-tail`): the encoder alone with the `gpu-bars` pattern, 2960 × 1848 at 120 Hz, variants taking turns inside one run. No administrator rights are needed for any reading: GPU clock from `D3DKMTQueryAdapterInfo`, package power from Windows' energy meter (RAPL), idle states from the *Processor Information* counters.
 
 With the PC idle the bench reproduces what HIL shows (2026-12-22 05:57–05:59, CPU 2 %): p50 6.6–7.7 ms, p99 24–28 ms, 6–12 % of frames over 12 ms, 107–116 fps. The iGPU clock reads 0 (parked) on most frames and averages 130–320 MHz of 1400. Reading the clock changes nothing (`no-clock` below).
 
@@ -140,8 +141,8 @@ No variant or counter explains why the thread works. What was ruled out, and wha
 
 - **End to end, p50: nothing measurable.** The FEC change acts only on frames that lost a fragment, and the HIL runs linked in [`floors.md`](floors.md) lost none. The keep-awake thread does not move the encode p50.
 - **End to end, p99: not measured.** The encoder alone goes from 20.4 to 9.1 ms. Encode is the largest part of the gap between total p50 and p99, so total p99 should fall, but only the HIL A/B of PR #150 can say by how much, and only with the switch on.
-- **The largest per-stage factor is about 10×** at a normal frame size (9.8× in the reassembler), 80× in the decoder alone for the smallest case measured, one missing shard of a 30 KB frame (151.4 → 1.9 µs). Not 100×.
-- **100× end to end cannot be reached with software.** Total p50 is 18.0 ms on USB, so 100× is 0.18 ms. The two hardware codecs alone take about 7 and 8 ms per frame. If every software stage took no time at all, the total would fall by less than 1 % ([`floors.md`](floors.md)). It would need an encoder and a decoder about 100× faster, a link with almost no queueing, and more than 120 Hz, since one frame lasts 8.33 ms.
+- **The largest per-stage factor is about 10×** at a normal frame size (9.8× in the reassembler), about 75× in the decoder alone for the smallest case in section 1, one missing shard of a 26+2 frame. Not 100×.
+- **100× end to end cannot be reached with software.** Total p50 is 18.0 ms on USB, so 100× is 0.18 ms. The two hardware codecs alone take about 7 and 8 ms per frame. Send, client queue and present together are 0.12–0.20 ms, 0.7–1.1 % of it. Transport is another 2.5–2.7 ms; how much of that is software is not measured, but even all of it would leave the total above 15 ms ([`floors.md`](floors.md)). 100× would need an encoder and a decoder about 100× faster, a link with almost no queueing, and more than 120 Hz, since one frame lasts 8.33 ms.
 
 ## Still open
 

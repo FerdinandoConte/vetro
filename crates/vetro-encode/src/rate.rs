@@ -12,10 +12,7 @@
 //!   an unused target is not probed up either. The next busy report decides.
 //! - **Overuse** (delay grew by [`OVERUSE_US`] or more, or loss before FEC reached
 //!   [`HEAVY_LOSS_PERMILLE`]): back off to [`BACKOFF`] × the lower of the target and the
-//!   received rate, never below half the target in one step. A delay rise alone needs two
-//!   reports in a row: in one report it is as often a hiccup (a busy PC, Wi-Fi) that the next
-//!   report takes back (#173). Heavy loss, or less than [`SHORTFALL`] of the sent rate
-//!   arriving, cuts at the first report. A cut opens a hold of
+//!   received rate, never below half the target in one step. A cut opens a hold of
 //!   [`HOLD_US`] (no probing) and a ceiling at the rate the link delivered while congested:
 //!   probing stops at [`CEILING_MARGIN`] × that ceiling for [`CEILING_US`].
 //! - **No compounding:** the next cut waits until the last one is live in the encoder and one
@@ -47,9 +44,6 @@ pub const OVERUSE_US: i32 = 2_000;
 /// Loss before FEC (per mille) that counts as congestion even without a delay signal: above
 /// this the 25 % FEC ceiling is close to overwhelmed.
 pub const HEAVY_LOSS_PERMILLE: u16 = 100;
-/// Below this share of the sent rate arriving, a delay rise is a queue at the first report. Not
-/// closer to 1: the host and the client count over windows a frame or two apart.
-pub const SHORTFALL: f64 = 0.7;
 /// Back-off factor applied to the delivered rate.
 pub const BACKOFF: f64 = 0.85;
 /// Largest cut in one report: never below this fraction of the current target.
@@ -171,10 +165,8 @@ impl RateController {
             let measured_at_last_cut = (self.live == self.applied
                 && now_us >= self.live_us.saturating_add(interval))
                 || now_us >= self.applied_us.saturating_add(ACTUATOR_TIMEOUT_US);
-            let plain = fb.loss_permille >= HEAVY_LOSS_PERMILLE
-                || received < f64::from(sent_kbps) * SHORTFALL;
-            let allowed = measured_at_last_cut
-                && (self.last_overuse || (plain && now_us >= self.hold_until_us));
+            let allowed =
+                measured_at_last_cut && (now_us >= self.hold_until_us || self.last_overuse);
             self.last_overuse = true;
             if allowed {
                 // Never above what the encoder was told: a waiting increase is not a base.
@@ -368,26 +360,11 @@ mod tests {
     fn inside_the_hold_a_lone_spike_does_not_cut() {
         let mut rc = RateController::new(MAX, true);
         let mut now = 0;
-        run(&mut rc, &mut now, 1, &fb(5_000, 0, 30_000));
+        run(&mut rc, &mut now, 1, &fb(5_000, 0, 40_000));
         let after_cut = rc.bitrate_kbps();
         run(&mut rc, &mut now, 1, &fb(0, 0, after_cut));
         assert!(run(&mut rc, &mut now, 1, &fb(5_000, 0, after_cut)).is_empty());
         assert_eq!(rc.bitrate_kbps(), after_cut);
-    }
-
-    /// #173: a busy PC (or one Wi-Fi hiccup) delays the frames of one report; the next ones are
-    /// back in time, and everything sent arrives. That is no queue, however large the rise.
-    #[test]
-    fn a_delay_rise_that_does_not_last_never_cuts() {
-        let mut rc = RateController::new(MAX, false);
-        let mut now = 0;
-        for i in 0..600 {
-            let g = [97_000, -97_000, 0, 2_500, 0][i % 5];
-            assert!(run(&mut rc, &mut now, 1, &fb(g, 0, MAX * 9 / 10)).is_empty());
-        }
-        // The same rise in two reports in a row is a queue.
-        let cuts = run(&mut rc, &mut now, 2, &fb(2_500, 0, MAX * 9 / 10));
-        assert_eq!(cuts, [38_250], "0.85 × the received rate");
     }
 
     #[test]
@@ -454,7 +431,7 @@ mod tests {
         assert_eq!(rc.bitrate_kbps(), MAX / 20);
         // A zero-length interval probes nothing.
         let mut rc = RateController::new(MAX, true);
-        rc.on_feedback(&fb(5_000, 0, 30_000), 0, MAX);
+        rc.on_feedback(&fb(5_000, 0, 40_000), 0, MAX);
         let zero = LinkFeedback {
             interval_us: 0,
             ..fb(0, 0, 40_000)
@@ -554,7 +531,7 @@ mod tests {
         // (it used to follow 512 ms later).
         let overuse = |t: u64| match t {
             0 => Some(fb(0, 0, MAX)),
-            400_000 => Some(fb(5_000, 0, 30_000)),
+            400_000 => Some(fb(5_000, 0, 40_000)),
             _ => None,
         };
         let (_, cuts, changes) = run(false, &overuse);

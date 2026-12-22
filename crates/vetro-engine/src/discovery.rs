@@ -127,6 +127,21 @@ pub fn interfaces() -> Vec<Nic> {
     out
 }
 
+/// The name (on Windows a GUID) of the Wi-Fi adapter that has the address `ip`; `None` if `ip`
+/// belongs to another kind of adapter, such as a cable.
+pub fn wifi_adapter(ip: IpAddr) -> Option<String> {
+    let IpAddr::V4(ip) = ip.to_canonical() else {
+        return None;
+    };
+    netdev::get_interfaces()
+        .into_iter()
+        .find(|i| {
+            i.if_type == netdev::interface::types::InterfaceType::Wireless80211
+                && i.ipv4.iter().any(|net| net.addr() == ip)
+        })
+        .map(|i| i.name)
+}
+
 /// [`suitable`] over the machine's interfaces now.
 pub fn lan_ipv4s() -> Vec<Ipv4Addr> {
     suitable(&interfaces())

@@ -110,8 +110,36 @@ struct Stream {
     overlay: Option<Arc<Overlay>>,
     /// Sequence number of the last cursor position sent.
     cursor_seq: u32,
+    /// Keeps the PC's Wi-Fi from scanning while the stream runs (#154).
+    #[cfg(windows)]
+    _wlan: Option<vetro_wlan::Streaming>,
     /// Last, so the source has stopped when the monitor's grace period starts.
     _monitor: Option<Lease>,
+}
+
+/// Media streaming mode on the Wi-Fi adapter that carries the session, if it is switched on. An
+/// error is logged and the stream runs without it. Blocks on the WLAN service.
+#[cfg(windows)]
+fn wlan_streaming(local: Option<std::net::IpAddr>) -> Option<vetro_wlan::Streaming> {
+    if std::env::var_os("VETRO_WLAN_STREAMING").is_none_or(|v| v != "1") {
+        return None;
+    }
+    let Some(adapter) = local.and_then(discovery::wifi_adapter) else {
+        log(format_args!(
+            "media streaming mode: the session is not on Wi-Fi"
+        ));
+        return None;
+    };
+    match vetro_wlan::Streaming::start(&adapter) {
+        Ok(s) => {
+            log(format_args!("Wi-Fi media streaming mode on"));
+            Some(s)
+        }
+        Err(e) => {
+            log(format_args!("Wi-Fi media streaming mode: {e}"));
+            None
+        }
+    }
 }
 
 impl Stream {
@@ -709,6 +737,11 @@ impl Engine {
         };
         send_control(s, &ControlMessage::Configure(configure)).await?;
         let overlay = source.overlay();
+        #[cfg(windows)]
+        let wlan = {
+            let local = s.local_ip();
+            tokio::task::spawn_blocking(move || wlan_streaming(local)).await
+        };
         Ok(Stream {
             pump: Pump::start(source, self.clock)?,
             rate: RateController::new(kbps, live_retarget),
@@ -716,6 +749,8 @@ impl Engine {
             monitor: monitor_name,
             overlay,
             cursor_seq: 0,
+            #[cfg(windows)]
+            _wlan: wlan.unwrap_or_default(),
             _monitor: lease,
         })
     }
@@ -1253,6 +1288,8 @@ mod tests {
             monitor: None,
             overlay: None,
             cursor_seq: 0,
+            #[cfg(windows)]
+            _wlan: None,
             _monitor: None,
         });
         let (_keep, mut c, mut rx) = telemetry_pair().await;

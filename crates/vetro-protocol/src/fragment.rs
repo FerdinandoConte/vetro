@@ -213,6 +213,14 @@ mod tests {
         warm_up_fec().expect("second warm-up");
     }
 
+    /// The engine logs a failed warm-up with this text.
+    #[test]
+    fn a_reed_solomon_failure_keeps_its_cause() {
+        let cause = reed_solomon_simd::Error::InvalidShardSize { shard_bytes: 7 };
+        let text = FragmentError::from(cause).to_string();
+        assert!(text.contains(&cause.to_string()), "{text}");
+    }
+
     #[test]
     fn datagrams_are_equal_size_and_within_the_limit() {
         let frame: Vec<u8> = (0..10_000u32).map(|i| i as u8).collect();

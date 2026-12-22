@@ -54,15 +54,26 @@ Source: a HIL run on the reference hardware (real tablet, real PC) of 2026-12-20
 | Decode (tablet) | 6.9 – 7.2 | 10.5 – 12.2 |
 | **Total, capture to the tablet's render call** | **≈ 19 – 20** | **36 – 52** |
 
-**This is not glass-to-glass.** "Total" runs from the start of capture to the moment the tablet hands the frame to its display; it leaves out the panel's own vsync wait and scan-out, so real glass-to-glass latency is higher (ARCHITECTURE R12). The glass-to-glass SLO for Wi-Fi is p50 ≤ 30 ms and p99 ≤ 80 ms ([ADR-0012](docs/adr/0012-latency-slo-measurement.md)); it is checked with a high-speed camera, and that camera measurement of Vetro has not been done yet. The p99 moves from run to run with the Wi-Fi tail. There are no valid USB numbers yet: the earlier runs labelled USB went over Wi-Fi.
+**This is not glass-to-glass.** "Total" runs from the start of capture to the moment the tablet hands the frame to its display; it leaves out the panel's own vsync wait and scan-out, so real glass-to-glass latency is higher (ARCHITECTURE R12). The glass-to-glass SLO for Wi-Fi is p50 ≤ 30 ms and p99 ≤ 80 ms ([ADR-0012](docs/adr/0012-latency-slo-measurement.md)); it is checked with a high-speed camera, and that camera measurement of Vetro has not been done yet. The p99 moves from run to run with the Wi-Fi tail.
+
+**Over the cable (USB tethering).** Five valid runs of 2026-12-21 on `main` d66165c, `gpu-bars`, 2960×1848 at 120 Hz, 120 s per run, with the PC's own Wi-Fi disconnected ([the five runs](https://github.com/FerdinandoConte/vetro/issues/14#issuecomment-7907778640), [per-stage tables](https://github.com/FerdinandoConte/vetro/issues/14#issuecomment-7922271673)):
+
+| Stage (ms) | p50 | p99 |
+|---|---|---|
+| Encode (GPU) | 6.8 – 7.1 | 26.6 – 28.9 |
+| Transport (USB) | 2.5 – 2.7 | 5.0 – 5.8 |
+| Decode (tablet) | 8.0 – 8.1 | 11.7 – 12.9 |
+| **Total, capture to the tablet's render call** | **17.9 – 18.2** | **40.1 – 43.1** |
+
+The USB SLO is p50 ≤ 20 ms and p99 ≤ 40 ms (ADR-0012): p50 is within it, p99 is just over it in every run, mostly because of encode. Earlier runs labelled USB went over Wi-Fi and are not used.
 
 Also measured live on the real desktop (2026-12-20, [#23](https://github.com/FerdinandoConte/vetro/issues/23)): a still desktop produces 0 frames, a moving window about 109 frames/s (lid closed, virtual monitor the only screen), capture p50 0.4 ms. Touch/pen injection on the PC takes p50 0.80 ms, p99 6.87 ms (last probe run on the PR head, [#24](https://github.com/FerdinandoConte/vetro/issues/24)).
 
 ## Known limitations
 - **Administrator windows ignore touch and pen** (Task Manager, installers, UAC prompts): Windows blocks input from a normal program into them (UIPI). A privileged service lifts this later ([ADR-0009](docs/adr/0009-input-injection.md)).
 - **Password, PIN and UAC screens are not shown:** Windows does not allow copying the secure desktop, so the tablet keeps the last picture and shows a banner until you close the prompt. While the PC is locked (Win+L) the tablet is black: Windows shows the lock screen only on the primary display.
-- **No glass-to-glass number yet**, and no USB number: see above.
-- **USB tethering** ([#28](https://github.com/FerdinandoConte/vetro/issues/28), in review) needs a one-time administrator step so Windows does not send your Internet traffic through the tablet.
+- **No glass-to-glass number yet:** see above.
+- **USB tethering** ([#28](https://github.com/FerdinandoConte/vetro/issues/28)) is merged and measured over the cable, but it has not yet been checked that Vetro picks the cable while the PC's Wi-Fi is also on. It needs one-time administrator steps: a setting so Windows does not send your Internet traffic through the tablet, and a firewall rule for the cable ([ADR-0023](docs/adr/0023-tethering-firewall-rule.md)).
 - **The virtual monitor after a PC restart** with a tablet connected is not measured ([ADR-0021](docs/adr/0021-vdd-control-through-windows.md)). If a monitor nobody sees stays on, press **Win+P** and choose **PC screen only**.
 - **Unsigned for now:** the installer and the APK are not signed; releases wait for the owner's signing setup ([#29](https://github.com/FerdinandoConte/vetro/issues/29)).
 - **Open M1 issues** that can affect you: [#86](https://github.com/FerdinandoConte/vetro/issues/86) (picture shape in unusual windows, device check pending), [#99](https://github.com/FerdinandoConte/vetro/issues/99) (picture after a session ends, device check pending), [#103](https://github.com/FerdinandoConte/vetro/issues/103) (thread priority), [#114](https://github.com/FerdinandoConte/vetro/issues/114) (USB bitrate), and the milestone's tracking issue [#14](https://github.com/FerdinandoConte/vetro/issues/14).

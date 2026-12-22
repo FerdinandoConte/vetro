@@ -1,0 +1,42 @@
+diff --git a/crates/vetro-client/src/session.rs b/crates/vetro-client/src/session.rs
+index 7f503ca..0b39873 100644
+--- a/crates/vetro-client/src/session.rs
++++ b/crates/vetro-client/src/session.rs
+@@ -124,8 +124,7 @@ fn retry(e: &Error, configured: bool, before: Option<Cause>) -> Option<Cause> {
+         {
+             Some(Cause::NetworkLost)
+         }
+-        // An answer, not a failing host: the same app would get it again.
+-        Error::Transport(e) if e.is_version_mismatch() => None,
++        // REVERT #176: a version mismatch is retried like a failing host.
+         // The host is still failing: the engine restarts, or an older one closes with code 1
+         // when its encoder does not open. A rejected handshake (the device was unpaired, or the
+         // pin no longer matches) will not heal by retrying.
+diff --git a/crates/vetro-ipc/src/pipe.rs b/crates/vetro-ipc/src/pipe.rs
+index 1322716..eb194cf 100644
+--- a/crates/vetro-ipc/src/pipe.rs
++++ b/crates/vetro-ipc/src/pipe.rs
+@@ -62,7 +62,8 @@ pub fn label_at_least_medium(sddl: &str) -> bool {
+     };
+     let ace = sddl[start + 1..].split(')').next().unwrap_or("");
+     let fields: Vec<&str> = ace.split(';').collect();
+-    if fields.len() != 6 || !fields[1].is_empty() {
++    // REVERT #176: the ACE flags are ignored.
++    if fields.len() != 6 {
+         return false;
+     }
+     match fields[5] {
+diff --git a/crates/vetro-transport/src/channel.rs b/crates/vetro-transport/src/channel.rs
+index 9469ba8..30b5b4b 100644
+--- a/crates/vetro-transport/src/channel.rs
++++ b/crates/vetro-transport/src/channel.rs
+@@ -67,7 +67,8 @@ impl Unread {
+         let Some((msg, used)) = decode_framed(&self.buf[self.start..])? else {
+             return Ok(None);
+         };
+-        self.start += used;
++        // REVERT #176: every message moves the bytes after it.
++        self.buf.drain(..used);
+         Ok(Some(msg))
+     }
+ 

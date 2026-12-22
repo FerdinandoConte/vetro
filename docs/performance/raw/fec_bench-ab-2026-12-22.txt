@@ -1,0 +1,288 @@
+== before
+{"checked_at":"2026-12-22T06:43:48.3165318+01:00","idle_minutes":21.3,"on_ac":true,"free_ram_gb":4.63,"cpu_load_pct":0,"policy":{"mode":"idle","max_jobs":16,"priority":"normal","pause":false,"bench_ok":true}}
+warm_up_fec   6079.6 us
+first frame with parity and a recovery (100000 B, fec 10%)    469.2 us
+frame   100000 B  fec  0%  loss  0.0%  fragment      2.3 us  reassemble      3.2 us
+frame   100000 B  fec 10%  loss  0.0%  fragment     17.3 us  reassemble      3.0 us
+frame   100000 B  fec 10%  loss  5.0%  fragment     18.1 us  reassemble    216.8 us
+frame   100000 B  fec 25%  loss 16.7%  fragment     21.5 us  reassemble    222.6 us
+frame  1000000 B  fec  0%  loss  0.0%  fragment     52.5 us  reassemble     84.4 us
+frame  1000000 B  fec 10%  loss  0.0%  fragment    328.3 us  reassemble     77.6 us
+frame  1000000 B  fec 10%  loss  5.0%  fragment    326.5 us  reassemble    925.2 us
+frame  1000000 B  fec 25%  loss 16.7%  fragment    408.0 us  reassemble   1677.9 us
+== after
+{"checked_at":"2026-12-22T06:43:55.8359740+01:00","idle_minutes":21.4,"on_ac":true,"free_ram_gb":4.66,"cpu_load_pct":0,"policy":{"mode":"idle","max_jobs":16,"priority":"normal","pause":false,"bench_ok":true}}
+warm_up_fec    601.2 us
+first frame with parity and a recovery (100000 B, fec 10%)    199.5 us
+frame   100000 B  fec  0%  loss  0.0%  fragment      2.2 us  reassemble      3.2 us
+frame   100000 B  fec 10%  loss  0.0%  fragment     21.7 us  reassemble      3.5 us
+frame   100000 B  fec 10%  loss  5.0%  fragment     18.6 us  reassemble     20.2 us
+frame   100000 B  fec 25%  loss 16.7%  fragment     22.8 us  reassemble     40.2 us
+frame  1000000 B  fec  0%  loss  0.0%  fragment     45.7 us  reassemble     58.2 us
+frame  1000000 B  fec 10%  loss  0.0%  fragment    316.7 us  reassemble     67.1 us
+frame  1000000 B  fec 10%  loss  5.0%  fragment    317.9 us  reassemble    506.1 us
+frame  1000000 B  fec 25%  loss 16.7%  fragment    399.2 us  reassemble   1550.9 us
+== after
+{"checked_at":"2026-12-22T06:44:02.6525079+01:00","idle_minutes":21.6,"on_ac":true,"free_ram_gb":4.68,"cpu_load_pct":11,"policy":{"mode":"idle","max_jobs":16,"priority":"normal","pause":false,"bench_ok":true}}
+warm_up_fec    518.2 us
+first frame with parity and a recovery (100000 B, fec 10%)    223.7 us
+frame   100000 B  fec  0%  loss  0.0%  fragment      2.2 us  reassemble      3.1 us
+frame   100000 B  fec 10%  loss  0.0%  fragment     19.6 us  reassemble      3.2 us
+frame   100000 B  fec 10%  loss  5.0%  fragment     17.7 us  reassemble     19.6 us
+frame   100000 B  fec 25%  loss 16.7%  fragment     24.3 us  reassemble     40.3 us
+frame  1000000 B  fec  0%  loss  0.0%  fragment     45.6 us  reassemble     58.0 us
+frame  1000000 B  fec 10%  loss  0.0%  fragment    323.1 us  reassemble     66.6 us
+frame  1000000 B  fec 10%  loss  5.0%  fragment    314.1 us  reassemble    502.5 us
+frame  1000000 B  fec 25%  loss 16.7%  fragment    420.8 us  reassemble   1612.1 us
+== before
+{"checked_at":"2026-12-22T06:44:09.4956823+01:00","idle_minutes":21.7,"on_ac":true,"free_ram_gb":4.66,"cpu_load_pct":2,"policy":{"mode":"idle","max_jobs":16,"priority":"normal","pause":false,"bench_ok":true}}
+warm_up_fec   4987.4 us
+first frame with parity and a recovery (100000 B, fec 10%)    478.0 us
+frame   100000 B  fec  0%  loss  0.0%  fragment      2.4 us  reassemble      3.6 us
+frame   100000 B  fec 10%  loss  0.0%  fragment     20.9 us  reassemble      3.7 us
+frame   100000 B  fec 10%  loss  5.0%  fragment     16.7 us  reassemble    203.1 us
+frame   100000 B  fec 25%  loss 16.7%  fragment     21.3 us  reassemble    211.5 us
+frame  1000000 B  fec  0%  loss  0.0%  fragment     47.9 us  reassemble     78.4 us
+frame  1000000 B  fec 10%  loss  0.0%  fragment    305.8 us  reassemble     58.6 us
+frame  1000000 B  fec 10%  loss  5.0%  fragment    306.4 us  reassemble    912.2 us
+frame  1000000 B  fec 25%  loss 16.7%  fragment    396.5 us  reassemble   1643.0 us
+== before
+{"checked_at":"2026-12-22T06:44:16.7166789+01:00","idle_minutes":21.8,"on_ac":true,"free_ram_gb":4.7,"cpu_load_pct":15,"policy":{"mode":"idle","max_jobs":16,"priority":"normal","pause":false,"bench_ok":true}}
+warm_up_fec   4948.7 us
+first frame with parity and a recovery (100000 B, fec 10%)    423.7 us
+frame   100000 B  fec  0%  loss  0.0%  fragment      2.2 us  reassemble      3.0 us
+frame   100000 B  fec 10%  loss  0.0%  fragment     20.0 us  reassemble      3.4 us
+frame   100000 B  fec 10%  loss  5.0%  fragment     16.0 us  reassemble    199.1 us
+frame   100000 B  fec 25%  loss 16.7%  fragment     20.8 us  reassemble    203.1 us
+frame  1000000 B  fec  0%  loss  0.0%  fragment     48.8 us  reassemble     79.3 us
+frame  1000000 B  fec 10%  loss  0.0%  fragment    312.7 us  reassemble     66.8 us
+frame  1000000 B  fec 10%  loss  5.0%  fragment    304.7 us  reassemble    932.6 us
+frame  1000000 B  fec 25%  loss 16.7%  fragment    391.8 us  reassemble   1601.9 us
+== after
+{"checked_at":"2026-12-22T06:44:24.0208774+01:00","idle_minutes":21.9,"on_ac":true,"free_ram_gb":4.68,"cpu_load_pct":1,"policy":{"mode":"idle","max_jobs":16,"priority":"normal","pause":false,"bench_ok":true}}
+warm_up_fec    550.0 us
+first frame with parity and a recovery (100000 B, fec 10%)    231.7 us
+frame   100000 B  fec  0%  loss  0.0%  fragment      2.0 us  reassemble      2.9 us
+frame   100000 B  fec 10%  loss  0.0%  fragment     17.4 us  reassemble      3.0 us
+frame   100000 B  fec 10%  loss  5.0%  fragment     17.4 us  reassemble     21.2 us
+frame   100000 B  fec 25%  loss 16.7%  fragment     21.9 us  reassemble     40.5 us
+frame  1000000 B  fec  0%  loss  0.0%  fragment     49.2 us  reassemble     87.0 us
+frame  1000000 B  fec 10%  loss  0.0%  fragment    306.5 us  reassemble     65.9 us
+frame  1000000 B  fec 10%  loss  5.0%  fragment    304.3 us  reassemble    500.0 us
+frame  1000000 B  fec 25%  loss 16.7%  fragment    390.7 us  reassemble   1516.0 us
+== after
+{"checked_at":"2026-12-22T06:44:30.7581507+01:00","idle_minutes":22,"on_ac":true,"free_ram_gb":4.69,"cpu_load_pct":26,"policy":{"mode":"idle","max_jobs":16,"priority":"normal","pause":false,"bench_ok":false}}
+warm_up_fec    503.9 us
+first frame with parity and a recovery (100000 B, fec 10%)    217.4 us
+frame   100000 B  fec  0%  loss  0.0%  fragment      2.2 us  reassemble      3.1 us
+frame   100000 B  fec 10%  loss  0.0%  fragment     17.9 us  reassemble      3.1 us
+frame   100000 B  fec 10%  loss  5.0%  fragment     17.5 us  reassemble     20.9 us
+frame   100000 B  fec 25%  loss 16.7%  fragment     21.1 us  reassemble     38.9 us
+frame  1000000 B  fec  0%  loss  0.0%  fragment     49.0 us  reassemble     79.6 us
+frame  1000000 B  fec 10%  loss  0.0%  fragment    308.1 us  reassemble     63.3 us
+frame  1000000 B  fec 10%  loss  5.0%  fragment    297.6 us  reassemble    481.7 us
+frame  1000000 B  fec 25%  loss 16.7%  fragment    366.2 us  reassemble   1397.5 us
+== before
+{"checked_at":"2026-12-22T06:44:37.4174776+01:00","idle_minutes":22.1,"on_ac":true,"free_ram_gb":4.7,"cpu_load_pct":2,"policy":{"mode":"idle","max_jobs":16,"priority":"normal","pause":false,"bench_ok":true}}
+warm_up_fec   4947.0 us
+first frame with parity and a recovery (100000 B, fec 10%)    419.9 us
+frame   100000 B  fec  0%  loss  0.0%  fragment      2.0 us  reassemble      2.9 us
+frame   100000 B  fec 10%  loss  0.0%  fragment     17.4 us  reassemble      3.0 us
+frame   100000 B  fec 10%  loss  5.0%  fragment     15.9 us  reassemble    198.2 us
+frame   100000 B  fec 25%  loss 16.7%  fragment     19.9 us  reassemble    204.6 us
+frame  1000000 B  fec  0%  loss  0.0%  fragment     47.0 us  reassemble     86.2 us
+frame  1000000 B  fec 10%  loss  0.0%  fragment    318.6 us  reassemble     59.1 us
+frame  1000000 B  fec 10%  loss  5.0%  fragment    324.0 us  reassemble   1075.2 us
+frame  1000000 B  fec 25%  loss 16.7%  fragment    389.0 us  reassemble   1588.6 us
+== before
+{"checked_at":"2026-12-22T06:44:44.7033383+01:00","idle_minutes":22.3,"on_ac":true,"free_ram_gb":4.66,"cpu_load_pct":8,"policy":{"mode":"idle","max_jobs":16,"priority":"normal","pause":false,"bench_ok":true}}
+warm_up_fec   4890.7 us
+first frame with parity and a recovery (100000 B, fec 10%)    413.4 us
+frame   100000 B  fec  0%  loss  0.0%  fragment      2.1 us  reassemble      3.0 us
+frame   100000 B  fec 10%  loss  0.0%  fragment     16.5 us  reassemble      3.0 us
+frame   100000 B  fec 10%  loss  5.0%  fragment     15.4 us  reassemble    207.9 us
+frame   100000 B  fec 25%  loss 16.7%  fragment     19.3 us  reassemble    203.7 us
+frame  1000000 B  fec  0%  loss  0.0%  fragment     48.7 us  reassemble     81.4 us
+frame  1000000 B  fec 10%  loss  0.0%  fragment    299.1 us  reassemble     61.0 us
+frame  1000000 B  fec 10%  loss  5.0%  fragment    302.3 us  reassemble   1151.8 us
+frame  1000000 B  fec 25%  loss 16.7%  fragment    380.1 us  reassemble   1560.9 us
+== after
+{"checked_at":"2026-12-22T06:44:51.9871207+01:00","idle_minutes":22.4,"on_ac":true,"free_ram_gb":4.7,"cpu_load_pct":40,"policy":{"mode":"idle","max_jobs":16,"priority":"normal","pause":false,"bench_ok":false}}
+warm_up_fec    506.4 us
+first frame with parity and a recovery (100000 B, fec 10%)    217.7 us
+frame   100000 B  fec  0%  loss  0.0%  fragment      2.0 us  reassemble      2.8 us
+frame   100000 B  fec 10%  loss  0.0%  fragment     19.1 us  reassemble      3.1 us
+frame   100000 B  fec 10%  loss  5.0%  fragment     18.1 us  reassemble     20.3 us
+frame   100000 B  fec 25%  loss 16.7%  fragment     22.7 us  reassemble     38.1 us
+frame  1000000 B  fec  0%  loss  0.0%  fragment     46.6 us  reassemble     82.7 us
+frame  1000000 B  fec 10%  loss  0.0%  fragment    312.0 us  reassemble     60.3 us
+frame  1000000 B  fec 10%  loss  5.0%  fragment    305.1 us  reassemble    490.4 us
+frame  1000000 B  fec 25%  loss 16.7%  fragment    385.2 us  reassemble   1402.1 us
+== after
+{"checked_at":"2026-12-22T06:44:58.6458406+01:00","idle_minutes":22.5,"on_ac":true,"free_ram_gb":4.69,"cpu_load_pct":4,"policy":{"mode":"idle","max_jobs":16,"priority":"normal","pause":false,"bench_ok":true}}
+warm_up_fec    518.3 us
+first frame with parity and a recovery (100000 B, fec 10%)    239.5 us
+frame   100000 B  fec  0%  loss  0.0%  fragment      2.0 us  reassemble      2.7 us
+frame   100000 B  fec 10%  loss  0.0%  fragment     16.5 us  reassemble      2.8 us
+frame   100000 B  fec 10%  loss  5.0%  fragment     19.3 us  reassemble     22.8 us
+frame   100000 B  fec 25%  loss 16.7%  fragment     22.0 us  reassemble     40.7 us
+frame  1000000 B  fec  0%  loss  0.0%  fragment     44.4 us  reassemble     67.9 us
+frame  1000000 B  fec 10%  loss  0.0%  fragment    292.8 us  reassemble     59.7 us
+frame  1000000 B  fec 10%  loss  5.0%  fragment    319.0 us  reassemble    538.0 us
+frame  1000000 B  fec 25%  loss 16.7%  fragment    403.4 us  reassemble   1534.5 us
+== before
+{"checked_at":"2026-12-22T06:45:05.3897758+01:00","idle_minutes":22.6,"on_ac":true,"free_ram_gb":4.69,"cpu_load_pct":11,"policy":{"mode":"idle","max_jobs":16,"priority":"normal","pause":false,"bench_ok":true}}
+warm_up_fec   5307.3 us
+first frame with parity and a recovery (100000 B, fec 10%)    468.0 us
+frame   100000 B  fec  0%  loss  0.0%  fragment      2.2 us  reassemble      3.4 us
+frame   100000 B  fec 10%  loss  0.0%  fragment     20.9 us  reassemble      3.7 us
+frame   100000 B  fec 10%  loss  5.0%  fragment     17.5 us  reassemble    215.7 us
+frame   100000 B  fec 25%  loss 16.7%  fragment     22.2 us  reassemble    226.7 us
+frame  1000000 B  fec  0%  loss  0.0%  fragment     47.9 us  reassemble     67.1 us
+frame  1000000 B  fec 10%  loss  0.0%  fragment    307.1 us  reassemble     54.7 us
+frame  1000000 B  fec 10%  loss  5.0%  fragment    321.2 us  reassemble    967.0 us
+frame  1000000 B  fec 25%  loss 16.7%  fragment    401.8 us  reassemble   1648.8 us
+== before
+{"checked_at":"2026-12-22T06:45:12.6781925+01:00","idle_minutes":22.7,"on_ac":true,"free_ram_gb":4.54,"cpu_load_pct":3,"policy":{"mode":"idle","max_jobs":16,"priority":"normal","pause":false,"bench_ok":true}}
+warm_up_fec   5061.9 us
+first frame with parity and a recovery (100000 B, fec 10%)    409.0 us
+frame   100000 B  fec  0%  loss  0.0%  fragment      2.2 us  reassemble      2.8 us
+frame   100000 B  fec 10%  loss  0.0%  fragment     18.1 us  reassemble      3.0 us
+frame   100000 B  fec 10%  loss  5.0%  fragment     17.7 us  reassemble    197.2 us
+frame   100000 B  fec 25%  loss 16.7%  fragment     20.9 us  reassemble    196.7 us
+frame  1000000 B  fec  0%  loss  0.0%  fragment     48.1 us  reassemble     75.7 us
+frame  1000000 B  fec 10%  loss  0.0%  fragment    301.2 us  reassemble     59.8 us
+frame  1000000 B  fec 10%  loss  5.0%  fragment    306.3 us  reassemble    887.2 us
+frame  1000000 B  fec 25%  loss 16.7%  fragment    392.4 us  reassemble   1617.7 us
+== after
+{"checked_at":"2026-12-22T06:45:19.8190616+01:00","idle_minutes":22.8,"on_ac":true,"free_ram_gb":4.6,"cpu_load_pct":6,"policy":{"mode":"idle","max_jobs":16,"priority":"normal","pause":false,"bench_ok":true}}
+warm_up_fec    588.7 us
+first frame with parity and a recovery (100000 B, fec 10%)    227.0 us
+frame   100000 B  fec  0%  loss  0.0%  fragment      2.2 us  reassemble      3.0 us
+frame   100000 B  fec 10%  loss  0.0%  fragment     19.5 us  reassemble      3.2 us
+frame   100000 B  fec 10%  loss  5.0%  fragment     20.3 us  reassemble     22.6 us
+frame   100000 B  fec 25%  loss 16.7%  fragment     24.2 us  reassemble     40.2 us
+frame  1000000 B  fec  0%  loss  0.0%  fragment     49.7 us  reassemble     83.8 us
+frame  1000000 B  fec 10%  loss  0.0%  fragment    302.6 us  reassemble     68.4 us
+frame  1000000 B  fec 10%  loss  5.0%  fragment    294.9 us  reassemble    478.8 us
+frame  1000000 B  fec 25%  loss 16.7%  fragment    375.1 us  reassemble   1429.2 us
+== after
+{"checked_at":"2026-12-22T06:45:26.4918289+01:00","idle_minutes":23,"on_ac":true,"free_ram_gb":4.58,"cpu_load_pct":2,"policy":{"mode":"idle","max_jobs":16,"priority":"normal","pause":false,"bench_ok":true}}
+warm_up_fec    515.8 us
+first frame with parity and a recovery (100000 B, fec 10%)    201.3 us
+frame   100000 B  fec  0%  loss  0.0%  fragment      1.9 us  reassemble      2.8 us
+frame   100000 B  fec 10%  loss  0.0%  fragment     19.6 us  reassemble      3.2 us
+frame   100000 B  fec 10%  loss  5.0%  fragment     18.0 us  reassemble     19.9 us
+frame   100000 B  fec 25%  loss 16.7%  fragment     22.0 us  reassemble     37.6 us
+frame  1000000 B  fec  0%  loss  0.0%  fragment     48.1 us  reassemble     70.2 us
+frame  1000000 B  fec 10%  loss  0.0%  fragment    317.2 us  reassemble     67.4 us
+frame  1000000 B  fec 10%  loss  5.0%  fragment    298.9 us  reassemble    476.8 us
+frame  1000000 B  fec 25%  loss 16.7%  fragment    372.3 us  reassemble   1412.2 us
+== before
+{"checked_at":"2026-12-22T06:45:33.0631562+01:00","idle_minutes":23.1,"on_ac":true,"free_ram_gb":4.58,"cpu_load_pct":6,"policy":{"mode":"idle","max_jobs":16,"priority":"normal","pause":false,"bench_ok":true}}
+warm_up_fec   4902.6 us
+first frame with parity and a recovery (100000 B, fec 10%)    458.3 us
+frame   100000 B  fec  0%  loss  0.0%  fragment      2.5 us  reassemble      3.1 us
+frame   100000 B  fec 10%  loss  0.0%  fragment     17.7 us  reassemble      3.0 us
+frame   100000 B  fec 10%  loss  5.0%  fragment     16.7 us  reassemble    195.8 us
+frame   100000 B  fec 25%  loss 16.7%  fragment     21.6 us  reassemble    202.4 us
+frame  1000000 B  fec  0%  loss  0.0%  fragment     46.2 us  reassemble     61.4 us
+frame  1000000 B  fec 10%  loss  0.0%  fragment    299.0 us  reassemble     59.4 us
+frame  1000000 B  fec 10%  loss  5.0%  fragment    336.0 us  reassemble    965.0 us
+frame  1000000 B  fec 25%  loss 16.7%  fragment    411.9 us  reassemble   1641.3 us
+== before
+{"checked_at":"2026-12-22T06:45:40.2638907+01:00","idle_minutes":23.2,"on_ac":true,"free_ram_gb":4.58,"cpu_load_pct":6,"policy":{"mode":"idle","max_jobs":16,"priority":"normal","pause":false,"bench_ok":true}}
+warm_up_fec   4991.5 us
+first frame with parity and a recovery (100000 B, fec 10%)    507.0 us
+frame   100000 B  fec  0%  loss  0.0%  fragment      2.5 us  reassemble      4.8 us
+frame   100000 B  fec 10%  loss  0.0%  fragment     17.3 us  reassemble      4.2 us
+frame   100000 B  fec 10%  loss  5.0%  fragment     17.1 us  reassemble    223.4 us
+frame   100000 B  fec 25%  loss 16.7%  fragment     20.5 us  reassemble    239.6 us
+frame  1000000 B  fec  0%  loss  0.0%  fragment     45.0 us  reassemble     55.4 us
+frame  1000000 B  fec 10%  loss  0.0%  fragment    292.7 us  reassemble     55.1 us
+frame  1000000 B  fec 10%  loss  5.0%  fragment    297.7 us  reassemble    897.9 us
+frame  1000000 B  fec 25%  loss 16.7%  fragment    377.0 us  reassemble   1626.6 us
+== after
+{"checked_at":"2026-12-22T06:45:47.3811173+01:00","idle_minutes":23.3,"on_ac":true,"free_ram_gb":4.57,"cpu_load_pct":4,"policy":{"mode":"idle","max_jobs":16,"priority":"normal","pause":false,"bench_ok":true}}
+warm_up_fec    542.8 us
+first frame with parity and a recovery (100000 B, fec 10%)    238.8 us
+frame   100000 B  fec  0%  loss  0.0%  fragment      2.2 us  reassemble      3.1 us
+frame   100000 B  fec 10%  loss  0.0%  fragment     18.4 us  reassemble      3.0 us
+frame   100000 B  fec 10%  loss  5.0%  fragment     18.0 us  reassemble     20.3 us
+frame   100000 B  fec 25%  loss 16.7%  fragment     22.4 us  reassemble     38.0 us
+frame  1000000 B  fec  0%  loss  0.0%  fragment     43.5 us  reassemble     59.3 us
+frame  1000000 B  fec 10%  loss  0.0%  fragment    302.9 us  reassemble     65.2 us
+frame  1000000 B  fec 10%  loss  5.0%  fragment    292.1 us  reassemble    469.5 us
+frame  1000000 B  fec 25%  loss 16.7%  fragment    377.3 us  reassemble   1464.2 us
+== after
+{"checked_at":"2026-12-22T06:45:54.0427534+01:00","idle_minutes":23.4,"on_ac":true,"free_ram_gb":4.59,"cpu_load_pct":6,"policy":{"mode":"idle","max_jobs":16,"priority":"normal","pause":false,"bench_ok":true}}
+warm_up_fec    617.9 us
+first frame with parity and a recovery (100000 B, fec 10%)    246.3 us
+frame   100000 B  fec  0%  loss  0.0%  fragment      2.1 us  reassemble      3.0 us
+frame   100000 B  fec 10%  loss  0.0%  fragment     18.6 us  reassemble      3.1 us
+frame   100000 B  fec 10%  loss  5.0%  fragment     18.0 us  reassemble     19.9 us
+frame   100000 B  fec 25%  loss 16.7%  fragment     22.4 us  reassemble     37.2 us
+frame  1000000 B  fec  0%  loss  0.0%  fragment     46.2 us  reassemble     69.9 us
+frame  1000000 B  fec 10%  loss  0.0%  fragment    300.4 us  reassemble     65.6 us
+frame  1000000 B  fec 10%  loss  5.0%  fragment    292.3 us  reassemble    481.5 us
+frame  1000000 B  fec 25%  loss 16.7%  fragment    376.5 us  reassemble   1405.3 us
+== before
+{"checked_at":"2026-12-22T06:46:00.6379033+01:00","idle_minutes":23.5,"on_ac":true,"free_ram_gb":4.6,"cpu_load_pct":7,"policy":{"mode":"idle","max_jobs":16,"priority":"normal","pause":false,"bench_ok":true}}
+warm_up_fec   4880.9 us
+first frame with parity and a recovery (100000 B, fec 10%)    436.2 us
+frame   100000 B  fec  0%  loss  0.0%  fragment      2.1 us  reassemble      2.9 us
+frame   100000 B  fec 10%  loss  0.0%  fragment     17.8 us  reassemble      3.0 us
+frame   100000 B  fec 10%  loss  5.0%  fragment     16.2 us  reassemble    196.5 us
+frame   100000 B  fec 25%  loss 16.7%  fragment     20.6 us  reassemble    203.7 us
+frame  1000000 B  fec  0%  loss  0.0%  fragment     52.7 us  reassemble     87.7 us
+frame  1000000 B  fec 10%  loss  0.0%  fragment    304.4 us  reassemble     76.2 us
+frame  1000000 B  fec 10%  loss  5.0%  fragment    321.7 us  reassemble    954.6 us
+frame  1000000 B  fec 25%  loss 16.7%  fragment    386.2 us  reassemble   1652.6 us
+== before
+{"checked_at":"2026-12-22T06:46:07.8500012+01:00","idle_minutes":23.7,"on_ac":true,"free_ram_gb":4.57,"cpu_load_pct":1,"policy":{"mode":"idle","max_jobs":16,"priority":"normal","pause":false,"bench_ok":true}}
+warm_up_fec   5899.3 us
+first frame with parity and a recovery (100000 B, fec 10%)    430.2 us
+frame   100000 B  fec  0%  loss  0.0%  fragment      2.2 us  reassemble      2.8 us
+frame   100000 B  fec 10%  loss  0.0%  fragment     17.5 us  reassemble      2.9 us
+frame   100000 B  fec 10%  loss  5.0%  fragment     16.1 us  reassemble    197.6 us
+frame   100000 B  fec 25%  loss 16.7%  fragment     19.7 us  reassemble    202.7 us
+frame  1000000 B  fec  0%  loss  0.0%  fragment     48.8 us  reassemble     81.7 us
+frame  1000000 B  fec 10%  loss  0.0%  fragment    295.2 us  reassemble     62.3 us
+frame  1000000 B  fec 10%  loss  5.0%  fragment    303.5 us  reassemble   1008.4 us
+frame  1000000 B  fec 25%  loss 16.7%  fragment    399.7 us  reassemble   1663.7 us
+== after
+{"checked_at":"2026-12-22T06:46:15.0660323+01:00","idle_minutes":23.8,"on_ac":true,"free_ram_gb":4.59,"cpu_load_pct":4,"policy":{"mode":"idle","max_jobs":16,"priority":"normal","pause":false,"bench_ok":true}}
+warm_up_fec    493.3 us
+first frame with parity and a recovery (100000 B, fec 10%)    202.6 us
+frame   100000 B  fec  0%  loss  0.0%  fragment      2.2 us  reassemble      3.2 us
+frame   100000 B  fec 10%  loss  0.0%  fragment     20.0 us  reassemble      3.6 us
+frame   100000 B  fec 10%  loss  5.0%  fragment     18.5 us  reassemble     21.6 us
+frame   100000 B  fec 25%  loss 16.7%  fragment     23.9 us  reassemble     42.7 us
+frame  1000000 B  fec  0%  loss  0.0%  fragment     48.2 us  reassemble     67.7 us
+frame  1000000 B  fec 10%  loss  0.0%  fragment    324.0 us  reassemble     78.4 us
+frame  1000000 B  fec 10%  loss  5.0%  fragment    316.8 us  reassemble    505.6 us
+frame  1000000 B  fec 25%  loss 16.7%  fragment    390.9 us  reassemble   1546.0 us
+== after
+{"checked_at":"2026-12-22T06:46:21.8447072+01:00","idle_minutes":23.9,"on_ac":true,"free_ram_gb":4.59,"cpu_load_pct":12,"policy":{"mode":"idle","max_jobs":16,"priority":"normal","pause":false,"bench_ok":true}}
+warm_up_fec    500.7 us
+first frame with parity and a recovery (100000 B, fec 10%)    201.3 us
+frame   100000 B  fec  0%  loss  0.0%  fragment      2.1 us  reassemble      2.9 us
+frame   100000 B  fec 10%  loss  0.0%  fragment     18.6 us  reassemble      3.0 us
+frame   100000 B  fec 10%  loss  5.0%  fragment     19.1 us  reassemble     21.0 us
+frame   100000 B  fec 25%  loss 16.7%  fragment     22.4 us  reassemble     37.8 us
+frame  1000000 B  fec  0%  loss  0.0%  fragment     48.9 us  reassemble     84.7 us
+frame  1000000 B  fec 10%  loss  0.0%  fragment    301.9 us  reassemble     65.5 us
+frame  1000000 B  fec 10%  loss  5.0%  fragment    311.6 us  reassemble    493.3 us
+frame  1000000 B  fec 25%  loss 16.7%  fragment    380.2 us  reassemble   1452.1 us
+== before
+{"checked_at":"2026-12-22T06:46:28.4990705+01:00","idle_minutes":24,"on_ac":true,"free_ram_gb":4.6,"cpu_load_pct":14,"policy":{"mode":"idle","max_jobs":16,"priority":"normal","pause":false,"bench_ok":true}}
+warm_up_fec   5018.6 us
+first frame with parity and a recovery (100000 B, fec 10%)    496.0 us
+frame   100000 B  fec  0%  loss  0.0%  fragment      2.2 us  reassemble      3.2 us
+frame   100000 B  fec 10%  loss  0.0%  fragment     18.0 us  reassemble      3.4 us
+frame   100000 B  fec 10%  loss  5.0%  fragment     21.4 us  reassemble    219.3 us
+frame   100000 B  fec 25%  loss 16.7%  fragment     23.9 us  reassemble    211.4 us
+frame  1000000 B  fec  0%  loss  0.0%  fragment     50.6 us  reassemble     74.5 us
+frame  1000000 B  fec 10%  loss  0.0%  fragment    311.5 us  reassemble     66.9 us
+frame  1000000 B  fec 10%  loss  5.0%  fragment    308.8 us  reassemble    959.9 us
+frame  1000000 B  fec 25%  loss 16.7%  fragment    412.5 us  reassemble   1751.1 us

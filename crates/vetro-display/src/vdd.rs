@@ -212,6 +212,25 @@ fn overlap(a: &DISPLAYCONFIG_SOURCE_MODE, b: &DISPLAYCONFIG_SOURCE_MODE) -> bool
         || apart(b.position.y, b.height, a.position.y))
 }
 
+/// Whether they share a part of an edge; a corner is not enough.
+fn touch(a: &DISPLAYCONFIG_SOURCE_MODE, b: &DISPLAYCONFIG_SOURCE_MODE) -> bool {
+    let end = |p: i32, len: u32| i64::from(p) + i64::from(len);
+    let meet = |p, len, q, q_len| end(p, len) == i64::from(q) || end(q, q_len) == i64::from(p);
+    let beside = |p, len, q, q_len| end(p, len) > i64::from(q) && end(q, q_len) > i64::from(p);
+    let (p, q) = (a.position, b.position);
+    (meet(p.x, a.width, q.x, b.width) && beside(p.y, a.height, q.y, b.height))
+        || (meet(p.y, a.height, q.y, b.height) && beside(p.x, a.width, q.x, b.width))
+}
+
+/// Whether the monitors form one group without a gap, as Windows wants them.
+fn connected(mut rest: Vec<DISPLAYCONFIG_SOURCE_MODE>) -> bool {
+    let mut group: Vec<_> = rest.pop().into_iter().collect();
+    while let Some(i) = rest.iter().position(|s| group.iter().any(|g| touch(g, s))) {
+        group.push(rest.swap_remove(i));
+    }
+    rest.is_empty()
+}
+
 impl Layout {
     /// Reads the active layout (changes nothing).
     pub fn active() -> Result<Self, Error> {
@@ -364,7 +383,8 @@ impl Layout {
     }
 
     /// This layout with its monitors moved to `places`. `None` when they are there already, when
-    /// `places` is of other monitors, or when they would overlap (a size can have changed since).
+    /// `places` is of other monitors, or when they would overlap or leave a gap (a size can have
+    /// changed since, or the virtual monitor was between them).
     fn moved_to(&self, places: &[(u32, i32, i32)]) -> Option<Self> {
         let now = self.places(|_| false);
         if now == places || !now.iter().map(|p| p.0).eq(places.iter().map(|p| p.0)) {
@@ -380,7 +400,7 @@ impl Layout {
         }
         let all: Vec<_> = out.modes.iter().filter_map(as_source).collect();
         let clash = (1..all.len()).any(|i| all[..i].iter().any(|s| overlap(s, &all[i])));
-        (!clash).then_some(out)
+        (!clash && connected(all)).then_some(out)
     }
 
     /// The same monitors in the same modes and places.

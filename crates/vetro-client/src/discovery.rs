@@ -9,7 +9,7 @@
 //! [`Browser`] exists (section 6.1), or the radio filters the multicast replies.
 
 use mdns_sd::{IfKind, ResolvedService, ServiceDaemon, ServiceEvent, instance_name_unescaped};
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::Ipv4Addr;
 use std::time::Duration;
 use vetro_protocol::discovery::{HostAdvert, SERVICE_TYPE};
 use vetro_protocol::version::PROTOCOL_VERSION;
@@ -29,13 +29,6 @@ pub struct DiscoveredHost {
 }
 
 impl DiscoveredHost {
-    /// Addresses to try, in order.
-    pub fn socket_addrs(&self) -> impl Iterator<Item = SocketAddr> + '_ {
-        self.addrs
-            .iter()
-            .map(|ip| SocketAddr::new((*ip).into(), self.port))
-    }
-
     /// `Some` when `resolved` is a usable host of our protocol major: a valid TXT record, at
     /// least one IPv4 address and a port.
     fn from_resolved(resolved: &ResolvedService) -> Option<Self> {
@@ -151,8 +144,10 @@ mod tests {
         assert_eq!(h.name, "My PC");
         assert_eq!(h.fingerprint, [7; 32]);
         assert_eq!(h.port, 47800);
-        let addrs: Vec<String> = h.socket_addrs().map(|a| a.to_string()).collect();
-        assert_eq!(addrs, ["10.0.0.2:47800", "192.168.1.9:47800"]);
+        assert_eq!(
+            h.addrs,
+            [Ipv4Addr::new(10, 0, 0, 2), Ipv4Addr::new(192, 168, 1, 9)]
+        );
     }
 
     #[test]

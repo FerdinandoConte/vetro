@@ -247,6 +247,9 @@ impl Session {
             // Truncation impossible: the slice index is below POOL.
             let index = (*self.input).data[1] as usize as u32;
             fill(&Surface { texture, index });
+            if std::env::var_os("VETRO_FLUSH").is_some() {
+                self.device.context.Flush();
+            }
 
             let send = if self.backend.takes_d3d11_frames() {
                 self.input

@@ -15,11 +15,18 @@ fn main() {
 
 #[cfg(windows)]
 fn main() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
     use vetro_encode::d3d11::{Bars, Device};
     use vetro_encode::ffmpeg::FfmpegEncoder;
     use vetro_encode::mmcss::{Mmcss, TASK};
     use vetro_encode::{Encoder, Profile, Settings};
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Texture2D,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
     use windows::Win32::Graphics::Dxgi::IDXGIDevice;
     use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
     use windows::Win32::System::Threading::{
@@ -29,9 +36,59 @@ fn main() {
     };
     use windows::core::Interface;
 
-    const ALL: [&str; 8] = [
-        "base", "timer1", "gpu-prio", "no-qos", "mmcss", "flush", "no-copy", "all",
+    // `keep-gpu`: a second device copies a small texture every millisecond, so the GPU never idles
+    // between frames. `keep-cpu`: one thread spins, so the CPU package never sleeps.
+    const ALL: [&str; 10] = [
+        "base", "keep-gpu", "keep-cpu", "timer1", "gpu-prio", "no-qos", "mmcss", "flush",
+        "no-copy", "all",
     ];
+
+    fn small_texture(dev: &Device) -> ID3D11Texture2D {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: 256,
+            Height: 256,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut t = None;
+        // SAFETY: a valid description and an out-pointer to a local.
+        unsafe { dev.device.CreateTexture2D(&desc, None, Some(&mut t)) }.expect("texture");
+        t.expect("texture")
+    }
+
+    /// Runs `work` over and over on a thread of its own until dropped.
+    struct Background(Arc<AtomicBool>, Option<JoinHandle<()>>);
+
+    impl Background {
+        fn start(mut work: impl FnMut() + Send + 'static) -> Self {
+            let stop = Arc::new(AtomicBool::new(false));
+            let flag = stop.clone();
+            let thread = std::thread::spawn(move || {
+                while !flag.load(Ordering::Relaxed) {
+                    work();
+                }
+            });
+            Self(stop, Some(thread))
+        }
+    }
+
+    impl Drop for Background {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+            if let Some(t) = self.1.take() {
+                let _ = t.join();
+            }
+        }
+    }
 
     /// Power throttling off (`true`) or back to Windows' own choice, for this process only.
     fn throttling_off(off: bool) {
@@ -78,9 +135,14 @@ fn main() {
     let mut seq = 0u32;
     // Per variant: one list of encode times (ms) per turn.
     let mut times: Vec<Vec<Vec<f64>>> = vec![Vec::new(); variants.len()];
+    // Per variant: start (ms) of every frame 6 ms or more over the 7 ms median of the HIL runs.
+    let mut slow: Vec<Vec<f64>> = vec![Vec::new(); variants.len()];
+    let epoch = Instant::now();
     for _ in 0..turns {
         for (v, name) in variants.iter().enumerate() {
-            let on = |what: &str| *name == what || *name == "all" && what != "no-copy";
+            let on = |what: &str| {
+                *name == what || *name == "all" && !["no-copy", "keep-cpu"].contains(&what)
+            };
             if on("timer1") {
                 // SAFETY: plain call, undone below.
                 unsafe { timeBeginPeriod(1) };
@@ -92,6 +154,19 @@ fn main() {
             if on("no-qos") {
                 throttling_off(true);
             }
+            let _gpu = on("keep-gpu").then(|| {
+                let dev = Device::open(None).expect("second device");
+                let (from, to) = (small_texture(&dev), small_texture(&dev));
+                Background::start(move || {
+                    // SAFETY: two textures of the same shape on this device, used here only.
+                    unsafe {
+                        dev.context.CopyResource(&to, &from);
+                        dev.context.Flush();
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                })
+            });
+            let _cpu = on("keep-cpu").then(|| Background::start(std::hint::spin_loop));
             let mmcss = on("mmcss").then(|| Mmcss::register(TASK).expect("mmcss"));
             let mut turn = Vec::new();
             let start = Instant::now();
@@ -117,7 +192,11 @@ fn main() {
                 )
                 .expect("encode");
                 if start.elapsed() > Duration::from_millis(250) {
-                    turn.push(t.elapsed().as_secs_f64() * 1e3);
+                    let ms = t.elapsed().as_secs_f64() * 1e3;
+                    if ms > 13.0 {
+                        slow[v].push((t - epoch).as_secs_f64() * 1e3);
+                    }
+                    turn.push(ms);
                 }
                 seq += 1;
             }
@@ -145,7 +224,7 @@ fn main() {
         "2960x1848 @{hz} on {}, {turns} turns of {secs} s; ms, median of the turns (lowest-highest)",
         dev.adapter
     );
-    for (name, turns) in variants.iter().zip(&mut times) {
+    for ((name, turns), slow) in variants.iter().zip(&mut times).zip(&slow) {
         let mut line = format!("{name:<9}");
         for q in [0.5, 0.95, 0.99] {
             let mut p: Vec<f64> = turns.iter_mut().map(|t| pct(t, q)).collect();
@@ -163,5 +242,15 @@ fn main() {
             buckets[((t / 2.0) as usize).min(19)] += 1;
         }
         println!("{line}\n          per 2 ms: {buckets:?}");
+        // How strongly the slow frames follow a 15 ms cycle: 0 no, 1 fully (chance: 1/sqrt(n)).
+        let angle = |t: &f64| std::f64::consts::TAU * t / 15.0;
+        let (c, s) = slow.iter().fold((0.0, 0.0), |(c, s), t| {
+            (c + angle(t).cos(), s + angle(t).sin())
+        });
+        println!(
+            "          {} over 13 ms, {:.2} in step with 15 ms",
+            slow.len(),
+            f64::hypot(c, s) / slow.len().max(1) as f64
+        );
     }
 }

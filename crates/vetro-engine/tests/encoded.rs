@@ -446,6 +446,9 @@ async fn bench_host_stages() {
             "| {name} | {fps:.1} | {:.2} / {:.2} / {:.2} | {:.2} / {:.2} / {:.2} | {:.0} |",
             enc[0], enc[1], enc[2], send[0], send[1], send[2], bytes[0]
         );
+        if let Ok(to) = std::env::var("VETRO_BENCH_KEEP") {
+            std::fs::copy(&tele, format!("{to}-{pattern:?}.jsonl")).unwrap();
+        }
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -279,7 +279,8 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
         input.reset() // the new session's host has no pointers
         showPicture = true
         blank.visibility = View.GONE
-        streamedAt = SystemClock.elapsedRealtime() // the first poll sets keepScreenOn again
+        streamedAt = SystemClock.elapsedRealtime()
+        root.keepScreenOn = handle != 0L // no handle, no poll to clear it later
         message = if (handle == 0L) "Invalid connection settings." else "Connecting to ${host.address}:${host.port}..."
         if (handle != 0L) ui.post(poll)
         showHud()

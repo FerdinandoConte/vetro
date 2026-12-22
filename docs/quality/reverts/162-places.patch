@@ -1,7 +1,7 @@
-diff --git a/crates/vetro-display/src/vdd.rs b/crates/vetro-display/src/vdd.rs
+diff --git b/crates/vetro-display/src/vdd.rs a/crates/vetro-display/src/vdd.rs
 index 80ab67c..f2e0a24 100644
---- a/crates/vetro-display/src/vdd.rs
-+++ b/crates/vetro-display/src/vdd.rs
+--- b/crates/vetro-display/src/vdd.rs
++++ a/crates/vetro-display/src/vdd.rs
 @@ -801,8 +801,9 @@ fn take_off_and_place(
      is_vdd: impl Fn(&DISPLAYCONFIG_PATH_INFO) -> bool,
  ) -> Result<(), Error> {
@@ -14,10 +14,10 @@ index 80ab67c..f2e0a24 100644
          && let Err(e) = d.apply(&l)
      {
          eprintln!("vetro-display: the other monitors did not go back to their places: {e}");
-diff --git a/crates/vetro-engine/src/display.rs b/crates/vetro-engine/src/display.rs
-index 92b425f..c185db0 100644
---- a/crates/vetro-engine/src/display.rs
-+++ b/crates/vetro-engine/src/display.rs
+diff --git b/crates/vetro-engine/src/display.rs a/crates/vetro-engine/src/display.rs
+index 90c3a8f..de6ac41 100644
+--- b/crates/vetro-engine/src/display.rs
++++ a/crates/vetro-engine/src/display.rs
 @@ -203,7 +203,8 @@ impl State {
              let mut before = Snapshot::new(marker.before, "");
              // Without a layout to compare with, the owner may have moved a monitor since.

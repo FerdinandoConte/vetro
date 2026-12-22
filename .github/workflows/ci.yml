@@ -78,7 +78,7 @@ jobs:
         run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/hil/run-hil.ps1 -SelfTest
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace --no-fail-fast
+      - run: cargo test --workspace
       # clippy only checks; this links Vetro.exe (Tauri, resources, WebView2) so a link failure shows up here.
       - if: runner.os == 'Windows'
         run: cargo build -p vetro-tray

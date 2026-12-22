@@ -801,9 +801,8 @@ fn take_off_and_place(
     is_vdd: impl Fn(&DISPLAYCONFIG_PATH_INFO) -> bool,
 ) -> Result<(), Error> {
     take_off(d, active, is_vdd)?;
-    // REVERT #162: the monitors stay where Windows put them.
-    let places = &before.places[..0];
-    if let Some(l) = d.active().ok().and_then(|now| now.moved_to(places))
+    // The virtual monitor is off, which is what counts: a place that is refused is only logged.
+    if let Some(l) = d.active().ok().and_then(|now| now.moved_to(&before.places))
         && let Err(e) = d.apply(&l)
     {
         eprintln!("vetro-display: the other monitors did not go back to their places: {e}");

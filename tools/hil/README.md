@@ -8,6 +8,7 @@ tracking issue. Rules: [ARCHITECTURE §11](../../ARCHITECTURE.md#11-telemetry-an
 [ADR-0018](../../docs/adr/0018-hil-gate-rule.md).
 
 - `run-hil.ps1`: the driver (build, install, wait for an idle PC, benches, engine session, post).
+- `EngineWatch.cs`: the busy loops of `-Load` and the measurement of `-Watch`, compiled by the driver.
 - `vetro-hil` (this crate): reads the files and writes the summary. Unit- and property-tested,
   no device needed: `cargo test -p vetro-hil`.
 
@@ -29,6 +30,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\hil\run-hil.ps1 -Trans
 | `-WaitIdleMinutes <n>` | How long to wait for `bench_ok` before measuring anyway as NOISY (default 30). |
 | `-Bind <ip:port>` | Engine address. Wi-Fi: optional. USB: must be the tethering adapter's IPv4; left out, the driver finds it and uses port 47800. |
 | `-SkipBuild` | Use the binaries already in `target/`. |
+| `-Load <n>` | Keep n logical processors busy at normal priority while the session is measured (#180). Always NOISY, never gated; not with `-UpdateBaseline` or `-Confirm`. |
+| `-Watch` | Add to the summary where the engine's time goes (see "A busy PC"). |
 | `-UpdateBaseline` | Measure five `gpu-bars` runs on this clean commit (one Pair tap each; a run that does not qualify is repeated, at most 8 sessions) and write `bench/baseline.json` from them; merge by PR. The benches run before the first session only. |
 | `-Confirm` | Rerun the newest first failure (`bench/hil/raw/*/failing.json`) once, on the same commit. |
 | `-SelfTest` | Check the toolchain and USB tethering logic, then print what a run would pick on this PC. No tablet, no build; CI runs it. |
@@ -177,11 +180,34 @@ engine's teardown cannot mark a quiet run NOISY (#115). With no CPU reading at a
 `cpu_load_pct` -1 and `bench_ok` false. The
 summary's commit gets `-dirty` only when a tracked file is changed; untracked files do not count.
 
+## A busy PC (#180)
+
+`-Load 8 -Watch` answers why the stream slows down when other programs use the CPU. The load is n
+threads of the driver's process (not n processes: Windows schedules threads, so the effect is the
+same, and they end with the driver whatever happens). `-Watch` measures after the warm-up and gives
+means in ms per frame. Compare two runs, with and without `-Load`:
+
+| What grows by about as much as `encode` | Then |
+|---|---|
+| "Waiting for a CPU", in one or more threads | The threads are ready but other programs run: a matter of priority. |
+| "GPU busy for the engine" | The encoder itself takes longer (lower clock, or memory shared with the CPU). Priority cannot help. |
+| "On a CPU" | The same work takes longer: a slower core or a lower CPU clock. |
+| None of them | The time is lost in a wake-up or a hand-over between threads, driver and GPU: look further. |
+
+- "Waiting for a CPU" comes from about 25 samples a second. Two threads can wait at the same time, so
+  the columns do not add up to `encode`.
+- "On a CPU" counts cycles of the processor's constant clock, so it is time, not work.
+- "Started in" is the module of a thread's first function. A runtime library there (`ucrtbase.dll`)
+  means a thread of the encoder or the driver: Rust starts its threads in `vetro-engine.exe`.
+- A highest priority of 16 or more shows that MMCSS is active for that thread.
+- "Other programs" on the GPU above a few % spoil the comparison.
+
 ## Files
 
 Each run writes `bench/hil/raw/<time>/` (git-ignored): `guard-start.json`, `guard-end.json`,
 `bench-pc.txt` and `bench-tablet.txt` (not in a baseline's later runs), `telemetry.jsonl`,
-`engine.log`, `run.json` (date, commit, transport, pattern, device model, setup), `summary.md`,
+`engine.log`, `run.json` (date, commit, transport, pattern, device model, setup, load, the engine's
+`VETRO_*` switches that were on), `watch.json` with `-Watch`, `summary.md`,
 `failing.json` after a first failure, `baseline-summary.md` in the run that completed a baseline,
 and `rustc.txt` (`rustc -vV` of the toolchain that built the run; not written with `-SkipBuild`).
 The pairing code is passed to adb in memory and is never written. The summary holds numbers, the

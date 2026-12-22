@@ -55,7 +55,7 @@ class InvariantsTest {
     /**
      * A-4: once a gesture is over nothing stays pressed on the PC, however Android ends each pointer (#134): an ordinary
      * up; one pointer cancelled alone (FLAG_CANCELED, Android 12 and later); the whole gesture cancelled (ACTION_CANCEL, the
-     * only cancel of Android 11). Fingers and the pen mixed, on and off the picture, tools that change on the way. The PC
+     * only cancel of Android 11). Fingers and the pen mixed, on and off the picture, tools that change on the way, a pen hovering with the same ids. The PC
      * side is vetro-input's rule: touch contacts by id, and the pen apart from them. Seeded.
      */
     @Test fun nothingStaysPressedWhenAGestureEnds() {
@@ -82,7 +82,11 @@ class InvariantsTest {
                 trace.append(" $masked/$actionIndex/$canceled$down")
                 down.forEachIndexed { p, id ->
                     val action = InputMapper.actionOf(masked, p == actionIndex, canceled) ?: return@forEachIndexed
-                    mapper.sample(0, id, tools[rnd.nextInt(tools.size)], action, rnd.nextInt(100).toFloat(), 50f, 0.5f, 0f, 0f, 0)
+                    mapper.sample(0, 1, id, tools[rnd.nextInt(tools.size)], action, rnd.nextInt(100).toFloat(), 50f, 0.5f, 0f, 0f, 0)
+                }
+                if (rnd.nextInt(3) == 0) { // the pen, another device with ids of its own, hovers meanwhile
+                    val hover = if (rnd.nextBoolean()) InputMapper.HOVER_MOVE else InputMapper.HOVER_EXIT
+                    mapper.sample(0, 2, rnd.nextInt(10), InputMapper.PEN, hover, rnd.nextInt(100).toFloat(), 50f, 0f, 0f, 0f, 0)
                 }
                 mapper.flush()
             }

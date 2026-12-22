@@ -1,8 +1,7 @@
 diff --git a/crates/vetro-client/src/feedback.rs b/crates/vetro-client/src/feedback.rs
-index 3b85ff4..7213bd7 100644
 --- a/crates/vetro-client/src/feedback.rs
 +++ b/crates/vetro-client/src/feedback.rs
-@@ -86,14 +86,20 @@ impl LinkMeter {
+@@ -92,15 +92,21 @@
          // Two clocks: only differences of this value mean anything. Saturating, so a host bug
          // (a timestamp past i64::MAX wraps negative) cannot overflow.
          let delay = (received_us as i64).saturating_sub(h.capture_ts_us as i64);
@@ -13,6 +12,7 @@ index 3b85ff4..7213bd7 100644
          let s = &mut self.slots[h.frame_id as usize % SLOTS];
          if s.live && s.id == h.frame_id {
              s.got = s.got.saturating_add(1).min(s.count);
+             s.last_us = received_us;
 +            if s.got == s.count {
 +                self.min_delay = Some(self.min_delay.map_or(delay, |m| m.min(delay)));
 +            }
@@ -23,4 +23,4 @@ index 3b85ff4..7213bd7 100644
 +        }
          // Reinterpreting the wrapped difference as signed gives the direction.
          let ahead = h.frame_id.wrapping_sub(s.id) as i32;
-         if s.live && (-RESTART_BACKWARDS..=0).contains(&ahead) {
+         let mut got = 1;

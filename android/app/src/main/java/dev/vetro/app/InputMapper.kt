@@ -73,7 +73,7 @@ class InputMapper(private val sink: (records: LongArray, count: Int) -> Unit) {
     }
 
     var picture = PictureRect(0, 0, 0, 0)
-    private val tracked = HashMap<Int, Long>() // pointer id to the tool the PC knows it as
+    private val tracked = HashMap<Long, Long>() // device and pointer id (a finger and a hovering pen can share an id) to the tool the PC knows it as
     private val records = LongArray(MAX_RECORDS * RECORD)
     private var count = 0
 
@@ -98,7 +98,7 @@ class InputMapper(private val sink: (records: LongArray, count: Int) -> Unit) {
                 val time = if (Build.VERSION.SDK_INT >= 34) ev.getHistoricalEventTimeNanos(h) else ev.getHistoricalEventTime(h) * 1_000_000
                 for (p in 0 until ev.pointerCount) {
                     sample(
-                        time, ev.getPointerId(p), toolOf(ev.getToolType(p)), action, ev.getHistoricalX(p, h), ev.getHistoricalY(p, h),
+                        time, ev.deviceId, ev.getPointerId(p), toolOf(ev.getToolType(p)), action, ev.getHistoricalX(p, h), ev.getHistoricalY(p, h),
                         ev.getHistoricalPressure(p, h), ev.getHistoricalAxisValue(MotionEvent.AXIS_TILT, p, h),
                         ev.getHistoricalOrientation(p, h), buttons,
                     )
@@ -111,7 +111,7 @@ class InputMapper(private val sink: (records: LongArray, count: Int) -> Unit) {
             any = any || tool != null
             val action = actionOf(am, p == ev.actionIndex, canceled) ?: continue
             sample(
-                time, ev.getPointerId(p), tool, action, ev.getX(p), ev.getY(p), ev.getPressure(p),
+                time, ev.deviceId, ev.getPointerId(p), tool, action, ev.getX(p), ev.getY(p), ev.getPressure(p),
                 ev.getAxisValue(MotionEvent.AXIS_TILT, p), ev.getOrientation(p), buttons,
             )
         }
@@ -121,17 +121,18 @@ class InputMapper(private val sink: (records: LongArray, count: Int) -> Unit) {
 
     /** One pointer sample, in view coordinates; the part [onMotion] adds to Android's MotionEvent. [toolNow] is null for a mouse or an unknown tool. */
     fun sample(
-        timeNs: Long, id: Int, toolNow: Long?, action: Int, x: Float, y: Float,
+        timeNs: Long, device: Int, id: Int, toolNow: Long?, action: Int, x: Float, y: Float,
         pressure: Float, tilt: Float, orientation: Float, buttons: Long,
     ) {
         val r = picture
+        val key = (device.toLong() shl 32) or id.toLong()
         val inside = x >= r.left && x < r.left + r.width && y >= r.top && y < r.top + r.height
         var act = action
         if (action == HOVER_MOVE && !inside) act = HOVER_EXIT // the pen left the picture over the bars
         val tool = when (act) {
-            DOWN, HOVER_MOVE -> if (inside && toolNow != null) toolNow.also { tracked[id] = it } else return
-            MOVE -> tracked[id] ?: return
-            else -> tracked.remove(id) ?: return // UP, CANCEL, HOVER_EXIT
+            DOWN, HOVER_MOVE -> if (inside && toolNow != null) toolNow.also { tracked[key] = it } else return
+            MOVE -> tracked[key] ?: return
+            else -> tracked.remove(key) ?: return // UP, CANCEL, HOVER_EXIT
         }
         if (count == MAX_RECORDS) flush()
         val (tx, ty) = if (tool == FINGER) 0L to 0L else tilt(tilt, orientation)

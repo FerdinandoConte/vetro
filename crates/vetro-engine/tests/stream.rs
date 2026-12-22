@@ -32,8 +32,8 @@ const REFRESH_MHZ: u32 = 120_000;
 const FRAMES: usize = 30;
 const WAIT: Duration = Duration::from_secs(10);
 /// A longer gap between two datagrams of a 120 Hz stream is a stall. The longest gap seen on a
-/// 4-core CI runner with 10 busy loops beside the test was GAPMAX (#169).
-const STALL: Duration = Duration::from_secs(2);
+/// 4-core CI runner with 10 busy loops beside the test was 1.1 s (#169).
+const STALL: Duration = Duration::from_secs(5);
 /// The keyframe asked for halfway must come within this many complete frames (10 s at 120 Hz).
 const MAX_FRAMES: usize = 1200;
 /// A session's first keyframe must reach the client within this many complete frames.

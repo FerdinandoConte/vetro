@@ -20,12 +20,14 @@ pub mod datagram;
 pub mod discovery;
 mod error;
 mod fragment;
+#[cfg(any(test, kani))]
+mod invariants;
 pub mod messages;
 mod reassembly;
 pub mod version;
 
 pub use error::{DecodeError, EncodeError};
-pub use fragment::{FragmentError, Fragmenter};
+pub use fragment::{FragmentError, Fragmenter, warm_up_fec};
 pub use reassembly::{Frame, PushOutcome, Reassembler, ReassemblerConfig, ReassemblyError};
 
 /// Largest total payload of one frame's fragments, parity included (8 MiB).

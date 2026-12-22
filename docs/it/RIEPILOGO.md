@@ -91,7 +91,6 @@ La prova sul tablet e la decisione su ADR-0018 sono fatte: non servono più. (Re
 6. **M0-5:** terza prova e misura valida del codificatore. Poi **approvazione di M0**.
 7. **Conferme che restano** (all'approvazione di M1):
    - ADR-0017 (il driver è nel pacchetto ma non installato);
-   - ADR-0019 (PR #82): il numero dei fotogrammi non riparte mai dentro uno stream;
    - porta 47800 per il motore;
    - obiettivo di M1: 2960×1848 a 60 Hz.
 

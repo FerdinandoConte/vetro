@@ -200,10 +200,11 @@ async fn configured_at(rig: &Rig, run: &Running, refresh_mhz: u32) -> HostSessio
     h
 }
 
-/// 1 Hz: the client drops a frame still incomplete one frame interval after its first fragment.
-/// Host and client share this test's thread, so the host's sending work for the next frames
-/// runs between two fragments of one frame; at 240 Hz (4.2 ms) a debug build expired frames
-/// in most runs (#60). No test here is about that deadline; the reassembler's own tests are.
+/// 1 Hz: the client drops a frame that got no new fragment for one frame interval. Host and
+/// client share this test's thread, so the host's sending work for the next frames runs between
+/// two fragments of one frame; at 240 Hz (4.2 ms) a debug build expired frames in most runs (#60,
+/// before #77 stopped counting client stalls). No test here is about that deadline; the
+/// reassembler's own tests are.
 async fn configure(h: &mut HostSession) {
     configure_at(h, 1_000).await;
 }

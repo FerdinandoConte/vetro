@@ -1,6 +1,6 @@
 # ADR-0019: Frame numbering never restarts within a stream; the client does not detect restarts
 
-Status: Proposed · 2026-12-14 · The owner accepts or rejects it at the M1 approval (CLAUDE.md: the owner approves each milestone's result); until then the code follows it. A rejection means a new ADR and a follow-up PR, not an edit of this one. Replaces the M1-2 "numbering restart" safety net (PR #32, design note 6a; not an ADR)
+Status: Accepted · 2026-12-21 (owner; proposed 2026-12-14) · Replaces the M1-2 "numbering restart" safety net (PR #32, design note 6a; not an ADR)
 
 ## Context
 M1-2 made the host number frames +1 per frame for the whole connection and added a client safety net: a frame id more than 64 frames older than the newest finished one was taken as a host numbering restart. The client then dropped everything in flight, counted `stream_restarts` and sent a forced `KeyframeRequest`.
@@ -50,4 +50,4 @@ La scelta: il tablet non cerca più le ripartenze. Un pezzo di un'immagine più 
 
 Le alternative erano: aggiungere un periodo di attesa dopo una ripartenza (bocciato in revisione: in tre casi bloccava l'immagine), oppure aggiungere al messaggio un numero di "sessione" (esatto, ma cambia il protocollo per un caso che il PC non produce mai).
 
-**Cosa ti chiedo, e quando:** niente adesso. Quando approverai il risultato della tappa M1, ti chiederò anche di accettare questa scelta. Prima il PR deve passare la prova delle prestazioni con il tablet (prima e dopo la modifica), per la quale ti chiederò di esserci.
+**Decisione:** l'hai accettata il 21 dicembre 2026. Prima di unire il PR resta la prova delle prestazioni con il tablet (prima e dopo la modifica).

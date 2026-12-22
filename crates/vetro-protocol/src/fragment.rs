@@ -168,6 +168,22 @@ fn fill(dst: &mut [u8], pos: usize, prefix: &[u8; LEN_PREFIX], frame: &[u8]) {
     dst[out + n..].fill(0);
 }
 
+/// Builds `reed-solomon-simd`'s lookup tables (about 8 MiB, made once per process on first use) by
+/// encoding one tiny shard and rebuilding it from parity. Call it at session start, so neither the
+/// first frame with parity nor the first recovery builds them on the frame path (ARCHITECTURE
+/// section 10, #77). Cheap after the first call. An error means the tables were not built and the
+/// first FEC use will build them.
+pub fn warm_up_fec() -> Result<(), FragmentError> {
+    fec_round_trip(&[1; 64]).map(drop)
+}
+
+/// `shard` rebuilt from its parity alone.
+fn fec_round_trip(shard: &[u8]) -> Result<Vec<u8>, FragmentError> {
+    let parity = reed_solomon_simd::encode(1, 1, [shard])?;
+    let mut restored = reed_solomon_simd::decode(1, 1, [(0, shard); 0], [(0, &parity[0])])?;
+    Ok(restored.remove(&0).unwrap_or_default())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,6 +203,14 @@ mod tests {
         assert_eq!(parity_count(21, 5), 2);
         assert_eq!(parity_count(100, 25), 25);
         assert_eq!(parity_count(8000, 25), 255);
+    }
+
+    #[test]
+    fn fec_warm_up_rebuilds_its_shard_and_can_run_again() {
+        let shard = [1u8; 64];
+        assert_eq!(fec_round_trip(&shard).expect("round trip"), shard);
+        warm_up_fec().expect("first warm-up");
+        warm_up_fec().expect("second warm-up");
     }
 
     #[test]

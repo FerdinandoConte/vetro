@@ -515,7 +515,7 @@ pub struct ClientFrameTimes {
 }
 
 /// One clock-sync sample as the client computed it: `host_us ≈ client_us + offset_us`, off by at
-/// most `rtt_us / 2`.
+/// most `rtt_us / 2` rounded up (`rtt_us.div_ceil(2)`, #137).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(proptest_derive::Arbitrary))]
 pub struct ClockSample {

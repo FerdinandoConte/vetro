@@ -7,8 +7,8 @@
 //! - `rtt = (t4 − t1) − (t3 − t2)` (the host's processing time does not count),
 //! - `offset = ((t2 − t1) + (t3 − t4)) / 2`, so `host_us ≈ client_us + offset`.
 //!
-//! The offset error is at most `rtt / 2` (fully asymmetric path), so the estimate is the sample
-//! with the smallest RTT among the last [`WINDOW`] accepted samples (minimum-RTT filter). A
+//! The offset error is at most `⌈rtt / 2⌉` µs (fully asymmetric path; rounded up because the
+//! offset is a whole number of µs, #137), so the estimate is the sample with the smallest RTT among the last [`WINDOW`] accepted samples (minimum-RTT filter). A
 //! response is rejected when it answers no request still pending (unknown, duplicate or too old
 //! `seq`), when its echoed send time is not ours, when its times run backwards, or when its RTT is
 //! above [`MAX_RTT_US`].
@@ -50,7 +50,8 @@ pub const MAX_RTT_US: u64 = 1_000_000;
 pub struct ClockEstimate {
     /// `host_us ≈ client_us + offset_us`.
     pub offset_us: i64,
-    /// RTT of the sample the offset comes from; the offset is off by at most half of it.
+    /// RTT of the sample the offset comes from; the offset is off by at most half of it,
+    /// rounded up (`rtt_us.div_ceil(2)`).
     pub rtt_us: u64,
 }
 
@@ -154,7 +155,7 @@ mod tests {
         let mut c = ClockSync::new();
         let e = exchange(&mut c, 1_000, 900, 0, 100).unwrap();
         assert_eq!(e.rtt_us, 1_000);
-        assert!((e.offset_us - HOST_AHEAD as i64).unsigned_abs() <= e.rtt_us / 2);
+        assert!((e.offset_us - HOST_AHEAD as i64).unsigned_abs() <= e.rtt_us.div_ceil(2));
     }
 
     #[test]

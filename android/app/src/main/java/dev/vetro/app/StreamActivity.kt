@@ -155,6 +155,9 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
         root = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
             addView(surfaceView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER))
+            // Draws nothing, but keeps the whole window composited: Android cuts the pointer out of the SurfaceView's
+            // transparent region only at a layout, so a pointer moved between two layouts was clipped away (#127).
+            addView(View(this@StreamActivity), FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
             addView(blank, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
             addView(cursor, FrameLayout.LayoutParams(0, 0, Gravity.TOP or Gravity.START))
             addView(banner, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))

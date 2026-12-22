@@ -1,0 +1,18 @@
+# revert: docs/quality/reverts/91-client-telemetry.patch
+# cargo test -p vetro-client --lib regressions
+   Compiling vetro-protocol v0.0.0 (%USERPROFILE%/Progetto_senza_nome/.claude/worktrees/agent-af3bc0bf339980d5d/crates/vetro-protocol)
+   Compiling vetro-client v0.0.0 (%USERPROFILE%/Progetto_senza_nome/.claude/worktrees/agent-af3bc0bf339980d5d/crates/vetro-client)
+test regressions::a_stall_is_a_silent_loop_or_a_decoder_that_puts_nothing_out ... FAILED
+test regressions::a_render_time_is_its_age_before_now_and_unknown_before_the_session ... ok
+test regressions::a_frame_record_is_reported_once_and_only_with_its_decode_time ... FAILED
+test regressions::a_frame_s_own_transfer_time_is_never_read_as_queueing ... ok
+thread 'regressions::a_stall_is_a_silent_loop_or_a_decoder_that_puts_nothing_out' panicked at crates/vetro-client/src/regressions.rs:75:1:
+Test failed: assertion failed: `(left == right)` 
+  left: `false`, 
+ right: `true`: at 2000002 µs at crates/vetro-client/src/regressions.rs:161.
+thread 'regressions::a_frame_record_is_reported_once_and_only_with_its_decode_time' panicked at crates/vetro-client/src/regressions.rs:75:1:
+Test failed: ClientFrameTimes { frame_id: 21, received_us: 1, decode_in_us: 1, decode_out_us: 0, rendered_us: 2, fec_recovered: 0 } at crates/vetro-client/src/regressions.rs:122.
+test result: FAILED. 2 passed; 2 failed; 0 ignored; 0 measured; 56 filtered out; finished in 0.02s
+# exit 101
+minimal failing input: steps = [ ( 0, 1, ), ( 119307, 0, ), ( 1208600, 0, ), ( 672094, 1, ), ]
+minimal failing input: events = [ Queued( 21, ), Rendered( 21, ), ], render_pending = false

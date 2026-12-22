@@ -1,0 +1,13 @@
+diff --git a/android/app/src/main/java/dev/vetro/app/LocalNetwork.kt b/android/app/src/main/java/dev/vetro/app/LocalNetwork.kt
+index 1fd74c7..83a5142 100644
+--- a/android/app/src/main/java/dev/vetro/app/LocalNetwork.kt
++++ b/android/app/src/main/java/dev/vetro/app/LocalNetwork.kt
+@@ -46,7 +46,7 @@ object LocalNetwork {
+      */
+     fun refusedOnRecord(granted: Boolean, rationale: Boolean, before: Boolean) = when {
+         granted -> false
+-        rationale -> true
++        rationale -> before // REVERT #100: a rationale on screen is not put on record.
+         else -> before
+     }
+ 

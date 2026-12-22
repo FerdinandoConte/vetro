@@ -1,0 +1,14 @@
+diff --git a/crates/vetro-engine/src/lib.rs b/crates/vetro-engine/src/lib.rs
+index 6f0d277..770c67b 100644
+--- a/crates/vetro-engine/src/lib.rs
++++ b/crates/vetro-engine/src/lib.rs
+@@ -920,7 +920,8 @@ impl Control {
+             .pairing_lock
+             .lock()
+             .unwrap_or_else(PoisonError::into_inner);
+-        if self.0.pairing_gen.load(Ordering::Relaxed) == lease.0 {
++        // REVERT #26: releasing a lease does nothing (no lease before PR #61).
++        if self.0.pairing_gen.load(Ordering::Relaxed) == lease.0 && lease.0 == u64::MAX {
+             self.0.host.stop_pairing();
+             self.0.close_pairing();
+         }

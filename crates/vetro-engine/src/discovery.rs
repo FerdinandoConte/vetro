@@ -145,7 +145,8 @@ pub fn default_route_ip() -> Option<Ipv4Addr> {
 }
 
 /// One log line per USB tethering adapter of `nics` ([`interfaces`]), and a warning when it
-/// carries the default route (R3, see [`route_thief`]) with the one-time administrator fix of `docs/it/GUIDA.md`. Cold path.
+/// carries the default route (R3, see [`route_thief`]) with the one-time administrator fix of
+/// `docs/it/GUIDA.md`. Cold path.
 pub fn tether_report(nics: &[Nic], default_ip: Option<Ipv4Addr>) -> Vec<String> {
     let mut out: Vec<String> = nics
         .iter()

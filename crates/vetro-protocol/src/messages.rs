@@ -777,11 +777,13 @@ mod tests {
             let got = decode_framed::<M>(&wire);
             assert_eq!(got, Err(DecodeError::Invalid(field)), "{msg:?}");
         }
+        /// A field, and a change that puts it out of range.
+        type Break<T> = (&'static str, fn(&mut T));
         /// `good` is accepted; each change alone makes it refused, for the field named.
         fn check<T: Clone, M: StreamMessage + PartialEq + core::fmt::Debug>(
             good: T,
             wrap: fn(T) -> M,
-            bad: &[(&'static str, fn(&mut T))],
+            bad: &[Break<T>],
         ) {
             encode_framed(&wrap(good.clone()), &mut Vec::new()).unwrap();
             for (field, break_it) in bad {

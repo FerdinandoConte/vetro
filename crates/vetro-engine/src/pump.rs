@@ -309,7 +309,9 @@ mod tests {
     /// before the next session opens its own.
     #[test]
     fn dropping_the_pump_frees_the_source_first() {
-        struct Tracked(Arc<()>);
+        struct Tracked {
+            _alive: Arc<()>,
+        }
         impl VideoSource for Tracked {
             fn next_frame(&mut self, _: bool, _: &Clock, _: &mut Vec<u8>) -> Option<FrameMeta> {
                 std::thread::sleep(Duration::from_millis(1));
@@ -318,7 +320,13 @@ mod tests {
             fn set_bitrate(&mut self, _: u32) {}
         }
         let alive = Arc::new(());
-        let pump = Pump::start(Box::new(Tracked(alive.clone())), Clock::new()).unwrap();
+        let pump = Pump::start(
+            Box::new(Tracked {
+                _alive: alive.clone(),
+            }),
+            Clock::new(),
+        )
+        .unwrap();
         drop(pump);
         assert_eq!(Arc::strong_count(&alive), 1);
     }

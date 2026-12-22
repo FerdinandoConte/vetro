@@ -759,6 +759,132 @@ mod tests {
     fn pair_token_is_never_printed() {
         let dbg = format!("{:?}", PairToken([0x42; 16]));
         assert!(!dbg.contains("42") && !dbg.contains("66"), "{dbg}");
+        assert!(dbg.contains("PairToken"), "{dbg}");
+    }
+
+    /// Every range check of every message, on both sides: the sender refuses to encode the
+    /// message, and the receiver refuses it from a peer that sent it anyway.
+    #[test]
+    fn a_field_out_of_range_is_refused_when_sent_and_when_received() {
+        fn refused<M: StreamMessage + PartialEq + core::fmt::Debug>(msg: M, field: &'static str) {
+            let mut out = Vec::new();
+            let sent = encode_framed(&msg, &mut out);
+            assert_eq!(sent, Err(EncodeError::Invalid(field)), "{msg:?}");
+            assert!(out.is_empty());
+            let body = postcard::to_allocvec(&msg).unwrap();
+            let mut wire = (body.len() as u32).to_le_bytes().to_vec();
+            wire.extend_from_slice(&body);
+            let got = decode_framed::<M>(&wire);
+            assert_eq!(got, Err(DecodeError::Invalid(field)), "{msg:?}");
+        }
+        /// `good` is accepted; each change alone makes it refused, for the field named.
+        fn check<T: Clone, M: StreamMessage + PartialEq + core::fmt::Debug>(
+            good: T,
+            wrap: fn(T) -> M,
+            bad: &[(&'static str, fn(&mut T))],
+        ) {
+            encode_framed(&wrap(good.clone()), &mut Vec::new()).unwrap();
+            for (field, break_it) in bad {
+                let mut t = good.clone();
+                break_it(&mut t);
+                refused(wrap(t), field);
+            }
+        }
+        let codec = CodecSupport {
+            profile: Profile::HevcMain,
+            max_width: MAX_DIMENSION,
+            max_height: MAX_DIMENSION,
+            max_refresh_mhz: MAX_REFRESH_MHZ,
+        };
+        let display = Display {
+            width: 1,
+            height: 1,
+            refresh_mhz: 1,
+            density_dpi: 1,
+        };
+        check(
+            Capabilities {
+                display: Some(display),
+                codecs: vec![codec; MAX_CODECS],
+            },
+            ControlMessage::Capabilities,
+            &[
+                ("capabilities.codecs", |c| {
+                    c.codecs.push(c.codecs[0].clone())
+                }),
+                ("mode.size", |c| c.codecs[MAX_CODECS - 1].max_width = 0),
+                ("mode.size", |c| c.display.as_mut().unwrap().height = 0),
+                ("display.density_dpi", |c| {
+                    c.display.as_mut().unwrap().density_dpi = 0
+                }),
+            ],
+        );
+        check(
+            Configure {
+                profile: Profile::HevcMain,
+                width: MAX_DIMENSION,
+                height: MAX_DIMENSION,
+                refresh_mhz: MAX_REFRESH_MHZ,
+                bitrate_kbps: 1,
+            },
+            ControlMessage::Configure,
+            &[
+                ("mode.size", |c| c.width = 0),
+                ("mode.size", |c| c.width = MAX_DIMENSION + 1),
+                ("mode.size", |c| c.height = 0),
+                ("mode.size", |c| c.height = MAX_DIMENSION + 1),
+                ("mode.refresh_mhz", |c| c.refresh_mhz = 0),
+                ("mode.refresh_mhz", |c| c.refresh_mhz = MAX_REFRESH_MHZ + 1),
+                ("configure.bitrate_kbps", |c| c.bitrate_kbps = 0),
+            ],
+        );
+        check(
+            sample_shape(),
+            ControlMessage::CursorShape,
+            &[
+                ("cursor_shape.size", |c| c.width = 0),
+                ("cursor_shape.size", |c| c.height = MAX_CURSOR_SIDE + 1),
+                ("cursor_shape.hotspot", |c| c.hotspot_x = c.width),
+                ("cursor_shape.hotspot", |c| c.hotspot_y = c.height),
+                ("cursor_shape.rgba", |c| c.rgba.push(0)),
+                ("cursor_shape.rgba", |c| c.rgba.clear()),
+            ],
+        );
+        let event = PointerEvent {
+            client_ts_us: 0,
+            pointer_id: 0,
+            tool: PointerTool::Pen,
+            action: PointerAction::Move,
+            x: 0,
+            y: 0,
+            pressure: 0,
+            tilt_x: 90,
+            tilt_y: -90,
+            rotation_deg: 359,
+            buttons: PointerEvent::KNOWN_BUTTONS,
+        };
+        check(
+            vec![event; MAX_INPUT_EVENTS],
+            InputMessage::Batch,
+            &[
+                ("input.batch", |b| b.push(b[0].clone())),
+                ("pointer.tilt", |b| b[0].tilt_x = 91),
+                ("pointer.tilt", |b| b[0].tilt_y = -91),
+                ("pointer.rotation_deg", |b| b[0].rotation_deg = 360),
+                ("pointer.buttons", |b| b[MAX_INPUT_EVENTS - 1].buttons = 4),
+            ],
+        );
+        check(
+            LinkFeedback {
+                interval_us: 0,
+                delay_gradient_us: 0,
+                loss_permille: 1000,
+                received_kbps: 0,
+                frames_lost: 0,
+            },
+            TelemetryMessage::LinkFeedback,
+            &[("link.loss_permille", |l| l.loss_permille = 1001)],
+        );
     }
 
     #[test]

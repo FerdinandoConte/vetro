@@ -305,6 +305,24 @@ mod tests {
         drop(pump); // joins the thread
     }
 
+    /// Dropping the pump waits for the source thread, so the capture and the encoder are freed
+    /// before the next session opens its own.
+    #[test]
+    fn dropping_the_pump_frees_the_source_first() {
+        struct Tracked(Arc<()>);
+        impl VideoSource for Tracked {
+            fn next_frame(&mut self, _: bool, _: &Clock, _: &mut Vec<u8>) -> Option<FrameMeta> {
+                std::thread::sleep(Duration::from_millis(1));
+                None
+            }
+            fn set_bitrate(&mut self, _: u32) {}
+        }
+        let alive = Arc::new(());
+        let pump = Pump::start(Box::new(Tracked(alive.clone())), Clock::new()).unwrap();
+        drop(pump);
+        assert_eq!(Arc::strong_count(&alive), 1);
+    }
+
     /// Never yields a frame and says so.
     struct Dead;
 

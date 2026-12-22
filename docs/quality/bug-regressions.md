@@ -81,13 +81,14 @@ before, so there is no pre-fix run), **pending** (waits on an open PR).
 | 37 | A frame more than 64 ids back read as a numbering restart, and a late fragment of the old numbering then as a second one: about a thousand frames falsely counted lost, plus a forced keyframe request | PR #82 / #80, ADR-0019 | `vetro-protocol/src/reassembly.rs`, `vetro-client/src/session.rs`, `src/feedback.rs` | `vetro-protocol/src/invariants.rs::p17_a_backward_jump_loses_nothing` (new); `reassembly::tests::a_backward_jump_with_a_frame_in_flight_changes_nothing`, `fragments_of_older_frames_change_nothing`; `tests/session.rs::frames_older_than_the_newest_are_ignored` | property | new, fails before (revert `80-restart-detection.patch`) / passes after. Evidence: `protocol-80-fails-before.txt` |
 | 38 | The PC's pointer flickered while it moved fast: moved by translation only, it was clipped by the window's transparent region, which Android recomputes only at a layout | #127 | `android/.../StreamActivity.kt` | none automatic; `overlay::tests::the_pointer_is_visible_exactly_when_the_last_position_said_so` rules out the Rust side and also passes before the fix | device-only | needs the real view tree and SurfaceFlinger; the project has no Robolectric. Manual step 13 |
 | 40 | The end-to-end rate test fell to the floor on a loaded runner: its relay was starved and carried a tenth of the link's capacity (39 is #174, PR #177) | PR #182 / #173 | `vetro-engine/tests/rate_control.rs` | the test itself, with 10 and 20 busy loops on 4 CPUs | example | existing, fails 6 of 6 before (10 loops) / passes 12 of 12 after. Evidence: CI run [51156230152](../../../../actions/runs/51156230152). The product's rule is unchanged |
+| 43 | After a killed engine, an external monitor that Windows had moved when the virtual one came or went stayed there: the marker kept only the kind of layout | #162 | `vetro-display/src/vdd.rs`, `src/lib.rs`, `vetro-engine/src/display.rs`, `src/marker.rs` | `vdd::tests::after_a_kill_a_moved_external_monitor_goes_back_to_its_place`, `display::tests::after_a_kill_the_owners_monitors_go_back_to_where_they_were_before_vetro` (new) | example | new, fails before (revert `162-places.patch`) / passes after. Evidence: `display-162-fails-before.txt`. Not reproduced on hardware: manual steps 57b and 57c |
 
 ## Counts
 
-- Bugs: 39: 32 in product code and the HIL harness, 4 in tests only, 3 in CI or dependencies.
-- New tests: 13 (11 property, 2 example), in rows 1, 2, 5, 7, 8, 13, 14, 15, 17, 25, 29, 30 and 37 (one property
+- Bugs: 40: 33 in product code and the HIL harness, 4 in tests only, 3 in CI or dependencies.
+- New tests: 15 (11 property, 4 example), in rows 1, 2, 5, 7, 8, 13, 14, 15, 17, 25, 29, 30, 37 and 43 (one property
   covers both #26 rows).
-- Proven to fail on the pre-fix code: 12 of the 13 new tests (not the row 8 conversion, which the fix did not
+- Proven to fail on the pre-fix code: 14 of the 15 new tests (not the row 8 conversion, which the fix did not
   change), plus 9 existing tests checked the same way (rows 9, 11, 13, 16, 17, 40).
 - Device-only, covered by a manual step: rows 4, 8, 9 (view), 10, 11 (resize), 24 (timing), 38; row 12 still has no
   device to run on.

@@ -91,6 +91,32 @@ proptest! {
         prop_assert_eq!(monitors(&back), mons);
     }
 
+    /// D-5: wherever Windows put the owner's monitors, their places from before bring back exactly
+    /// the earlier layout (#162), but not with a gap in it.
+    #[test]
+    fn d5_places_bring_back_any_arrangement(mut mons in owners(1), other in owners(4)) {
+        // Side by side along a shared edge, as Windows keeps them.
+        mons.sort_unstable_by_key(|m| m.2);
+        for i in 1..mons.len() {
+            let (left, m) = (mons[i - 1], &mut mons[i]);
+            m.2 = left.2 + left.4 as i32;
+            m.3 = m.3.clamp(left.3 - m.5 as i32 + 1, left.3 + left.5 as i32 - 1);
+        }
+        if mons.len() > 1 {
+            let mut gap = mons.clone();
+            gap.last_mut().expect("two").2 += 1;
+            prop_assert!(layout(&mons).moved_to(&layout(&gap).places(vdd)).is_none());
+        }
+        // The same monitors in the same modes, arranged differently, maybe on top of each other.
+        let mut moved = mons.clone();
+        for (m, o) in moved.iter_mut().zip(&other) {
+            (m.2, m.3) = (o.2, o.3);
+        }
+        let back = layout(&moved).moved_to(&layout(&mons).places(vdd));
+        prop_assert_eq!(back.is_none(), moved == mons);
+        prop_assert_eq!(back.map_or(moved, |l| monitors(&l)), mons);
+    }
+
     /// D-3: removing any one monitor keeps the others' arrangement (a pure translation) and
     /// puts a monitor at the origin, so Windows always gets a primary.
     #[test]

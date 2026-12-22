@@ -1,0 +1,18 @@
+# revert: docs/quality/reverts/162-places.patch
+# cargo test --workspace --no-fail-fast, CI run 51111587764 on commit 9615074 (a temporary state of PR #181)
+# rust (windows-latest); every other test passed. On Linux, where the vdd tests are not built, the
+# vetro-engine test fails the same way.
+
+test vdd::tests::after_a_kill_a_moved_external_monitor_goes_back_to_its_place ... FAILED
+thread 'vdd::tests::after_a_kill_a_moved_external_monitor_goes_back_to_its_place' (9824) panicked at crates\vetro-display\src\vdd.rs:1421:17:
+assertion `left == right` failed: 0 refused
+  left: [(1, 0, 0, 0, 1920, 1080), (2, 1, 1920, 0, 1920, 1080)]
+ right: [(1, 0, 0, 0, 1920, 1080), (2, 1, -1920, -900, 1920, 1080)]
+test result: FAILED. 28 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+test display::tests::after_a_kill_the_owners_monitors_go_back_to_where_they_were_before_vetro ... FAILED
+thread 'display::tests::after_a_kill_the_owners_monitors_go_back_to_where_they_were_before_vetro' (1620) panicked at crates\vetro-engine\src\display.rs:579:9:
+assertion `left == right` failed
+  left: [(1, 0, 0), (2, 1920, 0)]
+ right: [(1, 0, 0), (2, -1920, -900)]
+test result: FAILED. 86 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 7.44s

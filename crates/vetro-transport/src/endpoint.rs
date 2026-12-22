@@ -890,6 +890,12 @@ mod tests {
         let (_h, s) = (h.unwrap(), s.unwrap());
         let idle = tokio::time::timeout(Duration::from_millis(200), r.host.wait_idle()).await;
         assert!(idle.is_err(), "a session is open");
+        let idle = tokio::time::timeout(Duration::from_millis(200), c.wait_idle()).await;
+        assert!(idle.is_err(), "for the client too");
+        assert!(
+            s.rtt() > Duration::ZERO,
+            "keyframe requests are paced by it"
+        );
         r.host.close();
         let end = tokio::time::timeout(Duration::from_secs(5), s.closed()).await;
         assert!(

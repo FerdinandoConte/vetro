@@ -14,8 +14,12 @@ const REPS: usize = 7;
 
 /// Header and payload of every datagram, as `Fragmenter` writes them.
 fn write(out: &mut [u8], frame: &[u8]) {
-    let datagrams = out.chunks_exact_mut(HEADER + SHARD);
-    for (i, (d, s)) in datagrams.zip(frame.chunks_exact(SHARD)).enumerate() {
+    let datagrams = out.as_chunks_mut::<{ HEADER + SHARD }>().0;
+    for (i, (d, s)) in datagrams
+        .iter_mut()
+        .zip(frame.as_chunks::<SHARD>().0)
+        .enumerate()
+    {
         d[..HEADER].fill(i as u8);
         d[HEADER..].copy_from_slice(s);
     }
@@ -29,7 +33,7 @@ fn main() {
         let mut two = |frame: &[u8]| {
             write(&mut first, frame);
             pool.reserve(n);
-            for d in first.chunks_exact(HEADER + SHARD) {
+            for d in first.as_chunks::<{ HEADER + SHARD }>().0 {
                 pool.extend_from_slice(d);
             }
             black_box(pool.split().freeze());

@@ -35,10 +35,10 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE,
-    DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
-    DXGI_OUTDUPL_POINTER_SHAPE_INFO, IDXGIFactory1, IDXGIOutput1, IDXGIOutput5,
-    IDXGIOutputDuplication, IDXGIResource,
+    CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_INVALID_CALL,
+    DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_WAIT_TIMEOUT,
+    DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO, IDXGIFactory1, IDXGIOutput1,
+    IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource,
 };
 use windows::core::Interface;
 
@@ -60,6 +60,8 @@ pub struct Dda {
     width: u32,
     height: u32,
     dup: Option<IDXGIOutputDuplication>,
+    /// `dup` has given no frame yet.
+    fresh: bool,
     /// When to try again after a refused duplication.
     retry_at: Instant,
     /// The picture of the last [`Tick::Frame`], held until [`Capture::fill`] converts it.
@@ -156,6 +158,7 @@ impl Dda {
             width,
             height,
             dup: None,
+            fresh: true,
             retry_at: Instant::now(),
             held: None,
             vctx,
@@ -232,19 +235,43 @@ impl Dda {
                 self.name, mode.Width, mode.Height, self.width, self.height
             )));
         }
-        self.dup = Some(dup);
+        (self.dup, self.fresh) = (Some(dup), true);
         Ok(true)
+    }
+
+    /// Drops the duplication and takes a new one (the old goes first: DXGI allows one per
+    /// output and device). `Unavailable` while refused.
+    fn duplicate_again(&mut self) -> Result<Tick, Error> {
+        (self.dup, self.input) = (None, None);
+        if self.duplicate()? {
+            return Ok(Tick::Idle);
+        }
+        self.retry_at = Instant::now() + RETRY;
+        Ok(Tick::Unavailable)
     }
 
     /// Lets DXGI have the picture back.
     fn release(&mut self) {
-        if self.held.take().is_some()
-            && let Some(dup) = &self.dup
-        {
-            // SAFETY: a frame acquired on this duplication and not released yet. A failure means
-            // access was lost, which the next acquire reports.
-            let _ = unsafe { dup.ReleaseFrame() };
+        if self.held.take().is_some() {
+            self.release_frame();
         }
+    }
+
+    /// Releases the frame acquired on `dup`. If that fails (access is being lost), DXGI may
+    /// still count the frame as held and refuse the next acquire with INVALID_CALL (#130); a
+    /// new duplication, taken by the next [`Capture::next`], holds nothing.
+    fn release_frame(&mut self) {
+        let Some(dup) = &self.dup else { return };
+        // SAFETY: a frame acquired on this duplication and not released yet.
+        if unsafe { dup.ReleaseFrame() }.is_err() {
+            (self.dup, self.input) = (None, None);
+        }
+    }
+
+    /// Test only: forgets the held picture without releasing it, as a lost `ReleaseFrame` does.
+    #[cfg(test)]
+    pub(crate) fn forget_frame(&mut self) {
+        self.held = None;
     }
 
     /// Updates `pointer` from one acquired frame's information.
@@ -338,6 +365,15 @@ impl Dda {
     }
 }
 
+/// Whether a failed `AcquireNextFrame` calls for a new duplication (else capture fails).
+/// ACCESS_LOST: a desktop switch (the secure desktop) or a mode change. INVALID_CALL: DXGI
+/// counts a frame as held that we released, after a `ReleaseFrame` that failed as access went
+/// (#130). A new duplication holds nothing, so INVALID_CALL on one that gave no frame yet is a
+/// real fault, not that.
+fn duplicate_again_on(code: windows::core::HRESULT, fresh: bool) -> bool {
+    code == DXGI_ERROR_ACCESS_LOST || (code == DXGI_ERROR_INVALID_CALL && !fresh)
+}
+
 /// Errors that mean "not now" (the secure desktop, another session on the console, too many
 /// duplications), not "never".
 fn refused_for_now(code: windows::core::HRESULT) -> bool {
@@ -353,8 +389,13 @@ impl Capture for Dda {
     type Surface = Surface;
 
     fn next(&mut self, timeout: Duration, pointer: &mut Pointer) -> Result<Tick, Error> {
-        // A picture that was never filled (the encoder failed) is dropped.
-        self.release();
+        // A picture the encoder never took (it failed first) is still converted: its retry
+        // encodes the newest picture.
+        if let Some(texture) = self.held.clone() {
+            let converted = self.convert(&texture);
+            self.release();
+            converted?;
+        }
         if self.dup.is_none() {
             let wait = self.retry_at.saturating_duration_since(Instant::now());
             if !wait.is_zero() {
@@ -373,17 +414,13 @@ impl Capture for Dda {
         match unsafe { dup.AcquireNextFrame(ms, &mut info, &mut res) } {
             Ok(()) => {}
             Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(Tick::Idle),
-            Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
-                // A desktop switch (the secure desktop) or a mode change: duplicate again.
-                (self.dup, self.input) = (None, None);
-                if self.duplicate()? {
-                    return Ok(Tick::Idle);
-                }
-                self.retry_at = Instant::now() + RETRY;
-                return Ok(Tick::Unavailable);
+            Err(e) if duplicate_again_on(e.code(), self.fresh) => {
+                drop(dup);
+                return self.duplicate_again();
             }
             Err(e) => return Err(Error(format!("AcquireNextFrame: {e}"))),
         }
+        self.fresh = false;
         self.pointer(&dup, &info, pointer);
         let picture = info.LastPresentTime != 0 && info.TotalMetadataBufferSize != 0;
         match res.map(|r| r.cast::<ID3D11Texture2D>()) {
@@ -394,8 +431,7 @@ impl Capture for Dda {
             }
             // Only the pointer changed, or nothing is dirty.
             _ => {
-                // SAFETY: the frame acquired above, released once.
-                let _ = unsafe { dup.ReleaseFrame() };
+                self.release_frame();
                 Ok(Tick::Idle)
             }
         }
@@ -416,5 +452,23 @@ impl Capture for Dda {
                 .CopySubresourceRegion(&s.texture, s.index, 0, 0, 0, &self.nv12, 0, None)
         };
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_lost_or_out_of_step_duplication_is_taken_again() {
+        for fresh in [false, true] {
+            assert!(duplicate_again_on(DXGI_ERROR_ACCESS_LOST, fresh));
+        }
+        assert!(duplicate_again_on(DXGI_ERROR_INVALID_CALL, false));
+        assert!(
+            !duplicate_again_on(DXGI_ERROR_INVALID_CALL, true),
+            "a new duplication holds no frame: INVALID_CALL there is a real fault"
+        );
+        assert!(!duplicate_again_on(E_ACCESSDENIED, false));
     }
 }

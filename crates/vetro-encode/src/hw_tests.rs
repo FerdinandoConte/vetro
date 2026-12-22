@@ -48,7 +48,7 @@ fn every_backend_option_is_known_to_the_pinned_ffmpeg() {
                     lib.set(obj, k, &v)
                         .unwrap_or_else(|e| panic!("{name} ({p:?}): {e}"));
                 }
-                for (k, v) in b.rate_options(50_000, 120_000) {
+                for (k, v) in b.rate_options(50_000, 120_000, 2960 * 1848) {
                     lib.set_int(obj, k, v).unwrap();
                 }
                 (lib.avcodec_free_context)(&mut ctx);
@@ -182,6 +182,10 @@ fn qsv_encodes_a_gpu_texture_without_readback() {
         if seq == 25 {
             enc.set_bitrate(2_000).unwrap();
         }
+        // What a failed frame does (#130): a fresh encoder, which restarts with an IDR.
+        if seq == 10 {
+            enc.reset().unwrap();
+        }
         let force = seq == 20;
         let key = enc
             .encode(
@@ -196,7 +200,7 @@ fn qsv_encodes_a_gpu_texture_without_readback() {
         if swap {
             swapped_at = Some(seq);
         }
-        assert_eq!(key, seq == 0 || force || swap, "frame {seq}");
+        assert_eq!(key, seq == 0 || seq == 10 || force || swap, "frame {seq}");
         let types = nal_types(&au);
         if key {
             // VPS, SPS, PPS and an IDR slice: a decoder can start here.
@@ -231,28 +235,14 @@ fn qsv_encodes_a_gpu_texture_without_readback() {
     }
 }
 
-/// Desktop Duplication of this PC's first monitor, converted on the GPU into the encoder's
-/// surface and encoded: a keyframe that decodes, then a keyframe of the same picture again
-/// without a new capture (what a still screen does). The picture stays in this process.
-#[test]
-fn dda_feeds_the_encoder_on_the_gpu() {
-    use crate::dda::Dda;
-    use crate::{Capture, Pointer, Tick};
+/// This PC's first monitor on `dev`'s adapter: its DXGI name and mode in physical pixels.
+fn first_monitor(dev: &Device) -> Option<(String, u32, u32)> {
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
     use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
     use windows::core::PCWSTR;
 
-    let Some(lib) = lib() else { return };
-    let Ok(dev) = Device::open(None) else {
-        eprintln!("skipped: no hardware adapter");
-        return;
-    };
-    if Backend::for_vendor(dev.vendor_id) != Backend::Qsv {
-        eprintln!("skipped: {} is not an Intel GPU", dev.adapter);
-        return;
-    }
     // SAFETY: plain DXGI enumeration of the device's adapter.
-    let (name, w, h) = unsafe {
+    unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1().unwrap();
         let adapter = (0..)
             .map_while(|i| factory.EnumAdapters1(i).ok())
@@ -260,7 +250,7 @@ fn dda_feeds_the_encoder_on_the_gpu() {
             .unwrap();
         let Ok(out) = adapter.EnumOutputs(0) else {
             eprintln!("skipped: no monitor on {}", dev.adapter);
-            return;
+            return None;
         };
         let d = out.GetDesc().unwrap();
         // The mode in physical pixels: desktop coordinates are scaled for this DPI-unaware test.
@@ -278,7 +268,54 @@ fn dda_feeds_the_encoder_on_the_gpu() {
         );
         let name = String::from_utf16_lossy(&d.DeviceName);
         let name = name.trim_end_matches('\0').to_owned();
-        (name, mode.dmPelsWidth, mode.dmPelsHeight)
+        Some((name, mode.dmPelsWidth, mode.dmPelsHeight))
+    }
+}
+
+/// DXGI gives one duplication per output and process: the DDA tests take turns.
+static DDA: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Waits up to 5 s for a picture. A new duplication starts with the whole desktop as one.
+fn wait_frame(cap: &mut crate::dda::Dda, name: &str) -> bool {
+    use crate::{Capture, Pointer, Tick};
+    let mut pointer = Pointer::default();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match cap.next(Duration::from_millis(20), &mut pointer).unwrap() {
+            Tick::Frame => return true,
+            // A secure desktop, or a display Windows turned off when idle, composes nothing;
+            // `vetro-engine/tests/capture.rs` moves the mouse and is the strict check.
+            _ if Instant::now() >= deadline => {
+                eprintln!("skipped: no picture from {name} in 5 s (display off or secure desktop)");
+                return false;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Desktop Duplication of this PC's first monitor, converted on the GPU into the encoder's
+/// surface and encoded: a keyframe that decodes, then a keyframe of the same picture again
+/// without a new capture (what a still screen does). The picture stays in this process.
+#[test]
+fn dda_feeds_the_encoder_on_the_gpu() {
+    let _turn = DDA
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    use crate::Capture;
+    use crate::dda::Dda;
+
+    let Some(lib) = lib() else { return };
+    let Ok(dev) = Device::open(None) else {
+        eprintln!("skipped: no hardware adapter");
+        return;
+    };
+    if Backend::for_vendor(dev.vendor_id) != Backend::Qsv {
+        eprintln!("skipped: {} is not an Intel GPU", dev.adapter);
+        return;
+    }
+    let Some((name, w, h)) = first_monitor(&dev) else {
+        return;
     };
     eprintln!("capturing {name} at {w}x{h}");
     let mut cap = Dda::open(&dev, &name, w, h).unwrap();
@@ -290,20 +327,8 @@ fn dda_feeds_the_encoder_on_the_gpu() {
         bitrate_kbps: 20_000,
     };
     let mut enc = FfmpegEncoder::open(&dev, &settings).unwrap();
-    let mut pointer = Pointer::default();
-    // A new duplication starts with the whole desktop as one picture.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        match cap.next(Duration::from_millis(20), &mut pointer).unwrap() {
-            Tick::Frame => break,
-            // A secure desktop, or a display Windows turned off when idle, composes nothing;
-            // `vetro-engine/tests/capture.rs` moves the mouse and is the strict check.
-            _ if Instant::now() >= deadline => {
-                eprintln!("skipped: no picture from {name} in 5 s (display off or secure desktop)");
-                return;
-            }
-            _ => {}
-        }
+    if !wait_frame(&mut cap, &name) {
+        return;
     }
     let mut dec = Decoder::hevc(lib);
     let mut au = Vec::new();
@@ -314,5 +339,304 @@ fn dda_feeds_the_encoder_on_the_gpu() {
         assert!(key && !au.is_empty());
         let row = dec.decode(&mut au, h as usize / 2);
         assert_eq!(row.map(|r| r.len()), Some(w as usize));
+    }
+}
+
+/// #130: a frame DXGI still counts as held (a `ReleaseFrame` lost as access went) makes
+/// `AcquireNextFrame` fail with INVALID_CALL. Capture takes a new duplication and goes on
+/// instead of ending the session.
+#[test]
+fn a_frame_dxgi_still_holds_gets_a_new_duplication() {
+    let _turn = DDA
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    use crate::dda::Dda;
+    use crate::{Capture, Pointer};
+
+    let Ok(dev) = Device::open(None) else {
+        eprintln!("skipped: no hardware adapter");
+        return;
+    };
+    let Some((name, w, h)) = first_monitor(&dev) else {
+        return;
+    };
+    let mut cap = Dda::open(&dev, &name, w, h).unwrap();
+    if !wait_frame(&mut cap, &name) {
+        return;
+    }
+    cap.forget_frame();
+    let tick = cap.next(Duration::from_millis(20), &mut Pointer::default());
+    assert!(tick.is_ok(), "{tick:?}");
+    assert!(
+        wait_frame(&mut cap, &name),
+        "the new duplication gives pictures"
+    );
+}
+
+/// #130: incompressible pictures at the tablet's mode and a low bitrate, keyframes and P-frames,
+/// all encode. With a VBV of one frame (6.5 KB here) every one came back empty ("Invalid
+/// FrameType:0"), and the next encode hung inside FFmpeg.
+#[test]
+fn qsv_encodes_noise_at_the_tablet_mode() {
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_BIND_SHADER_RESOURCE, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC,
+        D3D11_USAGE_IMMUTABLE,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
+
+    if lib().is_none() {
+        return;
+    }
+    let Ok(dev) = Device::open(None) else {
+        eprintln!("skipped: no hardware adapter");
+        return;
+    };
+    if Backend::for_vendor(dev.vendor_id) != Backend::Qsv {
+        eprintln!("skipped: {} is not an Intel GPU", dev.adapter);
+        return;
+    }
+    let (w, h, kbps) = (2960u32, 1848u32, 5_000);
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let noise: Vec<_> = (0..4)
+        .map(|_| {
+            // xorshift64: random bytes, which nothing compresses.
+            let data: Vec<u8> = (0..w as usize * h as usize * 3 / 2)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    seed as u8
+                })
+                .collect();
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_IMMUTABLE,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let init = D3D11_SUBRESOURCE_DATA {
+                pSysMem: data.as_ptr().cast(),
+                SysMemPitch: w,
+                SysMemSlicePitch: 0,
+            };
+            let mut tex = None;
+            // SAFETY: `init` points at w×h×1.5 bytes that outlive the call.
+            unsafe {
+                dev.device
+                    .CreateTexture2D(&desc, Some(&init), Some(&mut tex))
+            }
+            .unwrap();
+            tex.unwrap()
+        })
+        .collect();
+    let settings = Settings {
+        profile: Profile::HevcMain,
+        width: w,
+        height: h,
+        refresh_mhz: 120_000,
+        bitrate_kbps: kbps,
+    };
+    let mut enc = FfmpegEncoder::open(&dev, &settings).unwrap();
+    let mut au = Vec::new();
+    let mut failed = Vec::new();
+    for seq in 0..16u32 {
+        let src = &noise[seq as usize % 4];
+        let r = enc.encode(
+            &mut |s| {
+                // SAFETY: both NV12, the same size, on `dev`.
+                unsafe {
+                    dev.context
+                        .CopySubresourceRegion(&s.texture, s.index, 0, 0, 0, src, 0, None)
+                }
+            },
+            seq % 8 == 0,
+            &mut au,
+        );
+        match r {
+            Ok(key) => eprintln!("frame {seq}: {} bytes, keyframe {key}", au.len()),
+            Err(e) => {
+                eprintln!("frame {seq}: {e}");
+                failed.push(seq);
+                // What the source does; without it the next encode hangs.
+                enc.reset().unwrap();
+            }
+        }
+    }
+    assert!(failed.is_empty(), "failed frames {failed:?}");
+}
+
+/// #130 measurement (run by hand: `--ignored --nocapture`): desktop-like content at the tablet's
+/// mode with QSV's VBV floor. A still desktop with text-like windows, then one window moving
+/// 8 px per frame, a keyframe in the middle, then still again; at a cut and a normal bitrate.
+/// Prints each frame's size and encode time against the one-frame budget.
+#[test]
+#[ignore = "measurement on this PC's GPU; prints frame sizes and encode times"]
+fn measure_desktop_like_frames_with_the_vbv_floor() {
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_BIND_SHADER_RESOURCE, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC,
+        D3D11_USAGE_IMMUTABLE,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
+
+    if lib().is_none() {
+        return;
+    }
+    let Ok(dev) = Device::open(None) else { return };
+    if Backend::for_vendor(dev.vendor_id) != Backend::Qsv {
+        return;
+    }
+    let (w, h) = (2960usize, 1848usize);
+    let mut seed = 0x2545_F491_4F6C_DD1Du64;
+    let mut rnd = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    // A white window with lines of "text": dark glyph-sized blocks, as text is to a codec.
+    let window = |luma: &mut [u8],
+                  x0: usize,
+                  y0: usize,
+                  ww: usize,
+                  wh: usize,
+                  rnd: &mut dyn FnMut() -> u64| {
+        for y in y0..(y0 + wh).min(h) {
+            let row = &mut luma[y * w..(y + 1) * w];
+            let title = y - y0 < 40;
+            row[x0..(x0 + ww).min(w)].fill(if title { 90 } else { 235 });
+            let line = (y - y0) % 28;
+            if !title && (6..20).contains(&line) {
+                let mut x = x0 + 20;
+                while x + 12 < (x0 + ww).min(w) {
+                    let r = rnd();
+                    if !r.is_multiple_of(7) {
+                        for px in &mut row[x..x + 9] {
+                            *px = if (r >> 8).is_multiple_of(3) { 40 } else { 70 };
+                        }
+                    }
+                    x += 12;
+                }
+            }
+        }
+    };
+    let mut base = vec![0u8; w * h * 3 / 2];
+    let (luma, chroma) = base.split_at_mut(w * h);
+    for (y, row) in luma.chunks_exact_mut(w).enumerate() {
+        row.fill(60 + (y * 60 / h) as u8);
+    }
+    chroma.fill(128);
+    window(luma, 100, 120, 1300, 1500, &mut rnd);
+    window(luma, 1500, 300, 1350, 1300, &mut rnd);
+    // The moving window's pixels, drawn once and pasted at each position.
+    let mut moving = vec![0u8; w * h];
+    window(&mut moving, 0, 0, 1100, 900, &mut rnd);
+    let texture = |data: &[u8]| {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w as u32,
+            Height: h as u32,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_NV12,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_IMMUTABLE,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let init = D3D11_SUBRESOURCE_DATA {
+            pSysMem: data.as_ptr().cast(),
+            SysMemPitch: w as u32,
+            SysMemSlicePitch: 0,
+        };
+        let mut tex = None;
+        // SAFETY: `init` points at w×h×1.5 bytes that outlive the call.
+        unsafe {
+            dev.device
+                .CreateTexture2D(&desc, Some(&init), Some(&mut tex))
+        }
+        .unwrap();
+        tex.unwrap()
+    };
+    const MOVES: usize = 24;
+    let pictures: Vec<_> = (0..MOVES)
+        .map(|i| {
+            let mut f = base.clone();
+            let (x0, y0) = (600 + 8 * i, 500 + 4 * i);
+            for y in 0..900 {
+                f[(y0 + y) * w + x0..(y0 + y) * w + x0 + 1100]
+                    .copy_from_slice(&moving[y * w..y * w + 1100]);
+            }
+            texture(&f)
+        })
+        .collect();
+    for kbps in [5_000u32, 20_000] {
+        let budget = kbps as usize * 1000 * 5 / 4 / 8 / 120;
+        let settings = Settings {
+            profile: Profile::HevcMain,
+            width: w as u32,
+            height: h as u32,
+            refresh_mhz: 120_000,
+            bitrate_kbps: kbps,
+        };
+        let mut enc = FfmpegEncoder::open(&dev, &settings).unwrap();
+        let mut au = Vec::new();
+        let (mut key_max, mut p_max, mut t_max) = (0, 0, Duration::ZERO);
+        eprintln!("--- {kbps} kbit/s, one frame at the peak rate = {budget} B");
+        // Still (first picture), moving, still again.
+        let script: Vec<usize> = std::iter::repeat_n(0, 4)
+            .chain(0..MOVES)
+            .chain(std::iter::repeat_n(MOVES - 1, 8))
+            .collect();
+        for (seq, &pic) in script.iter().enumerate() {
+            let force = seq == 16;
+            let t = Instant::now();
+            let key = enc
+                .encode(
+                    &mut |s| {
+                        // SAFETY: both NV12, the same size, on `dev`.
+                        unsafe {
+                            dev.context.CopySubresourceRegion(
+                                &s.texture,
+                                s.index,
+                                0,
+                                0,
+                                0,
+                                &pictures[pic],
+                                0,
+                                None,
+                            )
+                        }
+                    },
+                    force,
+                    &mut au,
+                )
+                .unwrap_or_else(|e| panic!("frame {seq}: {e}"));
+            let dt = t.elapsed();
+            t_max = t_max.max(dt);
+            if key {
+                key_max = key_max.max(au.len());
+            } else {
+                p_max = p_max.max(au.len());
+            }
+            eprintln!(
+                "frame {seq:2} picture {pic:2} key {key:5} {:7} B ({:5.1} × budget) {:5.2} ms",
+                au.len(),
+                au.len() as f64 / budget as f64,
+                dt.as_secs_f64() * 1000.0
+            );
+        }
+        eprintln!("max keyframe {key_max} B, max P-frame {p_max} B, max encode {t_max:?}");
     }
 }

@@ -16,6 +16,7 @@
 //! 8 ms. Every result is compared with the original frame. The prototypes use `unsafe` SIMD, so
 //! they live here and not in the library, which forbids it.
 #![allow(clippy::disallowed_types)] // the benchmark needs a clock; the library never does.
+#![allow(clippy::incompatible_msrv)] // GFNI intrinsics need Rust 1.89: this example only.
 
 #[cfg(not(target_arch = "x86_64"))]
 fn main() {
@@ -200,7 +201,7 @@ mod gf8 {
                         );
                     }
                 }
-                if len % 32 != 0 {
+                if !len.is_multiple_of(32) {
                     // The last vector overlaps the one before it; only its new bytes are added.
                     let mut last = [0u8; 32];
                     unsafe { _mm256_storeu_si256(last.as_mut_ptr().cast(), sum(len - 32)) };
@@ -641,7 +642,7 @@ mod gf16 {
 
         pub fn encode(&mut self, all: &mut [u8], d: usize, p: usize, s: usize) {
             let m = p.next_power_of_two();
-            assert!(d.next_power_of_two() > m && d <= Self::MAX_DATA && s % 64 != 0);
+            assert!(d.next_power_of_two() > m && d <= Self::MAX_DATA && !s.is_multiple_of(64));
             if self.m != m {
                 self.prepare(m);
             }
@@ -717,14 +718,14 @@ mod bench {
             None => enc.insert(ReedSolomonEncoder::new(d, p, SHARD).unwrap()),
         };
         let (data, parity) = all.split_at_mut(d * SHARD);
-        for s in data.chunks_exact(SHARD) {
+        for s in data.as_chunks::<SHARD>().0 {
             e.add_original_shard(s).unwrap();
         }
         for (r, out) in e
             .encode()
             .unwrap()
             .recovery_iter()
-            .zip(parity.chunks_exact_mut(SHARD))
+            .zip(parity.as_chunks_mut::<SHARD>().0)
         {
             out.copy_from_slice(r);
         }
@@ -745,7 +746,9 @@ mod bench {
             None => dec.insert(ReedSolomonDecoder::new(d, p, SHARD).unwrap()),
         };
         for (i, s) in all
-            .chunks_exact(SHARD)
+            .as_chunks::<SHARD>()
+            .0
+            .iter()
             .enumerate()
             .filter(|(i, _)| have[*i])
         {
@@ -853,8 +856,12 @@ mod bench {
                         Box::new(|a, d, _| {
                             let (data, parity) = a.split_at_mut(d * SHARD);
                             ours.encode(
-                                data.chunks_exact(SHARD),
-                                parity.chunks_exact_mut(SHARD),
+                                data.as_chunks::<SHARD>().0.iter().map(|s| &s[..]),
+                                parity
+                                    .as_chunks_mut::<SHARD>()
+                                    .0
+                                    .iter_mut()
+                                    .map(|s| &mut s[..]),
                                 SHARD,
                             )
                             .unwrap();
@@ -954,8 +961,12 @@ mod bench {
                         let mut t: Vec<f64> = (0..frames)
                             .map(|_| {
                                 all.copy_from_slice(good);
-                                for (s, _) in
-                                    all.chunks_exact_mut(SHARD).zip(&have).filter(|(_, h)| !**h)
+                                for (s, _) in all
+                                    .as_chunks_mut::<SHARD>()
+                                    .0
+                                    .iter_mut()
+                                    .zip(&have)
+                                    .filter(|(_, h)| !**h)
                                 {
                                     s.fill(0xEE);
                                 }

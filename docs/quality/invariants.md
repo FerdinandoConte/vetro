@@ -109,7 +109,7 @@ Note on IPC-1: the RID is parsed with `u32::parse`, which also takes `+8192` or 
 
 ## Kani
 
-The `proofs` modules (`#[cfg(kani)]`, ignored by normal builds) are model-checked by [`.github/workflows/kani.yml`](../../.github/workflows/kani.yml) on a Linux runner with a pinned Kani 0.68.0, on every PR that changes `vetro-protocol` or `vetro-input`. Kani has no native Windows support, so there is nothing to install or run on a Windows PC. Green run: GREENRUN. Kani found no counterexample.
+The `proofs` modules (`#[cfg(kani)]`, ignored by normal builds) are model-checked by [`.github/workflows/kani.yml`](../../.github/workflows/kani.yml) on a Linux runner with a pinned Kani 0.68.0, on every PR that changes `vetro-protocol` or `vetro-input`. Kani has no native Windows support, so there is nothing to install or run on a Windows PC. Green run: [50941741684](../../../../actions/runs/50941741684) (2026-12-22, commit `aee4fe6`): all 10 harnesses successful, none with a counterexample.
 
 A harness covers every value of its inputs, with these bounds and assumptions:
 

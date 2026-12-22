@@ -103,13 +103,50 @@ const CONTROL_QUEUE: usize = 16;
 /// Telemetry messages waiting for the stream (one per frame); dropped when full.
 const TELEMETRY_QUEUE: usize = 64;
 
-/// Back-off for reconnecting after [`Error::HostError`] (close code 4: the host's encoder kept
+/// Why a session is tried again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cause {
+    /// Close code 4: a bounded number of attempts.
+    HostError,
+    /// The network went away, or the engine died, which looks the same from here (#128):
+    /// attempts until it is back.
+    NetworkLost,
+}
+
+/// Whether a session that ended with `e` is tried again. `configured`: it got its `Configure`;
+/// `before`: the cause of the retry it was, `None` for the first session.
+fn retry(e: &Error, configured: bool, before: Option<Cause>) -> Option<Cause> {
+    match e {
+        Error::HostError => Some(Cause::HostError),
+        // A first connection that never worked is not a lost network: the address may be wrong.
+        Error::Transport(e)
+            if e.is_lost() && (configured || before == Some(Cause::NetworkLost)) =>
+        {
+            Some(Cause::NetworkLost)
+        }
+        // The host is still failing: the engine restarts, or an older one closes with code 1
+        // when its encoder does not open. A rejected handshake (the device was unpaired, or the
+        // pin no longer matches) will not heal by retrying.
+        Error::Transport(e)
+            if !configured
+                && before == Some(Cause::HostError)
+                && !matches!(e, vetro_transport::Error::Handshake(_)) =>
+        {
+            Some(Cause::HostError)
+        }
+        _ => None,
+    }
+}
+
+/// Back-off for reconnecting. After [`Error::HostError`] (close code 4: the host's encoder kept
 /// failing, and a new session opens a new one): waits of 0.5, 1, 2, 4 and 8 s, then it gives
 /// up. A session that streamed for [`Reconnect::STABLE`] starts the count again, so a rare
 /// failure in a long session is retried while an encoder that fails at once is not, forever.
+/// After a lost network: waits of 0.5, 1, 2, 2, ... s, without an end.
 #[derive(Debug, Default)]
 pub struct Reconnect {
     failures: u32,
+    losses: u32,
 }
 
 impl Reconnect {
@@ -130,15 +167,26 @@ impl Reconnect {
         self.failures += 1;
         Some(wait)
     }
+
+    /// The network was lost, in a session that was `configured` or in one more attempt to get
+    /// it back: the wait before the next connection.
+    pub fn after_network_loss(&mut self, configured: bool) -> Duration {
+        if configured {
+            self.losses = 0;
+        }
+        let wait = Self::FIRST_WAIT * (1 << self.losses);
+        self.losses = (self.losses + 1).min(2);
+        wait
+    }
 }
 
-/// [`run`], reconnecting after [`Error::HostError`] as [`Reconnect`] allows; `stop` is honoured
-/// while waiting too. Once retrying, an attempt that ends before `Configure` with a connection
-/// error (the engine restarting, or an older engine closing with code 1 when its encoder does
-/// not open) counts as one more failure, like a host error; a rejected TLS handshake (unpaired)
-/// does not, and ends it with that error. [`Error::HostSetup`] (code 5) ends it at once, also
-/// during the retries: the PC needs fixing first. Gives [`Error::HostError`] once it
-/// gives up. While waiting and until the next `Configure`, `stats` reads as reconnecting.
+/// [`run`], reconnecting after [`Error::HostError`] and after a lost network as [`Reconnect`]
+/// allows; `stop` is honoured while waiting too. Once retrying a host error, an attempt that
+/// ends before `Configure` with a connection error counts as one more failure; a rejected TLS
+/// handshake (unpaired) does not, and ends it with that error. [`Error::HostSetup`] (code 5)
+/// ends it at once, also during the retries: the PC needs fixing first. Gives
+/// [`Error::HostError`] once it gives up; a lost network is retried until it is back. While
+/// waiting and until the next `Configure`, `stats` reads as reconnecting.
 pub async fn run_reconnecting<D: Decoder>(
     client: &Client,
     cfg: &Config,
@@ -149,30 +197,26 @@ pub async fn run_reconnecting<D: Decoder>(
     tokio::pin!(stop);
     let mut policy = Reconnect::default();
     let mut cfg = cfg.clone();
-    let mut retrying = false;
+    let mut cause = None;
     loop {
         let mut configured = None;
         let r = run_session(client, &cfg, decoder, stats, &mut stop, &mut configured).await;
-        let retry = match &r {
-            Err(Error::HostError) => true,
-            // A rejected handshake (the device was unpaired, or the pin no longer matches)
-            // will not heal by retrying, and is not a host error: it ends at once.
-            Err(Error::Transport(e)) => {
-                retrying
-                    && configured.is_none()
-                    && !matches!(e, vetro_transport::Error::Handshake(_))
+        cause = match &r {
+            Err(e) => retry(e, configured.is_some(), cause),
+            Ok(_) => None,
+        };
+        let wait = match cause {
+            None => return r,
+            Some(Cause::NetworkLost) => policy.after_network_loss(configured.is_some()),
+            Some(Cause::HostError) => {
+                let streamed = configured.map_or(Duration::ZERO, |t: Instant| t.elapsed());
+                match policy.after_host_error(streamed) {
+                    Some(wait) => wait,
+                    None => return Err(Error::HostError),
+                }
             }
-            _ => false,
         };
-        if !retry {
-            return r;
-        }
-        retrying = true;
-        let streamed = configured.map_or(Duration::ZERO, |t: Instant| t.elapsed());
-        let Some(wait) = policy.after_host_error(streamed) else {
-            return Err(Error::HostError);
-        };
-        stats.set_reconnecting();
+        stats.set_reconnecting(cause == Some(Cause::NetworkLost));
         // The host redeemed the token when the first session was set up: retries are the
         // reconnects of a paired device.
         cfg.pair_token = None;
@@ -180,6 +224,8 @@ pub async fn run_reconnecting<D: Decoder>(
             () = tokio::time::sleep(wait) => {}
             () = &mut stop => return Ok(End::Stopped),
         }
+        // Best effort: without a new socket the old one may still work, or the next try does.
+        let _ = client.reopen();
     }
 }
 
@@ -300,7 +346,7 @@ async fn run_session<D: Decoder>(
                         expire_tick = tokio::time::interval(Duration::from_micros(v.reassembler.expire_period_us()));
                         expire_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
                         if let Some(id) = early.take() {
-                            v.keys.want(id, false);
+                            v.keys.want(id);
                         }
                         v.keys.flush(clock.now_us(), rtt_us(), &request);
                         video = Some(v);
@@ -347,15 +393,13 @@ async fn run_session<D: Decoder>(
                                             times.queued(info.frame_id, received_us, decode_in_us, frame.fec_recovered);
                                         } else {
                                             stats.decoder_drop();
-                                            v.keys.want(info.frame_id, false);
+                                            v.keys.want(info.frame_id);
                                         }
                                     }
                                     Ok(PushOutcome::Pending | PushOutcome::Ignored) => {}
                                     Err(_) => stats.bad_datagram(),
                                 }
-                                // A restart is only detected on a push; it must be seen before
-                                // the keyframe check of a frame that completed in that push.
-                                v.keys.observe(&v.reassembler, Some(header.frame_id), stats);
+                                v.keys.observe(&v.reassembler, stats);
                                 if let Some(info) = completed {
                                     v.keys.completed(&info);
                                 }
@@ -376,7 +420,7 @@ async fn run_session<D: Decoder>(
                     if let Some(v) = &mut video {
                         let now_us = clock.now_us();
                         v.reassembler.expire(now_us);
-                        v.keys.observe(&v.reassembler, None, stats);
+                        v.keys.observe(&v.reassembler, stats);
                         v.keys.flush(now_us, rtt_us(), &request);
                     }
                 }
@@ -507,7 +551,7 @@ impl Video {
         Self {
             keys: Keys::new(cfg.frame_timeout_us.max(1)),
             reassembler: Reassembler::new(cfg),
-            meter: LinkMeter::new(now_us),
+            meter: LinkMeter::new(now_us, cfg.frame_timeout_us),
         }
     }
 }
@@ -515,10 +559,8 @@ impl Video {
 /// When to ask the host for a keyframe.
 ///
 /// A request is wanted when the reassembler lost a frame (id = `last_lost_frame()`), when the
-/// host's numbering restarted (id = first new frame − 1, since `last_lost_frame()` is `None`
-/// then; never rate-limited), when the decoder dropped a frame (its id), and when the first
-/// complete frame after `Configure` or a restart is not a keyframe (its id − 1: the keyframe
-/// before it never arrived).
+/// decoder dropped a frame (its id), and when the first complete frame after `Configure` is not a
+/// keyframe (its id − 1: the keyframe before it never arrived).
 ///
 /// Requests are suppressed for one RTT (at least one frame interval) after the previous one: a
 /// frame lost in that time left the host before the request arrived, so the keyframe that
@@ -527,18 +569,11 @@ impl Video {
 struct Keys {
     interval_us: u64,
     seen_lost: u64,
-    seen_restarts: u64,
-    /// No complete frame yet since `Configure` or the last restart.
+    /// No complete frame yet since `Configure`.
     need_key: bool,
-    want: Option<Want>,
+    /// Frame id to request; the newest wins.
+    want: Option<u32>,
     last_sent_us: Option<u64>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Want {
-    id: u32,
-    /// Ignores the rate limit (numbering restart).
-    force: bool,
 }
 
 impl Keys {
@@ -546,59 +581,48 @@ impl Keys {
         Self {
             interval_us,
             seen_lost: 0,
-            seen_restarts: 0,
             need_key: true,
             want: None,
             last_sent_us: None,
         }
     }
 
-    /// Wants a request for `id`; the newest id wins, `force` sticks.
-    fn want(&mut self, id: u32, force: bool) {
-        let force = force || self.want.is_some_and(|w| w.force);
-        self.want = Some(Want { id, force });
+    fn want(&mut self, id: u32) {
+        self.want = Some(id);
     }
 
-    /// Turns the reassembler's loss and restart counters into a wanted request. `trigger` is
-    /// the frame id just pushed, if any.
-    fn observe(&mut self, r: &Reassembler, trigger: Option<u32>, stats: &Stats) {
-        let (lost, restarts) = (r.lost_frames(), r.stream_restarts());
-        if lost == self.seen_lost && restarts == self.seen_restarts {
+    /// Turns the reassembler's loss counter into a wanted request.
+    fn observe(&mut self, r: &Reassembler, stats: &Stats) {
+        let lost = r.lost_frames();
+        if lost == self.seen_lost {
             return;
         }
-        stats.set_lost(lost, restarts);
-        if restarts != self.seen_restarts {
-            if let Some(t) = trigger {
-                self.want(t.wrapping_sub(1), true);
-            }
-            self.need_key = true;
-        } else if let Some(id) = r.last_lost_frame() {
-            self.want(id, false);
+        stats.set_lost(lost);
+        if let Some(id) = r.last_lost_frame() {
+            self.want(id);
         }
         self.seen_lost = lost;
-        self.seen_restarts = restarts;
     }
 
     /// A frame completed: the first one of a stream must be a keyframe.
     fn completed(&mut self, info: &FrameInfo) {
         if std::mem::take(&mut self.need_key) && !info.flags.contains(FrameFlags::KEYFRAME) {
-            self.want(info.frame_id.wrapping_sub(1), false);
+            self.want(info.frame_id.wrapping_sub(1));
         }
     }
 
     /// Sends the wanted request if the rate limit allows; `request` returns whether it was
     /// queued.
     fn flush(&mut self, now_us: u64, rtt_us: u64, request: &impl Fn(u32) -> bool) {
-        let Some(w) = self.want else { return };
+        let Some(id) = self.want else { return };
         let window = rtt_us.max(self.interval_us);
-        let ready = w.force
-            || self
-                .last_sent_us
-                .is_none_or(|t| now_us.saturating_sub(t) >= window);
+        let ready = self
+            .last_sent_us
+            .is_none_or(|t| now_us.saturating_sub(t) >= window);
         if !ready {
             // A request went out within the window: its keyframe covers this one.
             self.want = None;
-        } else if request(w.id) {
+        } else if request(id) {
             self.last_sent_us = Some(now_us);
             self.want = None;
         }
@@ -661,16 +685,9 @@ mod tests {
     fn a_full_control_queue_keeps_the_request_and_does_not_start_the_window() {
         let log = RefCell::new(Vec::new());
         let mut k = Keys::new(1_000);
-        k.want(3, false);
+        k.want(3);
         k.flush(0, 0, &recorder(false, &log));
-        assert_eq!(
-            k.want,
-            Some(Want {
-                id: 3,
-                force: false
-            }),
-            "kept for a retry"
-        );
+        assert_eq!(k.want, Some(3), "kept for a retry");
         // Had the failed attempt started the window, this would be suppressed.
         k.flush(10, 0, &recorder(true, &log));
         assert_eq!(*log.borrow(), [3, 3]);
@@ -678,22 +695,20 @@ mod tests {
     }
 
     #[test]
-    fn requests_inside_the_window_are_suppressed_unless_forced() {
+    fn requests_inside_the_window_are_suppressed() {
         let log = RefCell::new(Vec::new());
         let mut k = Keys::new(1_000);
-        k.want(1, false);
+        k.want(1);
         k.flush(0, 0, &recorder(true, &log));
-        k.want(2, false);
+        k.want(2);
         k.flush(500, 0, &recorder(true, &log));
         assert_eq!(k.want, None, "covered by the pending keyframe");
-        k.want(3, false);
+        k.want(3);
         k.flush(900, 2_000, &recorder(true, &log));
         assert_eq!(k.want, None, "the window is at least one RTT");
-        k.want(4, true);
-        k.flush(950, 2_000, &recorder(true, &log));
-        k.want(5, false);
-        k.flush(2_950, 2_000, &recorder(true, &log));
-        assert_eq!(*log.borrow(), [1, 4, 5]);
+        k.want(4);
+        k.flush(2_000, 2_000, &recorder(true, &log));
+        assert_eq!(*log.borrow(), [1, 4]);
     }
 
     #[test]
@@ -705,27 +720,7 @@ mod tests {
 
         let mut k = Keys::new(1_000);
         k.completed(&info(7, false));
-        assert_eq!(
-            k.want,
-            Some(Want {
-                id: 6,
-                force: false
-            })
-        );
-    }
-
-    #[test]
-    fn a_wanted_restart_stays_forced_when_a_newer_loss_joins_it() {
-        let mut k = Keys::new(1_000);
-        k.want(9, true);
-        k.want(12, false);
-        assert_eq!(
-            k.want,
-            Some(Want {
-                id: 12,
-                force: true
-            })
-        );
+        assert_eq!(k.want, Some(6));
     }
 
     #[test]
@@ -760,6 +755,59 @@ mod tests {
             2,
             "positions are not bad datagrams"
         );
+    }
+
+    #[test]
+    fn only_a_host_error_or_a_lost_network_is_retried() {
+        use Cause::{HostError, NetworkLost};
+        use vetro_transport::Error as T;
+        let every = [None, Some(HostError), Some(NetworkLost)];
+        let lost = || Error::Transport(T::Timeout);
+        for before in every {
+            for configured in [false, true] {
+                assert_eq!(
+                    retry(&Error::HostError, configured, before),
+                    Some(HostError)
+                );
+                // Permanent, whatever came before.
+                for e in [
+                    Error::HostSetup,
+                    Error::NotPaired,
+                    Error::Protocol("test"),
+                    Error::Decoder(DecoderError {
+                        what: "test",
+                        code: -1,
+                    }),
+                ] {
+                    assert_eq!(retry(&e, configured, before), None, "{e:?}");
+                }
+            }
+            // An established session that loses the network always goes on.
+            assert_eq!(retry(&lost(), true, before), Some(NetworkLost));
+        }
+        // Before `Configure` it goes on for the reason it was already retrying; a first
+        // connection that never worked is not retried.
+        for before in every {
+            assert_eq!(retry(&lost(), false, before), before);
+        }
+        // An answer from the host (here: it broke the protocol) is not a lost network.
+        let answer = Error::Transport(T::Protocol("test"));
+        assert_eq!(retry(&answer, true, Some(NetworkLost)), None);
+        assert_eq!(retry(&answer, false, Some(NetworkLost)), None);
+        assert_eq!(retry(&answer, false, Some(HostError)), Some(HostError));
+    }
+
+    #[test]
+    fn a_lost_network_is_retried_without_end_and_never_in_a_busy_loop() {
+        let mut p = Reconnect::default();
+        let mut waits = |n: usize| -> Vec<u128> {
+            (0..n)
+                .map(|i| p.after_network_loss(i == 0).as_millis())
+                .collect()
+        };
+        assert_eq!(waits(6), [500, 1_000, 2_000, 2_000, 2_000, 2_000]);
+        // The network came back and was lost again: short waits first.
+        assert_eq!(waits(2), [500, 1_000]);
     }
 
     #[test]

@@ -72,7 +72,9 @@ Close any running `vetro-engine` (or the tray's engine) first: the run starts it
 47800 and the tray pipe.
 
 Unattended nightly runs are not possible yet: the engine remembers pairings since M1-12 part A,
-but the app does not reconnect to a paired PC without a tap, so every run needs the Pair tap.
+but the app connects to a paired PC only after a tap. It does reconnect by itself to an engine that
+was killed (#128), so the driver closes the app before each engine start: every run is a fresh
+session and needs the Pair tap.
 
 ## What it measures
 

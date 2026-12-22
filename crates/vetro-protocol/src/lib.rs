@@ -19,6 +19,7 @@
 pub mod datagram;
 pub mod discovery;
 mod error;
+pub mod fec;
 mod fragment;
 #[cfg(any(test, kani))]
 mod invariants;

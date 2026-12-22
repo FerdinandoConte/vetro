@@ -31,6 +31,9 @@ struct State {
     /// The desktop as Vetro found it, while it has not been put back yet. Without it the monitor
     /// is not ours to touch.
     before: Option<Snapshot>,
+    /// Where the owner's monitors were after Vetro's last change; elsewhere now means that the
+    /// owner moved them (ADR-0024). `None`: not known.
+    placed: Option<Vec<(u32, i32, i32)>>,
     /// The same for the next engine, if this one is killed ([`Marker`]).
     marker: Option<PathBuf>,
 }
@@ -48,6 +51,7 @@ impl Display {
             holder: 0,
             failure: None,
             before: None,
+            placed: None,
             marker,
         }));
         Self { state, grace }
@@ -122,6 +126,7 @@ impl Display {
 impl State {
     fn create(&mut self, mode: Mode) -> Result<Monitor, Error> {
         self.adopt()?;
+        self.keep_moves()?;
         let first = self.before.is_none();
         let before = match &self.before {
             Some(b) => b.clone(),
@@ -142,7 +147,8 @@ impl State {
     /// Puts the monitor back to how it was. `false`: that failed, try again later.
     fn remove(&mut self) -> bool {
         let from_marker = self.before.is_none();
-        let removed = self.adopt().and_then(|()| match &self.before {
+        let ready = self.adopt().and_then(|()| self.keep_moves());
+        let removed = ready.and_then(|()| match &self.before {
             Some(b) => self.vdd.remove(b),
             None => Ok(()),
         });
@@ -206,6 +212,7 @@ impl State {
                 before.places = marker.places;
             }
             self.before = Some(before);
+            self.note(&now);
         } else {
             log(format_args!(
                 "the screens changed since the last engine was killed: they stay as they are"
@@ -215,9 +222,42 @@ impl State {
         Ok(())
     }
 
+    /// What the owner moved since Vetro's last change stays where it is (ADR-0024).
+    fn keep_moves(&mut self) -> Result<(), Error> {
+        let Some(before) = &mut self.before else {
+            return Ok(());
+        };
+        let now = self.vdd.state()?;
+        if now.only || self.placed.as_ref() == Some(&now.places) {
+            return Ok(());
+        }
+        log(format_args!(
+            "a monitor was moved during the session: it stays where it is"
+        ));
+        // Not the exact earlier layout either: it would move the monitor back.
+        *before = Snapshot::new(before.preset, "");
+        // With the virtual monitor as the primary one these places mean nothing without it.
+        if now.places.iter().any(|&(_, x, y)| (x, y) == (0, 0)) {
+            before.places = now.places;
+        }
+        Ok(())
+    }
+
+    /// The only screen (lid closed) says nothing about the owner's monitors.
+    fn note(&mut self, now: &Snapshot) {
+        if !now.only {
+            self.placed = Some(now.places.clone());
+        }
+    }
+
     /// Notes the layout Vetro made.
-    fn record(&self) {
-        if let (Some(before), Ok(now)) = (&self.before, self.vdd.state())
+    fn record(&mut self) {
+        let Ok(now) = self.vdd.state() else {
+            self.placed = None;
+            return;
+        };
+        self.note(&now);
+        if let Some(before) = &self.before
             && let Err(e) = self.mark(before, Some(now.layout))
         {
             log(format_args!("{e}"));
@@ -226,6 +266,7 @@ impl State {
 
     fn release(&mut self) {
         self.before = None;
+        self.placed = None;
         self.unmark();
     }
 
@@ -317,8 +358,10 @@ mod tests {
         /// How many reads of the state fail.
         blind: Arc<Mutex<u32>>,
         blind_after_create: Arc<Mutex<bool>>,
-        /// Where the owner's monitors are.
+        /// Where the owner's monitors are, and where Windows puts them when it extends the
+        /// desktop (empty: they stay).
         places: Arc<Mutex<Vec<(u32, i32, i32)>>>,
+        extended: Arc<Mutex<Vec<(u32, i32, i32)>>>,
     }
 
     impl Default for Fake {
@@ -333,6 +376,7 @@ mod tests {
                 blind: Arc::default(),
                 blind_after_create: Arc::default(),
                 places: Arc::default(),
+                extended: Arc::default(),
             }
         }
     }
@@ -367,6 +411,10 @@ mod tests {
                 return Err(Error::DriverMissing);
             }
             self.calls.lock().unwrap().push(mode.to_string());
+            let extended = self.extended.lock().unwrap();
+            if self.now().0 != Preset::Extend && !extended.is_empty() {
+                self.places.lock().unwrap().clone_from(&extended);
+            }
             self.set(Preset::Extend, &mode.to_string());
             Ok(Monitor {
                 name: "fake".into(),
@@ -566,11 +614,12 @@ mod tests {
     fn after_a_kill_the_owners_monitors_go_back_to_where_they_were_before_vetro() {
         let found = vec![(1, 0, 0), (2, -1920, -900)];
         let (fake, d, marker) = marked("places");
-        *fake.places.lock().unwrap() = found.clone();
-        let _first = d.acquire(mode(120)).unwrap();
-        // Vetro's change moved the second one. Killed twice, with a session in between.
         let moved = vec![(1, 0, 0), (2, 1920, 0)];
-        fake.places.lock().unwrap().clone_from(&moved);
+        fake.places.lock().unwrap().clone_from(&found);
+        fake.extended.lock().unwrap().clone_from(&moved);
+        let _first = d.acquire(mode(120)).unwrap();
+        assert_eq!(*fake.places.lock().unwrap(), moved);
+        // Killed twice, with a session in between.
         let d = kill(&fake, d, &marker);
         let _second = d.acquire(mode(60)).unwrap();
         kill(&fake, d, &marker).recover();
@@ -587,6 +636,67 @@ mod tests {
         d.recover();
         assert!(fake.is_off());
         assert_eq!(*fake.places.lock().unwrap(), moved);
+    }
+
+    /// ADR-0024: also when the tablet reconnects before the kill, so that the engine notes the
+    /// layout with the owner's move in it.
+    #[test]
+    fn a_monitor_the_owner_moves_during_a_session_stays_there() {
+        let found = vec![(1, 0, 0), (2, -1920, -900)];
+        let chosen = vec![(1, 0, 0), (2, 0, -1080)];
+        for (preset, layout) in [
+            (Preset::PanelOnly, "off"),
+            (Preset::Duplicate, DUPLICATE),
+            (Preset::Extend, "the owner's"),
+        ] {
+            for killed in [false, true] {
+                let (fake, d, marker) = marked(&format!("moved-{preset:?}-{killed}"));
+                fake.set(preset, layout);
+                fake.places.lock().unwrap().clone_from(&found);
+                *fake.extended.lock().unwrap() = vec![(1, 0, 0), (2, 1920, 0)];
+                let _first = d.acquire(mode(120)).unwrap();
+                fake.set(Preset::Extend, "moved by hand");
+                fake.places.lock().unwrap().clone_from(&chosen);
+                if killed {
+                    let _second = d.acquire(mode(60)).unwrap();
+                    kill(&fake, d, &marker).recover();
+                } else {
+                    d.remove_now();
+                }
+                assert_eq!(*fake.places.lock().unwrap(), chosen, "{preset:?} {killed}");
+                assert_ne!(fake.now().1, "the owner's", "not the exact earlier layout");
+                assert_eq!(fake.now().0, preset);
+                assert!(!marker.exists());
+            }
+        }
+    }
+
+    #[test]
+    fn places_around_a_primary_virtual_monitor_are_not_kept() {
+        let (fake, d, marker) = marked("moved-primary");
+        *fake.places.lock().unwrap() = vec![(1, 0, 0)];
+        let _first = d.acquire(mode(120)).unwrap();
+        *fake.places.lock().unwrap() = vec![(1, -1920, 0)];
+        let _second = d.acquire(mode(60)).unwrap();
+        assert!(Marker::load(&marker).unwrap().unwrap().places.is_empty());
+        d.remove_now();
+    }
+
+    #[test]
+    fn a_closed_lid_is_not_a_move() {
+        let found = vec![(1, 0, 0), (2, -1920, -900)];
+        let (fake, d, _marker) = marked("moved-lid");
+        fake.places.lock().unwrap().clone_from(&found);
+        *fake.extended.lock().unwrap() = vec![(1, 0, 0), (2, 1920, 0)];
+        let _first = d.acquire(mode(120)).unwrap();
+        let on = fake.places.lock().unwrap().split_off(0);
+        fake.set(Preset::Extend, ONLY);
+        d.remove_now();
+        *fake.places.lock().unwrap() = on;
+        fake.set(Preset::Extend, "2960x1848@120");
+        d.remove_now();
+        assert!(fake.is_off());
+        assert_eq!(*fake.places.lock().unwrap(), found);
     }
 
     #[test]

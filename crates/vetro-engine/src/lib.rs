@@ -1329,6 +1329,41 @@ mod tests {
         );
     }
 
+    /// #173: the client's delay starts at the capture, so it holds the PC's own wait (an encoder
+    /// slowed by other programs). A rise the host sees between capture and send is not the
+    /// link's; the same reports with no such wait are.
+    #[tokio::test]
+    async fn a_delay_made_on_the_pc_does_not_cut_the_bitrate() {
+        let cfg = Config {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            ..Config::default()
+        };
+        let engine = Engine::bind(&cfg, &Identity::generate().unwrap()).unwrap();
+        let ((_host, _client, h), _c, _rx) = telemetry_pair().await;
+        // Capture times lie up to 80 ms back.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        for (step_us, cut) in [(20_000, false), (0, true)] {
+            let mut st = moving_bars_stream(engine.clock);
+            st.sent = Sent::new(0);
+            for i in 0..5 {
+                let mut f = st.pump.mailbox.take().await.unwrap();
+                f.meta.capture_us = engine.clock.now_us() - i * step_us;
+                // One interval at the cap, so the report is not app-limited.
+                f.data.resize(CAP as usize * 1_000 / 8 / 10, 0);
+                engine
+                    .send(&h, 0, &mut Fragmenter::new(), &mut st, f)
+                    .unwrap();
+                let rise = LinkFeedback {
+                    delay_gradient_us: if i == 0 { 0 } else { 10_000 },
+                    received_kbps: CAP,
+                    ..calm()
+                };
+                st.on_feedback(&rise, (i + 1) * u64::from(LINK_FEEDBACK_INTERVAL_US));
+            }
+            assert_eq!(st.rate.bitrate_kbps() < CAP, cut, "step {step_us} µs");
+        }
+    }
+
     fn calm() -> LinkFeedback {
         LinkFeedback {
             interval_us: 100_000,

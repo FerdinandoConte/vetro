@@ -317,6 +317,11 @@ mod tests {
         let d = rc.on_feedback(&fb(0, 150, MAX), 200_000, MAX);
         assert_eq!(d.bitrate_kbps, Some(42_500));
         assert_eq!(d.fec_percent, FEC_MAX);
+        assert_eq!(
+            rc.fec_percent(),
+            FEC_MAX,
+            "what the next frames are sent with"
+        );
     }
 
     #[test]

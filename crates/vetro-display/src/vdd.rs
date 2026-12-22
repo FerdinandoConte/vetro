@@ -721,35 +721,44 @@ fn attach(before: &Layout, device: &Device, mode: Mode) -> Result<(), Error> {
 }
 
 /// Takes the virtual monitor off the desktop; the others get the modes Windows remembers.
-fn take_off(active: &Layout) -> Result<(), Error> {
-    let requests = active.off_requests(is_vdd);
+fn take_off(
+    d: &mut impl Desktop,
+    active: &Layout,
+    is_vdd: impl Fn(&DISPLAYCONFIG_PATH_INFO) -> bool,
+) -> Result<(), Error> {
+    let requests = active.off_requests(&is_vdd);
     if requests[0].1.paths.is_empty() {
         return Err(Error::OnlyDisplay);
     }
-    // The refusals of the last attempt, so that a retry every 10 s does not log them again.
-    static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    let mut refused = Vec::new();
+    let mut failed = Vec::new();
     let mut result = Ok(());
+    let mut last = "";
     for (what, l, flags) in &requests {
-        result = set(Some((&l.paths, &l.modes)), *flags);
+        last = what;
+        result = d.request(l, *flags);
         match &result {
             Ok(()) => break,
-            Err(e) => refused.push(format!("removal refused ({what}): {e}")),
+            Err(e) => failed.push(format!("{what}: {e}")),
         }
     }
-    let mut logged = LOGGED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if *logged != refused {
-        for r in &refused {
-            eprintln!("vetro-display: {r}");
+    if result.is_ok() {
+        result = settle(|| Ok(d.active()?.find(&is_vdd).is_none().then_some(()))).and_then(|off| {
+            off.ok_or_else(|| Error::Os("Windows left the virtual monitor on".into()))
+        });
+        if let Err(e) = &result {
+            failed.push(format!("{last}: {e}"));
         }
-        *logged = refused;
     }
-    drop(logged);
-    result?;
-    settle(|| Ok((!Layout::active()?.has_vdd()).then_some(())))?
-        .ok_or_else(|| Error::Os("Windows left the virtual monitor on".into()))
+    let failed = failed.join("; ");
+    d.note(match &result {
+        Ok(()) if failed.is_empty() => None,
+        // Normal when Windows keeps no modes for these monitors on their own (#149).
+        Ok(()) => Some(format!(
+            "virtual monitor taken off by a fallback ({last}); refused before it: {failed}"
+        )),
+        Err(_) => Some(format!("removing the virtual monitor failed: {failed}")),
+    });
+    result
 }
 
 /// What [`put_back`] and `remove` do to the desktop, so that a test can refuse each step.
@@ -757,7 +766,10 @@ trait Desktop {
     fn active(&mut self) -> Result<Layout, Error>;
     fn apply(&mut self, l: &Layout) -> Result<(), Error>;
     fn preset(&mut self, p: Preset) -> Result<(), Error>;
-    fn take_off(&mut self, active: &Layout) -> Result<(), Error>;
+    /// One of [`Layout::off_requests`].
+    fn request(&mut self, l: &Layout, flags: SET_DISPLAY_CONFIG_FLAGS) -> Result<(), Error>;
+    /// What a removal has to say in the log; `None` when it went the first way.
+    fn note(&mut self, line: Option<String>);
     fn pause(&mut self);
 }
 
@@ -773,8 +785,21 @@ impl Desktop for Windows {
     fn preset(&mut self, p: Preset) -> Result<(), Error> {
         set(None, p.flag())
     }
-    fn take_off(&mut self, active: &Layout) -> Result<(), Error> {
-        take_off(active)
+    fn request(&mut self, l: &Layout, flags: SET_DISPLAY_CONFIG_FLAGS) -> Result<(), Error> {
+        set(Some((&l.paths, &l.modes)), flags)
+    }
+    fn note(&mut self, line: Option<String>) {
+        // The last removal's line, so that a retry every 10 s does not log it again.
+        static LOGGED: Mutex<Option<String>> = Mutex::new(None);
+        let mut logged = LOGGED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *logged != line {
+            if let Some(l) = &line {
+                eprintln!("vetro-display: {l}");
+            }
+            *logged = line;
+        }
     }
     fn pause(&mut self) {
         std::thread::sleep(Duration::from_secs(1));
@@ -850,7 +875,7 @@ fn remove_on(
     }
     let others = active.other_targets(&is_vdd);
     match (&before.exact, before.preset) {
-        (_, Preset::PanelOnly) => d.take_off(&active),
+        (_, Preset::PanelOnly) => take_off(d, &active, is_vdd),
         (Some(found), _) if found.other_targets(&is_vdd) == others => {
             if !put_back_on(d, found, is_vdd)? {
                 eprintln!("vetro-display: the earlier layout came back only in part");
@@ -871,7 +896,7 @@ fn remove_on(
             // Nobody sees the copy: off is the next best, better than a desktop nobody sees.
             let now = d.active()?;
             match now.find(&is_vdd) {
-                Some(_) => d.take_off(&now),
+                Some(_) => take_off(d, &now, is_vdd),
                 None => Ok(()),
             }
         }
@@ -896,7 +921,7 @@ fn to_kind(
     is_vdd: impl Fn(&DISPLAYCONFIG_PATH_INFO) -> bool,
 ) -> Result<(), Error> {
     match preset {
-        Preset::PanelOnly if now.find(is_vdd).is_some() => d.take_off(now),
+        Preset::PanelOnly if now.find(&is_vdd).is_some() => take_off(d, now, is_vdd),
         Preset::PanelOnly => Ok(()),
         p => d.preset(p),
     }
@@ -1203,6 +1228,11 @@ mod tests {
         refuse_apply: bool,
         refuse: Vec<Preset>,
         presets: Vec<Preset>,
+        /// How many removal requests are refused.
+        refuse_off: usize,
+        /// The flags of the removal requests.
+        requests: Vec<SET_DISPLAY_CONFIG_FLAGS>,
+        notes: Vec<Option<String>>,
     }
 
     fn fake(now: &Layout) -> Fake {
@@ -1213,6 +1243,9 @@ mod tests {
             refuse_apply: false,
             refuse: Vec::new(),
             presets: Vec::new(),
+            refuse_off: 0,
+            requests: Vec::new(),
+            notes: Vec::new(),
         }
     }
 
@@ -1245,11 +1278,75 @@ mod tests {
             };
             Ok(())
         }
-        fn take_off(&mut self, active: &Layout) -> Result<(), Error> {
-            self.now = active.keep(|p| !vdd(p));
+        fn request(&mut self, l: &Layout, flags: SET_DISPLAY_CONFIG_FLAGS) -> Result<(), Error> {
+            self.requests.push(flags);
+            if self.requests.len() <= self.refuse_off {
+                return Err(Error::Os("error 31".into()));
+            }
+            let asked = |p: &_| l.paths.iter().any(|q| target_key(q) == target_key(p));
+            self.now = self.now.keep(asked);
             Ok(())
         }
+        fn note(&mut self, line: Option<String>) {
+            self.notes.push(line);
+        }
         fn pause(&mut self) {}
+    }
+
+    const EXTERNAL: (u32, u32, i32, i32, u32, u32) = (2, 1, -1920, -900, 1920, 1080);
+
+    /// #149: two physical monitors, the engine killed, and Windows keeps no modes for the two on
+    /// their own.
+    #[test]
+    fn a_refused_removal_falls_back_and_the_log_says_that_it_worked() {
+        let supplied = SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES;
+        let kept = SDC_TOPOLOGY_SUPPLIED | SDC_ALLOW_PATH_ORDER_CHANGES;
+        let on = layout(&[PANEL, EXTERNAL, (VDD, 4, 1920, 0, 2960, 1848)]);
+        for before in [Preset::PanelOnly, Preset::Duplicate] {
+            for (refused, way) in [
+                (1, "without it, modes Windows picks"),
+                (2, "without it, the others' modes now"),
+            ] {
+                let mut d = fake(&on);
+                d.refuse_off = refused;
+                remove_on(&mut d, &Snapshot::new(before, ""), vdd).unwrap();
+                assert_eq!(monitors(&d.now), [PANEL, EXTERNAL]);
+                assert_eq!(d.requests, [kept, supplied, supplied][..=refused]);
+                let [Some(line)] = &d.notes[..] else {
+                    panic!("one line, not {:?}", d.notes);
+                };
+                assert!(
+                    line.starts_with(&format!("virtual monitor taken off by a fallback ({way})"))
+                        && line.matches("error 31").count() == refused,
+                    "{line}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_removal_refused_every_way_says_so_in_one_line() {
+        let on = layout(&[PANEL, EXTERNAL, (VDD, 4, 1920, 0, 2960, 1848)]);
+        let mut d = fake(&on);
+        d.refuse_off = 3;
+        assert!(remove_on(&mut d, &Snapshot::new(Preset::PanelOnly, ""), vdd).is_err());
+        assert!(d.now.same(&on), "nothing changed");
+        let [Some(line)] = &d.notes[..] else {
+            panic!("one line, not {:?}", d.notes);
+        };
+        assert!(
+            line.starts_with("removing the virtual monitor failed: ")
+                && line.matches("error 31").count() == 3,
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn a_removal_that_works_the_first_way_logs_nothing() {
+        let mut d = fake(&layout(&[PANEL, EXTERNAL, (VDD, 4, 1920, 0, 2960, 1848)]));
+        remove_on(&mut d, &Snapshot::new(Preset::PanelOnly, ""), vdd).unwrap();
+        assert_eq!(monitors(&d.now), [PANEL, EXTERNAL]);
+        assert_eq!((d.requests.len(), &d.notes[..]), (1, &[None][..]));
     }
 
     #[test]

@@ -14,8 +14,8 @@ use vetro_protocol::Fragmenter;
 use vetro_protocol::datagram::{FrameFlags, FrameInfo};
 use vetro_protocol::messages::{
     Bye, ByeReason, ClientFrameTimes, ClockSyncResponse, Configure, ControlMessage, Display,
-    InputMessage, LINK_FEEDBACK_INTERVAL_US, PairToken, PointerAction, PointerEvent, PointerTool,
-    Profile, TelemetryMessage,
+    HostFrameTimes, InputMessage, LINK_FEEDBACK_INTERVAL_US, PairToken, PointerAction,
+    PointerEvent, PointerTool, Profile, TelemetryMessage,
 };
 use vetro_transport::{
     Client, Error as TransportError, Fingerprint, Host, HostSession, Identity, MsgReceiver,
@@ -1303,4 +1303,47 @@ async fn cursor_and_secure_desktop_reach_the_overlay() {
     .await;
     run.stop.send(()).unwrap();
     within(run.task).await.unwrap().unwrap();
+}
+
+/// The HUD joins the host's frame times with the client's own, and gets the total from the video
+/// header alone (#168).
+#[tokio::test]
+async fn the_hud_shows_host_and_client_stages() {
+    let rig = Rig::new(true);
+    let mut run = start(&rig, None, vec![]);
+    let mut h = configured(&rig, &run).await;
+    // One fixed time, or a slow test machine would look like a HUD that was off.
+    let now_us = rig.clock.now_us();
+    let stage = |name: &str| {
+        let r = run.stats.hud.read(now_us, None);
+        r.stages.iter().find(|s| s.0 == name).unwrap().1
+    };
+    assert_eq!(stage("decode"), None);
+    send(&h, &mut Fragmenter::new(), 0, 0);
+    within(async {
+        while stage("decode").is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert_eq!(stage("encode"), None, "the host sent no times yet");
+    let times = HostFrameTimes {
+        frame_id: 0,
+        capture_us: 0,
+        encode_start_us: 1_500,
+        encode_end_us: 6_500,
+        send_us: 6_600,
+        encoded_bytes: 1,
+    };
+    let m = TelemetryMessage::HostFrame(times);
+    h.telemetry_tx.as_mut().unwrap().send(&m).await.unwrap();
+    within(async {
+        while stage("encode").is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert_eq!(stage("capture"), Some((1.5, 1.5)));
+    assert_eq!(stage("encode"), Some((5.0, 5.0)));
+    expect_frames(&mut run, [0]).await;
 }

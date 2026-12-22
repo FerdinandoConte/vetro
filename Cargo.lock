@@ -4271,6 +4271,7 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
+ "vetro-client",
  "vetro-encode",
  "vetro-engine",
  "vetro-protocol",

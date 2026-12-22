@@ -23,6 +23,7 @@
 pub mod config;
 pub mod discovery;
 mod display;
+pub mod host_times;
 pub mod input;
 pub mod ipc;
 mod marker;
@@ -37,6 +38,7 @@ pub mod telemetry;
 pub use config::{Config, TestPattern};
 
 use display::{Display, Lease};
+use host_times::HostTimes;
 use overlay::{Changes, Overlay};
 use pump::{EncodedFrame, Pump};
 use source::{Clock, MovingBars, VideoSource};
@@ -55,7 +57,7 @@ use vetro_encode::rate::RateController;
 use vetro_ipc::{Device, PairingStarted, Settings, Status};
 use vetro_protocol::datagram::CursorPosition;
 use vetro_protocol::messages::{
-    Capabilities, CaptureState, ClockSyncResponse, Configure, ControlMessage,
+    Capabilities, CaptureState, ClockSyncResponse, Configure, ControlMessage, HostFrameTimes,
     LINK_FEEDBACK_INTERVAL_US, PairToken, Profile, TelemetryMessage,
 };
 use vetro_protocol::{Fragmenter, warm_up_fec};
@@ -455,6 +457,7 @@ impl Engine {
         let mut client_telemetry = None;
         let mut stream: Option<Stream> = None;
         let mut fragmenter = Fragmenter::new();
+        let host_times = s.telemetry_tx.take().map(HostTimes::start);
 
         let (end, code, why) = loop {
             tokio::select! {
@@ -529,7 +532,7 @@ impl Engine {
                         break (End::Closed, close_code::PROTOCOL_ERROR, e.to_string());
                     }
                     if let Some(st) = &mut stream
-                        && let Err(e) = self.send(&s, session_no, &mut fragmenter, st, frame)
+                        && let Err(e) = self.send(&s, session_no, &mut fragmenter, st, frame, host_times.as_ref())
                     {
                         break (End::Closed, close_code::NORMAL, e.to_string());
                     }
@@ -551,6 +554,12 @@ impl Engine {
         // not on an async worker.
         let _ = tokio::task::spawn_blocking(move || drop((input, stream))).await;
         log(format_args!("session with {} ended: {why}", s.peer));
+        let missed = host_times.map_or(0, |t| t.dropped());
+        if missed > 0 {
+            log(format_args!(
+                "{missed} frame times not sent to the client's HUD"
+            ));
+        }
         end
     }
 
@@ -731,6 +740,7 @@ impl Engine {
         fragmenter: &mut Fragmenter,
         stream: &mut Stream,
         frame: EncodedFrame,
+        host_times: Option<&HostTimes>,
     ) -> Result<(), Error> {
         let (pump, fec_percent) = (&stream.pump, stream.rate.fec_percent());
         let res = s.send_frame(fragmenter, frame.info, &frame.data, fec_percent);
@@ -739,9 +749,19 @@ impl Engine {
             Ok(datagrams) => {
                 stream.sent.bytes += frame.data.len() as u64;
                 stream.rate.set_live(frame.meta.bitrate_kbps, send_us);
-                // Host frame times go to the JSONL only (the HIL harness reads them there);
-                // sending them on the telemetry stream (`TelemetryMessage::HostFrame`) would put
-                // an awaited stream write in this loop.
+                let encoded_bytes = u32::try_from(frame.data.len()).unwrap_or(u32::MAX);
+                // For the client's HUD (#168), after the frame. Only queued here: `HostTimes`
+                // writes the stream in its own task, so no stream write is awaited in this loop.
+                if let Some(t) = host_times {
+                    t.record(HostFrameTimes {
+                        frame_id: frame.info.frame_id,
+                        capture_us: frame.meta.capture_us,
+                        encode_start_us: frame.meta.encode_start_us,
+                        encode_end_us: frame.meta.encode_end_us,
+                        send_us,
+                        encoded_bytes,
+                    });
+                }
                 self.telemetry.record(FrameRecord {
                     session,
                     frame_id: frame.info.frame_id,
@@ -750,7 +770,7 @@ impl Engine {
                     encode_start_us: frame.meta.encode_start_us,
                     encode_end_us: frame.meta.encode_end_us,
                     send_us,
-                    encoded_bytes: u32::try_from(frame.data.len()).unwrap_or(u32::MAX),
+                    encoded_bytes,
                     datagrams: u32::try_from(datagrams).unwrap_or(u32::MAX),
                     bitrate_kbps: frame.meta.bitrate_kbps,
                     fec_percent,

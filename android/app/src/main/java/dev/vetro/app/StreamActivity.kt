@@ -32,8 +32,8 @@ import kotlin.math.roundToInt
 
 /**
  * Full-screen stream: an immersive SurfaceView the Rust client decodes into, held at the panel's
- * highest refresh rate, screen kept on (#144: not through minutes without a stream, [ScreenGate]), with a small HUD (state and the vsync rate this window
- * really gets; per-stage latency arrives with the telemetry JNI of M1-11). Touch and pen on the
+ * highest refresh rate, screen kept on (#144: not through minutes without a stream, [ScreenGate]), with a small HUD (state, the vsync rate this window
+ * really gets and the latency of each stage, #168). Touch and pen on the
  * picture go to the PC ([InputMapper], unbuffered: every sample as the panel reports it); a
  * three-finger tap also shows or hides the HUD (ARCHITECTURE section 6.1). The PC's pointer is drawn
  * over the picture (it travels apart from the video), and a banner says when the PC shows its secure
@@ -65,6 +65,7 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
     private var vsyncCount = 0
     private var vsyncFps = 0
     private var message = "Connecting..."
+    private var latency: String? = null
     private var streamW = 0 // the size sent to the host: the panel mode, landscape; the picture keeps this ratio in any window
     private var streamH = 0
     private lateinit var root: FrameLayout
@@ -356,6 +357,8 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
             VetroCore.STATE_HOST_SETUP -> "The PC is not ready for this tablet: its virtual monitor is missing or does not offer this screen mode. Look at Vetro on the PC to fix it, then connect again."
             else -> "Connection failed. Check the Wi-Fi, the address and that the PC engine is running."
         }
+        // With the HUD off nothing is computed.
+        latency = if (hudVisible && state == VetroCore.STATE_STREAMING) VetroCore.nativeHud(handle) else null
         val now = SystemClock.elapsedRealtime()
         if (state == VetroCore.STATE_STREAMING) streamedAt = now
         root.keepScreenOn = ScreenGate.keepOn(state, now - streamedAt)
@@ -393,6 +396,6 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
         val problem = message.startsWith("Not paired") || message.startsWith("PC error") || message.startsWith("Connection failed") || message.startsWith("Connection lost") || message.startsWith("No picture") || message.startsWith("Invalid")
         hud.visibility = if (hudVisible || problem) View.VISIBLE else View.GONE
         val rate = display?.refreshRate?.roundToInt() ?: 0
-        hud.text = "$message\npanel $rate Hz, vsync $vsyncFps/s"
+        hud.text = "$message\npanel $rate Hz, vsync $vsyncFps/s" + (latency?.let { "\n$it" } ?: "")
     }
 }

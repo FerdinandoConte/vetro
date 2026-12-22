@@ -27,8 +27,8 @@
 
 use crate::MAX_FRAME_BYTES;
 use crate::datagram::{FragmentHeader, FrameInfo};
+use crate::fec::FecDecoder;
 use crate::fragment::LEN_PREFIX;
-use reed_solomon_simd::ReedSolomonDecoder;
 
 /// Reassembly limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,7 +170,7 @@ const WATCHDOG_INTERVALS: u64 = 64;
 pub struct Reassembler {
     cfg: ReassemblerConfig,
     slots: Vec<Slot>,
-    decoder: Option<ReedSolomonDecoder>,
+    decoder: FecDecoder,
     /// Newest frame that left a slot (completed or dropped).
     last_finished: Option<u32>,
     /// When `last_finished` last moved. Client clock, not `clock_us`: the watchdog bounds a freeze
@@ -193,7 +193,7 @@ impl Reassembler {
         Self {
             slots: (0..cfg.max_in_flight).map(|_| Slot::default()).collect(),
             cfg,
-            decoder: None,
+            decoder: FecDecoder::new(),
             last_finished: None,
             finished_us: 0,
             lost: 0,
@@ -220,9 +220,9 @@ impl Reassembler {
     }
 
     /// Bytes held in frame buffers. Never more than `max_in_flight × (max_frame_bytes +
-    /// MAX_FRAGMENTS)`, whatever the peer sends. Not included: the Reed–Solomon decoder work
-    /// space, which `reed-solomon-simd` sizes from one frame's shard count and size, so it is
-    /// bounded by a small multiple of `max_frame_bytes`.
+    /// MAX_FRAGMENTS)`, whatever the peer sends. Not included: the [`FecDecoder`] work
+    /// space, sized from one frame's shard count and size, so it is bounded by a small multiple of
+    /// `max_frame_bytes`.
     pub fn buffered_bytes(&self) -> usize {
         self.slots
             .iter()
@@ -331,7 +331,9 @@ impl Reassembler {
             if usize::from(slot.received) < data {
                 return Ok(PushOutcome::Pending);
             }
-            if let Err(e) = recover(&mut self.decoder, slot) {
+            // `have` is one entry per fragment, data then parity.
+            let (buf, have) = (&mut slot.buf, &slot.have);
+            if let Err(e) = self.decoder.recover(buf, have, data, shard) {
                 self.drop_slot(idx);
                 return Err(ReassemblyError::Fec(e));
             }
@@ -422,36 +424,6 @@ impl Reassembler {
             _ => self.last_lost = Some(id),
         }
     }
-}
-
-/// Rebuilds the missing data shards of `slot` from what arrived.
-fn recover(
-    decoder: &mut Option<ReedSolomonDecoder>,
-    slot: &mut Slot,
-) -> Result<(), reed_solomon_simd::Error> {
-    let data = slot.data_count();
-    let parity = usize::from(slot.parity);
-    let shard = slot.shard;
-    let dec = match decoder {
-        Some(d) => {
-            d.reset(data, parity, shard)?;
-            d
-        }
-        None => decoder.insert(ReedSolomonDecoder::new(data, parity, shard)?),
-    };
-    for (i, _) in slot.have.iter().enumerate().filter(|(_, h)| **h) {
-        let s = &slot.buf[i * shard..(i + 1) * shard];
-        if i < data {
-            dec.add_original_shard(i, s)?;
-        } else {
-            dec.add_recovery_shard(i - data, s)?;
-        }
-    }
-    let result = dec.decode()?;
-    for (i, s) in result.restored_original_iter() {
-        slot.buf[i * shard..(i + 1) * shard].copy_from_slice(s);
-    }
-    Ok(())
 }
 
 #[cfg(test)]

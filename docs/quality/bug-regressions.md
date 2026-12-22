@@ -77,13 +77,14 @@ before, so there is no pre-fix run), **pending** (waits on an open PR).
 | 34 | CI supply-chain job failed on Windows runners without `unzip` | PR #64 / #63 | `.github/workflows/ci.yml` | the CI job | gate | CI-only |
 | 35 | `serde_json` with RUSTSEC-2026-0649/0650/0659 | PR #58 / #57 | `Cargo.lock` | `cargo deny check advisories`, `cargo audit` in CI | gate | the gate catches it |
 | 36 | Yanked `serde`, `serde_core`, `serde_derive`, `pin-project-lite` in the lock file | PR #73, #74 / #59 | `Cargo.lock`, `deny.toml` (`yanked = "deny"`) | `cargo deny check` | gate | the gate catches it since PR #74 |
+| 37 | The PC's pointer flickered while it moved fast: moved by translation only, it was clipped by the window's transparent region, which Android recomputes only at a layout | #127 | `android/.../StreamActivity.kt` | none automatic; `overlay::tests::the_pointer_is_visible_exactly_when_the_last_position_said_so` rules out the Rust side and also passes before the fix | device-only | needs the real view tree and SurfaceFlinger; the project has no Robolectric. Manual step 13 |
 
 ## Counts
 
-- Bugs: 36: 30 in product code and the HIL harness, 3 in tests only, 3 in CI or dependencies.
+- Bugs: 37: 31 in product code and the HIL harness, 3 in tests only, 3 in CI or dependencies.
 - New tests: 12 (10 property, 2 example), in rows 1, 2, 5, 7, 8, 13, 14, 15, 17, 25, 29 and 30 (one property covers
   both #26 rows).
 - Proven to fail on the pre-fix code: 11 of the 12 new tests (not the row 8 conversion, which the fix did not
   change), plus 8 existing tests checked the same way (rows 9, 11, 13, 16, 17).
-- Device-only, covered by a manual step: rows 4, 8, 9 (view), 10, 11 (resize), 24 (timing); row 12 still has no
+- Device-only, covered by a manual step: rows 4, 8, 9 (view), 10, 11 (resize), 24 (timing), 37; row 12 still has no
   device to run on.

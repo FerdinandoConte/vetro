@@ -1,5 +1,5 @@
 diff --git a/crates/vetro-engine/src/display.rs b/crates/vetro-engine/src/display.rs
-index ceeef31..338c539 100644
+index f417f8a..31bd899 100644
 --- a/crates/vetro-engine/src/display.rs
 +++ b/crates/vetro-engine/src/display.rs
 @@ -228,7 +228,9 @@ impl State {

@@ -640,10 +640,9 @@ mod tests {
         assert_eq!(*fake.places.lock().unwrap(), moved);
     }
 
-    /// ADR-0024: also when the tablet reconnects before the kill, so that the engine notes the
-    /// layout with the owner's move in it.
-    #[test]
-    fn a_monitor_the_owner_moves_during_a_session_stays_there() {
+    /// The owner moves a monitor during a session. Then a normal stop, or the tablet reconnects,
+    /// so that the engine notes the layout with the move in it, and the engine is killed.
+    fn owner_moves_a_monitor(killed: bool) {
         let found = vec![(1, 0, 0), (2, -1920, -900)];
         let chosen = vec![(1, 0, 0), (2, 0, -1080)];
         for (preset, layout) in [
@@ -651,26 +650,34 @@ mod tests {
             (Preset::Duplicate, DUPLICATE),
             (Preset::Extend, "the owner's"),
         ] {
-            for killed in [false, true] {
-                let (fake, d, marker) = marked(&format!("moved-{preset:?}-{killed}"));
-                fake.set(preset, layout);
-                fake.places.lock().unwrap().clone_from(&found);
-                *fake.extended.lock().unwrap() = vec![(1, 0, 0), (2, 1920, 0)];
-                let _first = d.acquire(mode(120)).unwrap();
-                fake.set(Preset::Extend, "moved by hand");
-                fake.places.lock().unwrap().clone_from(&chosen);
-                if killed {
-                    let _second = d.acquire(mode(60)).unwrap();
-                    kill(&fake, d, &marker).recover();
-                } else {
-                    d.remove_now();
-                }
-                assert_eq!(*fake.places.lock().unwrap(), chosen, "{preset:?} {killed}");
-                assert_ne!(fake.now().1, "the owner's", "not the exact earlier layout");
-                assert_eq!(fake.now().0, preset);
-                assert!(!marker.exists());
+            let (fake, d, marker) = marked(&format!("moved-{preset:?}-{killed}"));
+            fake.set(preset, layout);
+            fake.places.lock().unwrap().clone_from(&found);
+            *fake.extended.lock().unwrap() = vec![(1, 0, 0), (2, 1920, 0)];
+            let _first = d.acquire(mode(120)).unwrap();
+            fake.set(Preset::Extend, "moved by hand");
+            fake.places.lock().unwrap().clone_from(&chosen);
+            if killed {
+                let _second = d.acquire(mode(60)).unwrap();
+                kill(&fake, d, &marker).recover();
+            } else {
+                d.remove_now();
             }
+            assert_eq!(*fake.places.lock().unwrap(), chosen, "{preset:?}");
+            assert_ne!(fake.now().1, "the owner's", "not the exact earlier layout");
+            assert_eq!(fake.now().0, preset);
+            assert!(!marker.exists());
         }
+    }
+
+    #[test]
+    fn a_monitor_the_owner_moved_stays_there_at_a_normal_stop() {
+        owner_moves_a_monitor(false);
+    }
+
+    #[test]
+    fn a_monitor_the_owner_moved_stays_there_after_a_kill() {
+        owner_moves_a_monitor(true);
     }
 
     #[test]

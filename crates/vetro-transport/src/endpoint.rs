@@ -605,7 +605,9 @@ impl HostSession {
 
 /// The tablet's endpoint.
 pub struct Client {
-    endpoint: Endpoint,
+    endpoint: Mutex<Endpoint>,
+    /// As asked for in [`Client::bind`], for [`Client::reopen`].
+    bind: SocketAddr,
     identity: Identity,
 }
 
@@ -613,9 +615,25 @@ impl Client {
     /// Binds a local UDP socket (`0.0.0.0:0` in production). Call inside a tokio runtime.
     pub fn bind(addr: SocketAddr, identity: &Identity) -> Result<Self, Error> {
         Ok(Self {
-            endpoint: endpoint(addr, None)?,
+            endpoint: Mutex::new(endpoint(addr, None)?),
+            bind: addr,
             identity: identity.clone(),
         })
+    }
+
+    fn endpoint(&self) -> Endpoint {
+        self.endpoint
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Moves later connections to a new UDP socket, for reconnecting after the network went
+    /// away: a socket error ends a quinn endpoint for good (#128). On an error the old one stays.
+    pub fn reopen(&self) -> Result<(), Error> {
+        let new = endpoint(self.bind, None)?;
+        *self.endpoint.lock().unwrap_or_else(PoisonError::into_inner) = new;
+        Ok(())
     }
 
     /// Connects to the host at `addr`, accepting only the certificate with fingerprint `host`.
@@ -630,11 +648,12 @@ impl Client {
             .await
     }
 
-    /// Resolves once every connection has finished closing, so the close packet has left
-    /// before the runtime is dropped. Bound it with a timeout: a host that vanished is waited
-    /// for until its connection times out.
+    /// Resolves once every connection has finished closing (those from before
+    /// [`Client::reopen`] apart), so the close packet has left before the runtime is dropped.
+    /// Bound it with a timeout: a host that vanished is waited for until its connection times
+    /// out.
     pub async fn wait_idle(&self) {
-        self.endpoint.wait_idle().await;
+        self.endpoint().wait_idle().await;
     }
 
     async fn connect_with(
@@ -680,7 +699,7 @@ impl Client {
         transport: Arc<TransportConfig>,
     ) -> Result<quinn::Connecting, Error> {
         let cfg = client_config(&self.identity, host, transport)?;
-        self.endpoint
+        self.endpoint()
             .connect_with(cfg, addr, SERVER_NAME)
             .map_err(|e| Error::Io(std::io::Error::other(e)))
     }

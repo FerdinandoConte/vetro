@@ -16,6 +16,10 @@ class PictureGateTest {
         }
     }
 
+    @Test fun aLostNetworkBlanksItWhileReconnecting() {
+        assertEquals(false, PictureGate.show(VetroCore.STATE_NETWORK_LOST))
+    }
+
     @Test fun anUnknownStateBlanksIt() {
         assertEquals(false, PictureGate.show(99))
         assertEquals(false, PictureGate.show(-1))

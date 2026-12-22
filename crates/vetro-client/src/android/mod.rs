@@ -56,7 +56,9 @@
 //! stalled (for 2 s the session was stuck or the decoder put no frame out,
 //! `telemetry::StatsSnapshot::stalled`; it reads as streaming again if frames come), `8` PC
 //! setup (the host closed with code 5: its virtual display driver is missing or does not offer
-//! this mode; never retried, the owner fixes the PC first).
+//! this mode; never retried, the owner fixes the PC first), `9` network lost (the connection of an
+//! established session ended without a word from the host; it reconnects by itself until that
+//! works or `nativeStop`, and then reads as streaming again).
 //!
 //! `nativeStart` returns 0 for: a non-IP `host`, port 0 or out of range, a fingerprint that is
 //! not 32 bytes, a token that is not null or 16 bytes, a path that is not valid UTF-8, a mode
@@ -102,6 +104,7 @@ const STATE_HOST_ERROR: i32 = 5;
 const STATE_RECONNECTING: i32 = 6;
 const STATE_STALLED: i32 = 7;
 const STATE_HOST_SETUP: i32 = 8;
+const STATE_NETWORK_LOST: i32 = 9;
 
 /// How long the session thread waits for the close packet to leave.
 const CLOSE_FLUSH: Duration = Duration::from_millis(100);
@@ -252,6 +255,7 @@ pub unsafe extern "system" fn Java_dev_vetro_app_VetroCore_nativeState(
     let h = unsafe { &*(handle as *const Handle) };
     match h.state.load(Ordering::Acquire) {
         STATE_CONNECTING => match h.stats.snapshot() {
+            s if s.reconnecting && s.network_lost => STATE_NETWORK_LOST,
             s if s.reconnecting => STATE_RECONNECTING,
             s if s.stalled(h.clock.now_us()) => STATE_STALLED,
             s if s.streaming => STATE_STREAMING,

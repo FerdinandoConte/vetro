@@ -103,13 +103,50 @@ const CONTROL_QUEUE: usize = 16;
 /// Telemetry messages waiting for the stream (one per frame); dropped when full.
 const TELEMETRY_QUEUE: usize = 64;
 
-/// Back-off for reconnecting after [`Error::HostError`] (close code 4: the host's encoder kept
+/// Why a session is tried again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cause {
+    /// Close code 4: a bounded number of attempts.
+    HostError,
+    /// The network went away, or the engine died, which looks the same from here (#128):
+    /// attempts until it is back.
+    NetworkLost,
+}
+
+/// Whether a session that ended with `e` is tried again. `configured`: it got its `Configure`;
+/// `before`: the cause of the retry it was, `None` for the first session.
+fn retry(e: &Error, configured: bool, before: Option<Cause>) -> Option<Cause> {
+    match e {
+        Error::HostError => Some(Cause::HostError),
+        // A first connection that never worked is not a lost network: the address may be wrong.
+        Error::Transport(e)
+            if e.is_lost() && (configured || before == Some(Cause::NetworkLost)) =>
+        {
+            Some(Cause::NetworkLost)
+        }
+        // The host is still failing: the engine restarts, or an older one closes with code 1
+        // when its encoder does not open. A rejected handshake (the device was unpaired, or the
+        // pin no longer matches) will not heal by retrying.
+        Error::Transport(e)
+            if !configured
+                && before == Some(Cause::HostError)
+                && !matches!(e, vetro_transport::Error::Handshake(_)) =>
+        {
+            Some(Cause::HostError)
+        }
+        _ => None,
+    }
+}
+
+/// Back-off for reconnecting. After [`Error::HostError`] (close code 4: the host's encoder kept
 /// failing, and a new session opens a new one): waits of 0.5, 1, 2, 4 and 8 s, then it gives
 /// up. A session that streamed for [`Reconnect::STABLE`] starts the count again, so a rare
 /// failure in a long session is retried while an encoder that fails at once is not, forever.
+/// After a lost network: waits of 0.5, 1, 2, 2, ... s, without an end.
 #[derive(Debug, Default)]
 pub struct Reconnect {
     failures: u32,
+    losses: u32,
 }
 
 impl Reconnect {
@@ -130,15 +167,26 @@ impl Reconnect {
         self.failures += 1;
         Some(wait)
     }
+
+    /// The network was lost, in a session that was `configured` or in one more attempt to get
+    /// it back: the wait before the next connection.
+    pub fn after_network_loss(&mut self, configured: bool) -> Duration {
+        if configured {
+            self.losses = 0;
+        }
+        let wait = Self::FIRST_WAIT * (1 << self.losses);
+        self.losses = (self.losses + 1).min(2);
+        wait
+    }
 }
 
-/// [`run`], reconnecting after [`Error::HostError`] as [`Reconnect`] allows; `stop` is honoured
-/// while waiting too. Once retrying, an attempt that ends before `Configure` with a connection
-/// error (the engine restarting, or an older engine closing with code 1 when its encoder does
-/// not open) counts as one more failure, like a host error; a rejected TLS handshake (unpaired)
-/// does not, and ends it with that error. [`Error::HostSetup`] (code 5) ends it at once, also
-/// during the retries: the PC needs fixing first. Gives [`Error::HostError`] once it
-/// gives up. While waiting and until the next `Configure`, `stats` reads as reconnecting.
+/// [`run`], reconnecting after [`Error::HostError`] and after a lost network as [`Reconnect`]
+/// allows; `stop` is honoured while waiting too. Once retrying a host error, an attempt that
+/// ends before `Configure` with a connection error counts as one more failure; a rejected TLS
+/// handshake (unpaired) does not, and ends it with that error. [`Error::HostSetup`] (code 5)
+/// ends it at once, also during the retries: the PC needs fixing first. Gives
+/// [`Error::HostError`] once it gives up; a lost network is retried until it is back. While
+/// waiting and until the next `Configure`, `stats` reads as reconnecting.
 pub async fn run_reconnecting<D: Decoder>(
     client: &Client,
     cfg: &Config,
@@ -149,30 +197,26 @@ pub async fn run_reconnecting<D: Decoder>(
     tokio::pin!(stop);
     let mut policy = Reconnect::default();
     let mut cfg = cfg.clone();
-    let mut retrying = false;
+    let mut cause = None;
     loop {
         let mut configured = None;
         let r = run_session(client, &cfg, decoder, stats, &mut stop, &mut configured).await;
-        let retry = match &r {
-            Err(Error::HostError) => true,
-            // A rejected handshake (the device was unpaired, or the pin no longer matches)
-            // will not heal by retrying, and is not a host error: it ends at once.
-            Err(Error::Transport(e)) => {
-                retrying
-                    && configured.is_none()
-                    && !matches!(e, vetro_transport::Error::Handshake(_))
+        cause = match &r {
+            Err(e) => retry(e, configured.is_some(), cause),
+            Ok(_) => None,
+        };
+        let wait = match cause {
+            None => return r,
+            Some(Cause::NetworkLost) => policy.after_network_loss(configured.is_some()),
+            Some(Cause::HostError) => {
+                let streamed = configured.map_or(Duration::ZERO, |t: Instant| t.elapsed());
+                match policy.after_host_error(streamed) {
+                    Some(wait) => wait,
+                    None => return Err(Error::HostError),
+                }
             }
-            _ => false,
         };
-        if !retry {
-            return r;
-        }
-        retrying = true;
-        let streamed = configured.map_or(Duration::ZERO, |t: Instant| t.elapsed());
-        let Some(wait) = policy.after_host_error(streamed) else {
-            return Err(Error::HostError);
-        };
-        stats.set_reconnecting();
+        stats.set_reconnecting(cause == Some(Cause::NetworkLost));
         // The host redeemed the token when the first session was set up: retries are the
         // reconnects of a paired device.
         cfg.pair_token = None;
@@ -180,6 +224,8 @@ pub async fn run_reconnecting<D: Decoder>(
             () = tokio::time::sleep(wait) => {}
             () = &mut stop => return Ok(End::Stopped),
         }
+        // Best effort: without a new socket the old one may still work, or the next try does.
+        let _ = client.reopen();
     }
 }
 
@@ -709,6 +755,59 @@ mod tests {
             2,
             "positions are not bad datagrams"
         );
+    }
+
+    #[test]
+    fn only_a_host_error_or_a_lost_network_is_retried() {
+        use Cause::{HostError, NetworkLost};
+        use vetro_transport::Error as T;
+        let every = [None, Some(HostError), Some(NetworkLost)];
+        let lost = || Error::Transport(T::Timeout);
+        for before in every {
+            for configured in [false, true] {
+                assert_eq!(
+                    retry(&Error::HostError, configured, before),
+                    Some(HostError)
+                );
+                // Permanent, whatever came before.
+                for e in [
+                    Error::HostSetup,
+                    Error::NotPaired,
+                    Error::Protocol("test"),
+                    Error::Decoder(DecoderError {
+                        what: "test",
+                        code: -1,
+                    }),
+                ] {
+                    assert_eq!(retry(&e, configured, before), None, "{e:?}");
+                }
+            }
+            // An established session that loses the network always goes on.
+            assert_eq!(retry(&lost(), true, before), Some(NetworkLost));
+        }
+        // Before `Configure` it goes on for the reason it was already retrying; a first
+        // connection that never worked is not retried.
+        for before in every {
+            assert_eq!(retry(&lost(), false, before), before);
+        }
+        // An answer from the host (here: it broke the protocol) is not a lost network.
+        let answer = Error::Transport(T::Protocol("test"));
+        assert_eq!(retry(&answer, true, Some(NetworkLost)), None);
+        assert_eq!(retry(&answer, false, Some(NetworkLost)), None);
+        assert_eq!(retry(&answer, false, Some(HostError)), Some(HostError));
+    }
+
+    #[test]
+    fn a_lost_network_is_retried_without_end_and_never_in_a_busy_loop() {
+        let mut p = Reconnect::default();
+        let mut waits = |n: usize| -> Vec<u128> {
+            (0..n)
+                .map(|i| p.after_network_loss(i == 0).as_millis())
+                .collect()
+        };
+        assert_eq!(waits(6), [500, 1_000, 2_000, 2_000, 2_000, 2_000]);
+        // The network came back and was lost again: short waits first.
+        assert_eq!(waits(2), [500, 1_000]);
     }
 
     #[test]

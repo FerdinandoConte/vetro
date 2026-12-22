@@ -122,4 +122,4 @@ A harness covers every value of its inputs, with these bounds and assumptions:
 | `p20_pair_token_eq` | none (tokens are always 16 bytes) |
 | `i1_positions_never_go_backwards` | given: `span × (v + 1) = span × v + span` |
 
-The two "given" lines are the distributive law on numbers far below 2⁶⁴: they hold for every input, so they exclude none. `kani::cover!` checks in the harnesses with a bound or an assumption show in the run's log that extreme inputs still reach the assertions. Without the second one the solver did not finish in 10 minutes. No harness for P-9 (framing): with the message decoders behind it, the solver needs more memory than a runner has.
+The two "given" lines are the distributive law on numbers far below 2⁶⁴: they hold for every input, so they exclude none. `kani::cover!` checks in the harnesses with a bound or an assumption show in the run's log that extreme inputs still reach the assertions. Without the one in `i1_positions_never_go_backwards` the solver did not finish in 10 minutes. No harness for P-9 (framing): with the message decoders behind it, the solver needs more memory than a runner has.

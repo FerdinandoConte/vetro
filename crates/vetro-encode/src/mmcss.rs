@@ -11,7 +11,8 @@ use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Threading::{
-    AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW,
+    ABOVE_NORMAL_PRIORITY_CLASS, AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW,
+    GetCurrentProcess, GetPriorityClass, SetPriorityClass,
 };
 use windows::core::HSTRING;
 
@@ -61,10 +62,42 @@ impl Drop for Mmcss {
     }
 }
 
+/// Puts this process in the above-normal priority class, one step over ordinary programs, and reads
+/// it back. For the threads Vetro does not create and so cannot register: the encoder runtime's and
+/// the graphics driver's (#180). Threads with MMCSS keep their higher priority.
+pub fn raise_process() -> Result<(), Error> {
+    // SAFETY: the pseudo-handle of the calling process.
+    let (set, class) = unsafe {
+        let p = GetCurrentProcess();
+        (
+            SetPriorityClass(p, ABOVE_NORMAL_PRIORITY_CLASS),
+            GetPriorityClass(p),
+        )
+    };
+    set.map_err(|e| Error(format!("process priority: {e}")))?;
+    if class == ABOVE_NORMAL_PRIORITY_CLASS.0 {
+        Ok(())
+    } else {
+        Err(Error(format!("process priority: still class {class:#x}")))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, GetThreadPriority, PROCESS_CREATION_FLAGS,
+    };
+
+    /// As the (non-admin) test user. The class goes back, so other tests run as they always do.
+    #[test]
+    fn raises_the_process_without_administrator_rights() {
+        // SAFETY: the pseudo-handle of the calling process.
+        let before = unsafe { GetPriorityClass(GetCurrentProcess()) };
+        assert_eq!(raise_process(), Ok(()));
+        // SAFETY: as above.
+        unsafe { SetPriorityClass(GetCurrentProcess(), PROCESS_CREATION_FLAGS(before)) }.unwrap();
+    }
 
     fn priority() -> i32 {
         // SAFETY: the pseudo-handle of the calling thread.

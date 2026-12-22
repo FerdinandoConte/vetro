@@ -19,6 +19,14 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    // Before any thread starts. Off by default until the A/B of #180 is measured.
+    #[cfg(windows)]
+    if std::env::var_os("VETRO_ABOVE_NORMAL").is_some_and(|v| v == "1") {
+        match vetro_encode::mmcss::raise_process() {
+            Ok(()) => eprintln!("vetro-engine: process priority: above normal"),
+            Err(e) => eprintln!("vetro-engine: {e}"),
+        }
+    }
     let result = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

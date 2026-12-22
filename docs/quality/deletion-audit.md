@@ -2,7 +2,7 @@
 
 Goal from the owner: "delete half the codebase without breaking anything". Read by the lead as: delete as much as is *safe*, measured, not forced to 50 %. This file is the measurement. Measured on `main` at `1ef0a4f` (2026-12-21).
 
-**Result (updated 2026-12-22): no, half the codebase cannot go. The experiment in §5 deleted 1,229 pieces of code one at a time; what could really be deleted is 25 lines of product code and 38 of duplicated test helpers, done in PR #142. Another 3.8 % (about 1,465 lines) can go once named events happen (§3). 50 % cannot be reached without removing features or tests.** Sections 1 to 4 are the first measurement, of 2026-12-21, with corrections marked.
+**Result (updated 2026-12-22): no way was found to delete half the codebase without breaking anything. The experiment in §5 deleted 1,229 pieces of code one at a time; what could really be deleted is 25 lines of product code and 38 of duplicated test helpers, done in PR #142. Another 3.8 % (about 1,465 lines) can go once named events happen (§3). Nothing found suggests 50 % can be reached without removing features or tests.** Sections 1 to 4 are the first measurement, of 2026-12-21, with corrections marked.
 
 ## 1. Lines per area
 
@@ -91,15 +91,15 @@ The checks above look for names nobody uses. This one deletes code and asks the 
 | Missing test, added after the last run started | 2 | `Client::wait_idle`, `ClientLink::rtt`: the test passes, the deletion was not run again |
 | Unneeded code | 3 | Deleted: `HostSession::rtt`, `Tracker::rect`, a field equal to its default |
 | Unneeded, not deleted here | 5 | `Layout::validate` and `with_vdd_primary` go with candidate 1; `Reassembler::buffered_bytes` serves only tests (the file was being changed in another task) |
-| Needs hardware or a desktop session | 91 | Virtual monitor, screen capture, encoder, pen and touch injection, tray window. Runners have none of them, so those tests skip there. Not shown to be needed, and not shown to be unneeded |
+| Needs hardware or a desktop session | 91 | Virtual monitor, screen capture, encoder, pen and touch injection, tray window. CI runners do not have them, so no test there exercises this code. Not shown to be needed, and not shown to be unneeded |
 | Needs a real network | 11 | mDNS browse and advertise, LAN addresses, default route. `tests/discovery.rs` (ignored in CI) is the test for most of them; it was not run here |
 | Equivalent or not observable | 11 | Same value (`root_hint_subjects`), `Debug` text a trait requires, log lines, freed handles, thread priority, tables built earlier or later (`warm_up_fec`), a telemetry stream read only to free its window |
 | **Open: a test is missing** | 20 | In files another task was changing: `backend.rs`, `rate.rs` (`fec_percent`), `ffmpeg.rs` (`to_int`, `check`), `dda.rs` (`refused_for_now`), `d3d11.rs` (`bar_luma`), and the error texts of `vetro-encode`, `fragment.rs` and `reassembly.rs` |
 
 
-**By crate.** Lines are non-test Rust source with comments, at `84e812c`. "Must stay" counts the lines of functions in which at least one deletion was noticed (after the new tests).
+**By crate.** Lines are non-test Rust source with comments, at `84e812c`. "Protected" counts the lines of functions in which at least one deletion was noticed (after the new tests).
 
-| Crate | Lines | Tested | Noticed | Noticed after new tests | Still survive | Unviable | Must stay | Product lines deleted | Duplicate test-helper lines deleted | Can go later |
+| Crate | Lines | Tested | Noticed | Noticed after new tests | Still survive | Unviable | Protected | Product lines deleted | Duplicate test-helper lines deleted | Can go later |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
 | apps/tray | 917 | 74 | 45 | 0 | 15 | 14 | 417 (45 %) | 0 | 0 | 0 |
 | crates/vetro-client | 2,920 | 168 | 84 | 9 | 9 | 66 | 894 (30 %) | 16 | 0 | 0 |
@@ -113,7 +113,7 @@ The checks above look for names nobody uses. This one deletes code and asks the 
 | tools/hil | 2,137 | 141 | 96 | 23 | 0 | 21 | 1,241 (58 %) | 1 | 9 | 0 |
 | **All** | **17,859** | **1,229** | **683** | **83** | **140** | **320** | **6,453 (36 %)** | **25** | **38** | **~1,357** |
 
-**The answer to "delete half the codebase without breaking anything": no.** The lines that could really go are 25 of product code (0.1 %) and 38 of duplicated test helpers. Besides the code above, `DiscoveredHost::socket_addrs` and `paired_hosts` went: tests noticed their deletion, but only their own tests called them (`paired_hosts` was replaced by `BrowseEvent.Found.refresh` in Kotlin).
+**The answer to "delete half the codebase without breaking anything": not done, and no way to do it was found.** The lines that could really go are 25 of product code (0.1 %) and 38 of duplicated test helpers. Besides the code above, `DiscoveredHost::socket_addrs` and `paired_hosts` went: tests noticed their deletion, but only their own tests called them (`paired_hosts` was replaced by `BrowseEvent.Found.refresh` in Kotlin).
 
 **What this proves.** At least 6,453 of 17,859 product lines (36 %) sit in functions that cannot be emptied without a test noticing. It is a lower bound.
 

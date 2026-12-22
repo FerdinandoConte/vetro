@@ -429,7 +429,10 @@ function Invoke-SelfTest {
         $on = [Vetro.Display]::All()[0]
         $file = Join-Path ([IO.Path]::GetTempPath()) "vetro-hil-mover-$PID.jsonl"
         $line = { param($us) '{"type":"host_frame","session":3,"frame_id":1,"keyframe":false,"capture_us":' + $us + ',"encode_start_us":1}' + "`n" }
-        function Start-Sleeper { [System.Diagnostics.Process]::Start('powershell', '-NoProfile -Command Start-Sleep 60') }   # stands for the engine
+        # Stands for the engine; like it, without a console window (which would take the focus).
+        function Start-Sleeper {
+            [System.Diagnostics.Process]::Start((New-Object System.Diagnostics.ProcessStartInfo 'powershell', '-NoProfile -Command Start-Sleep 60' -Property @{ UseShellExecute = $false; CreateNoWindow = $true }))
+        }
         $child = Start-Sleeper
         try {
             [IO.File]::WriteAllText($file, (& $line 100) + '{"type":"host_fr')

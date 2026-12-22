@@ -458,6 +458,7 @@ impl Capture for Dda {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_UNSUPPORTED};
 
     #[test]
     fn only_a_lost_or_out_of_step_duplication_is_taken_again() {
@@ -470,5 +471,21 @@ mod tests {
             "a new duplication holds no frame: INVALID_CALL there is a real fault"
         );
         assert!(!duplicate_again_on(E_ACCESSDENIED, false));
+    }
+
+    /// "Not now" pauses the picture until the UAC or PIN prompt goes; anything else ends the
+    /// stream, and the client reconnects.
+    #[test]
+    fn the_secure_desktop_is_waited_out_and_a_lost_gpu_is_not() {
+        for wait in [
+            E_ACCESSDENIED,
+            DXGI_ERROR_NOT_CURRENTLY_AVAILABLE,
+            DXGI_ERROR_SESSION_DISCONNECTED,
+        ] {
+            assert!(refused_for_now(wait), "{wait:?}");
+        }
+        for fail in [DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_UNSUPPORTED] {
+            assert!(!refused_for_now(fail), "{fail:?}");
+        }
     }
 }

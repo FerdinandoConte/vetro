@@ -1,8 +1,7 @@
 //! Tests against the pinned FFmpeg build and this machine's GPU.
 //!
 //! They need the FFmpeg DLLs (`tools/fetch-ffmpeg.ps1`, `FFMPEG_DIR`). Without `FFMPEG_DIR`
-//! (CI has no FFmpeg) they print why and pass; with it set, a load failure is a failure. The
-//! encode test also needs an Intel GPU (QSV); NVENC, AMF and MF are covered by the option test
+//! they print why and pass; with it set (CI too), a load failure is a failure. The encode test also needs an Intel GPU (QSV); NVENC, AMF and MF are covered by the option test
 //! only, since this machine has none of those encoders' hardware.
 
 use crate::backend::{Backend, PREFERENCE};
@@ -14,7 +13,7 @@ use std::ffi::CString;
 use std::time::{Duration, Instant};
 use vetro_protocol::messages::Profile;
 
-fn lib() -> Option<&'static Lib> {
+pub(crate) fn lib() -> Option<&'static Lib> {
     match ffi::lib() {
         Ok(l) => Some(l),
         Err(e) if std::env::var_os("FFMPEG_DIR").is_none() => {

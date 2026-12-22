@@ -203,7 +203,7 @@ public class DeskMover {
                     w.MoveTo(last = p);
                     Moves++;
                 });
-                Seconds = time.Elapsed.TotalSeconds;
+                Seconds = Math.Min(time.Elapsed.TotalSeconds, seconds);  // the last step ends a little late
                 QueryThreadCycleTime(GetCurrentThread(), out c1);
                 int mhz = (int)Microsoft.Win32.Registry.GetValue(@"HKEY_LOCAL_MACHINE\HARDWARE\DESCRIPTION\System\CentralProcessor\0", "~MHz", 1);
                 CpuPercent = (c1 - c0) / (mhz * 1e4) / Seconds;
@@ -256,7 +256,19 @@ public class DeskMover {
     }
 
     [DllImport("user32")] static extern bool GetWindowRect(IntPtr w, [Out] int[] r);
-    [DllImport("user32")] public static extern IntPtr GetForegroundWindow();
+    // For -SelfTest: the active window, its process and title.
+    public static string Foreground() {
+        var w = GetForegroundWindow();
+        var title = new System.Text.StringBuilder(100);
+        int pid;
+        GetWindowThreadProcessId(w, out pid);
+        GetWindowTextW(w, title, 100);
+        return w + " of process " + pid + " '" + title + "'";
+    }
+
+    [DllImport("user32")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32")] static extern int GetWindowThreadProcessId(IntPtr w, out int pid);
+    [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr w, System.Text.StringBuilder text, int size);
     [DllImport("user32")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
     [DllImport("kernel32", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr CreateWaitableTimerExW(IntPtr security, string name, int flags, int access);
     [DllImport("kernel32", SetLastError = true)] static extern bool SetWaitableTimer(IntPtr timer, ref long due, int period, IntPtr routine, IntPtr arg, bool resume);

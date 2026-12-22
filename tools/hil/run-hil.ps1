@@ -433,7 +433,7 @@ function Invoke-SelfTest {
         $child = Start-Sleeper
         try {
             [IO.File]::WriteAllText($file, (& $line 100) + '{"type":"host_fr')
-            $front = [Vetro.DeskMover]::GetForegroundWindow()
+            $front = [Vetro.DeskMover]::Foreground()
             $m = New-Object Vetro.DeskMover $on, $child.Handle, $file, 3
             Start-Sleep -Milliseconds 1500
             [IO.File]::AppendAllText($file, 'ame","session":3,"capture_us":150}' + "`n" + (& $line 200) + (& $line 300))
@@ -441,9 +441,10 @@ function Invoke-SelfTest {
             Start-Sleep -Milliseconds 300
             $then = [Vetro.DeskMover]::Where($m.Window)
             Ok "the window moves inside its monitor ($at, then $then, in $($on.Bounds)) $($m.Problem)" ($on.Bounds.Contains($at) -and $on.Bounds.Contains($then) -and $at -ne $then -and $at.Width -eq [int][math]::Floor($on.Bounds.Width / 2))
-            Ok 'it does not take the focus' ([Vetro.DeskMover]::GetForegroundWindow() -eq $front)
+            $now = [Vetro.DeskMover]::Foreground()
+            Ok "it does not take the focus (before: $front, now: $now; the window: $($m.Window) of process $PID)" ($now -eq $front)
             Start-Sleep -Seconds 3
-            Ok "it closes after its time ($($m.Moves) moves in $($m.Seconds) s, $($m.CpuPercent) % of one processor) $($m.Problem)" (-not $m.Running -and -not $m.Problem -and $m.Moves -gt 60 -and [Vetro.DeskMover]::Where($m.Window).IsEmpty)
+            Ok "it closes after its time ($($m.Moves) moves in $($m.Seconds) s, $($m.CpuPercent) % of one processor) $($m.Problem)" (-not $m.Running -and -not $m.Problem -and $m.Seconds -eq 3 -and $m.Moves -gt 60 -and [Vetro.DeskMover]::Where($m.Window).IsEmpty)
             Ok 'the phases start at the first frame after the first move' ($m.ReadStart() -and $m.Session -eq 3 -and $m.StartUs -eq 200)
             $m = New-Object Vetro.DeskMover $on, $child.Handle, $file, 60
             Start-Sleep -Seconds 1

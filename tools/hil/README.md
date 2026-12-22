@@ -256,7 +256,7 @@ between the edges.
   summary gives the CPU cost of the thread; the work of the desktop window manager is not in it.
 - **Phases:** they start at the first frame the engine wrote after the first move. The window stops
   40 ms before the end of a moving phase and starts 40 ms late (the first one on time), so none of
-  moves counts as still; the frame rate while moving reads up to 0.8 % low for it.
+  its moves counts as still; the frame rate while moving reads up to 0.8 % low for it.
 - **Frames while still:** expect one per still phase, six in 120 s, not 0. The engine repeats the
   last picture once, 100 ms after it, in case its last datagram was lost (ARCHITECTURE §5.2). The
   summary names the expected number and subtracts nothing. More frames are forced keyframes or

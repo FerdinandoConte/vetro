@@ -2,11 +2,8 @@ name: Deletion experiment
 
 # cargo-mutants on every function body, match arm and struct field: which deletions does no test notice?
 # Results and how to read them: docs/quality/deletion-audit.md (#131, goal 2). Never a required check: it takes about an
-# hour on 50 jobs, so it runs by hand, or when a push changes this file.
+# hour on 50 jobs, so it only runs by hand.
 on:
-  push:
-    branches-ignore: [main]
-    paths: [.github/workflows/mutants.yml]
   workflow_dispatch:
 
 concurrency:

@@ -603,6 +603,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_stage_missing_from_the_run_is_flagged_and_microseconds_are_whole() {
+        let mut g = gate(Verdict::Unconfirmed);
+        g.rows[1].base = Some(base(1.0, 0.2));
+        g.rows[1].regressed = true;
+        let s = setup();
+        let md = |g: &Gate| render(&run(&s), &[], &analysis(), None, g, &quic_overhead(&[]));
+        assert!(md(&g).contains("| MISSING |"));
+        g.verdict = Verdict::Noisy;
+        assert!(md(&g).contains("| missing (not gated) |"));
+        assert_eq!((usec(Some(12.4)), usec(None)), ("12".into(), "–".into()));
+    }
+
     fn md(verdict: Verdict, guards: &[Guard]) -> String {
         let s = setup();
         render(

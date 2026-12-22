@@ -540,10 +540,12 @@ mod tests {
             expires_in_s: 300,
         };
         assert!(!format!("{p:?}").contains("secret"));
+        assert!(format!("{p:?}").contains("300"), "{p:?}");
         // Nor in the tray's view of the reply.
         let m = parse_server_message(result_line(2, &p).as_bytes()).unwrap();
         assert!(matches!(m, ServerMessage::Result { id: 2, .. }));
         assert!(!format!("{m:?}").contains("secret"), "{m:?}");
+        assert!(format!("{m:?}").contains("id: 2"), "{m:?}");
     }
 
     proptest! {

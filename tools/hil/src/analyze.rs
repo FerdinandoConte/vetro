@@ -1222,6 +1222,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn names_and_budgets_follow_the_architecture() {
+        for t in [Transport::Usb, Transport::Wifi] {
+            assert_eq!(Transport::parse(t.key()), Some(t));
+        }
+        assert_eq!(Transport::parse("USB"), None);
+        let budget = |t| STAGES.map(|s| budget_p50_ms(t, s));
+        let five = Some(5.0);
+        assert_eq!(
+            budget(Transport::Usb),
+            [Some(1.5), five, None, Some(1.5), None, five, five, None]
+        );
+        assert_eq!(budget(Transport::Wifi)[TRANSPORT], Some(6.0));
+        assert_eq!(
+            STAGES.map(host_only),
+            [true, true, true, false, false, false, false, false]
+        );
+    }
+
+    #[test]
     fn percentiles_are_nearest_rank() {
         let mut v: Vec<f64> = (1..=100).rev().map(f64::from).collect();
         let p = percentiles(&mut v).unwrap();

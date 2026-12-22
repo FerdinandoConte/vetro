@@ -1,5 +1,6 @@
 package dev.vetro.app
 
+import android.annotation.SuppressLint
 import android.os.Build
 import android.view.MotionEvent
 import kotlin.math.atan2
@@ -12,7 +13,9 @@ import kotlin.math.sin
  * positions in the picture's rectangle ([picture], the same one [Letterbox.fit] gives the SurfaceView)
  * scaled to 0..65535, Android actions to the protocol's, palm rejection and system cancels to `Cancel`.
  * A pointer that goes down outside the picture is ignored until it lifts; one that went down inside
- * keeps going at the nearest edge. Mouse and unknown tools are ignored. [sink] gets each full batch
+ * keeps going at the nearest edge, as the tool it went down with: the PC keeps fingers and the pen apart,
+ * so an up as another tool would leave the contact pressed there (#134). Mouse and unknown tools are
+ * ignored. [sink] gets each full batch
  * (at most [MAX_RECORDS] records of [RECORD] longs); the array is reused, so it must not be kept.
  */
 class InputMapper(private val sink: (records: LongArray, count: Int) -> Unit) {
@@ -70,7 +73,7 @@ class InputMapper(private val sink: (records: LongArray, count: Int) -> Unit) {
     }
 
     var picture = PictureRect(0, 0, 0, 0)
-    private val tracked = HashSet<Int>()
+    private val tracked = HashMap<Int, Long>() // pointer id to the tool the PC knows it as
     private val records = LongArray(MAX_RECORDS * RECORD)
     private var count = 0
 
@@ -81,8 +84,10 @@ class InputMapper(private val sink: (records: LongArray, count: Int) -> Unit) {
     }
 
     /** Queues the samples of one event, history first, and sends them. True if the event was touch or pen. */
+    @SuppressLint("InlinedApi") // FLAG_CANCELED, see below
     fun onMotion(ev: MotionEvent): Boolean {
         val am = ev.actionMasked
+        // Public from API 33; Android 12 already sets the same bit, Android 11 cancels the whole gesture instead (ACTION_CANCEL).
         val canceled = ev.flags and MotionEvent.FLAG_CANCELED != 0
         val buttons = (if (ev.buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY != 0) BARREL else 0L) or
             (if (ev.buttonState and MotionEvent.BUTTON_STYLUS_SECONDARY != 0) SECONDARY else 0L)
@@ -92,9 +97,8 @@ class InputMapper(private val sink: (records: LongArray, count: Int) -> Unit) {
             for (h in 0 until ev.historySize) {
                 val time = if (Build.VERSION.SDK_INT >= 34) ev.getHistoricalEventTimeNanos(h) else ev.getHistoricalEventTime(h) * 1_000_000
                 for (p in 0 until ev.pointerCount) {
-                    val tool = toolOf(ev.getToolType(p)) ?: continue
                     sample(
-                        time, ev.getPointerId(p), tool, action, ev.getHistoricalX(p, h), ev.getHistoricalY(p, h),
+                        time, ev.getPointerId(p), toolOf(ev.getToolType(p)), action, ev.getHistoricalX(p, h), ev.getHistoricalY(p, h),
                         ev.getHistoricalPressure(p, h), ev.getHistoricalAxisValue(MotionEvent.AXIS_TILT, p, h),
                         ev.getHistoricalOrientation(p, h), buttons,
                     )
@@ -103,8 +107,8 @@ class InputMapper(private val sink: (records: LongArray, count: Int) -> Unit) {
         }
         val time = if (Build.VERSION.SDK_INT >= 34) ev.eventTimeNanos else ev.eventTime * 1_000_000
         for (p in 0 until ev.pointerCount) {
-            val tool = toolOf(ev.getToolType(p)) ?: continue
-            any = true
+            val tool = toolOf(ev.getToolType(p))
+            any = any || tool != null
             val action = actionOf(am, p == ev.actionIndex, canceled) ?: continue
             sample(
                 time, ev.getPointerId(p), tool, action, ev.getX(p), ev.getY(p), ev.getPressure(p),
@@ -115,25 +119,19 @@ class InputMapper(private val sink: (records: LongArray, count: Int) -> Unit) {
         return any
     }
 
-    /** One pointer sample, in view coordinates; the part [onMotion] adds to Android's MotionEvent. */
+    /** One pointer sample, in view coordinates; the part [onMotion] adds to Android's MotionEvent. [toolNow] is null for a mouse or an unknown tool. */
     fun sample(
-        timeNs: Long, id: Int, tool: Long, action: Int, x: Float, y: Float,
+        timeNs: Long, id: Int, toolNow: Long?, action: Int, x: Float, y: Float,
         pressure: Float, tilt: Float, orientation: Float, buttons: Long,
     ) {
         val r = picture
         val inside = x >= r.left && x < r.left + r.width && y >= r.top && y < r.top + r.height
         var act = action
-        when (action) {
-            DOWN -> if (inside) tracked.add(id) else return
-            MOVE -> if (id !in tracked) return
-            UP, CANCEL, HOVER_EXIT -> if (!tracked.remove(id)) return
-            HOVER_MOVE -> if (inside) {
-                tracked.add(id)
-            } else if (tracked.remove(id)) {
-                act = HOVER_EXIT // the pen left the picture over the bars
-            } else {
-                return
-            }
+        if (action == HOVER_MOVE && !inside) act = HOVER_EXIT // the pen left the picture over the bars
+        val tool = when (act) {
+            DOWN, HOVER_MOVE -> if (inside && toolNow != null) toolNow.also { tracked[id] = it } else return
+            MOVE -> tracked[id] ?: return
+            else -> tracked.remove(id) ?: return // UP, CANCEL, HOVER_EXIT
         }
         if (count == MAX_RECORDS) flush()
         val (tx, ty) = if (tool == FINGER) 0L to 0L else tilt(tilt, orientation)

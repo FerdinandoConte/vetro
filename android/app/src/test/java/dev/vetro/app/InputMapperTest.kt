@@ -3,6 +3,7 @@ package dev.vetro.app
 import android.view.MotionEvent
 import dev.vetro.app.InputMapper.Companion.CANCEL
 import dev.vetro.app.InputMapper.Companion.DOWN
+import dev.vetro.app.InputMapper.Companion.ERASER
 import dev.vetro.app.InputMapper.Companion.FINGER
 import dev.vetro.app.InputMapper.Companion.HOVER_EXIT
 import dev.vetro.app.InputMapper.Companion.HOVER_MOVE
@@ -92,6 +93,25 @@ class InputMapperTest {
         assertNull(InputMapper.actionOf(MotionEvent.ACTION_SCROLL, true, false))
         assertEquals(PEN, InputMapper.toolOf(MotionEvent.TOOL_TYPE_STYLUS))
         assertNull(InputMapper.toolOf(MotionEvent.TOOL_TYPE_MOUSE))
+    }
+
+    /** #134: the bit Android 12 sets on a palm's pointer-up, before API 33 made the constant public (AOSP 12 MotionEvent.java). */
+    @Test fun theCancelFlagIsTheBitAndroid12Sets() = assertEquals(0x20, MotionEvent.FLAG_CANCELED)
+
+    /** #134: the PC keeps fingers and the pen apart, so a contact ends as the tool it began with, or it stays pressed there. */
+    @Test fun aContactThatChangesToolEndsAsTheToolItBeganWith() {
+        finger(1, DOWN, 200f, 10f)
+        mapper.sample(2, 1, PEN, MOVE, 210f, 10f, 0.5f, 0f, 0f, 0)
+        mapper.sample(3, 1, null, UP, 210f, 10f, 0f, 0f, 0f, 0)
+        mapper.sample(4, 2, ERASER, DOWN, 200f, 10f, 0.5f, 0f, 0f, 0)
+        mapper.sample(5, 2, FINGER, CANCEL, 200f, 10f, 0f, 0f, 0f, 0)
+        mapper.sample(6, 3, null, DOWN, 200f, 10f, 0.5f, 0f, 0f, 0) // a mouse: never ours
+        mapper.sample(7, 3, FINGER, MOVE, 200f, 10f, 0.5f, 0f, 0f, 0)
+        mapper.flush()
+        assertEquals(
+            listOf(FINGER to DOWN, FINGER to MOVE, FINGER to UP, ERASER to DOWN, ERASER to CANCEL),
+            sent.map { it[2] to it[3].toInt() },
+        )
     }
 
     @Test fun tiltFollowsTheWayThePenLeans() {

@@ -100,10 +100,11 @@ Note on IPC-1: the RID is parsed with `u32::parse`, which also takes `+8192` or 
 | A-1 | The letterboxed picture is inside the window, centred, fills one axis, and keeps the stream's ratio to within one pixel. | `Letterbox.kt:8` | `InvariantsTest.letterboxEverySmallSize` | proved (every window and stream size up to 24 × 24) |
 | A-2 | At native resolution a touch lands on the same pixel on the PC (`InputMapper.norm`, then the host's I-1 mapping); first and last pixel are 0 and 65 535; outside the picture it stays at the nearest edge. | `InputMapper.kt:55`, `vetro-input/src/lib.rs:50` | `InvariantsTest.everyPixelRoundTripsAtNativeResolution` | proved (every pixel, picture sizes 1..=64 and 1080, 1848, 2960, 16 384) |
 | A-3 | A pairing URI that is not well formed is refused. | `PairUri.kt:32` | existing `PairUriFuzzTest` | tested |
+| A-4 | Once a gesture is over nothing stays pressed on the PC, however Android ends each pointer: an up, one pointer cancelled alone (Android 12 and later) or the whole gesture cancelled (Android 11), also when a contact changes tool on the way (#134; the PC half is I-3). | `InputMapper.kt` `sample` | `InvariantsTest.nothingStaysPressedWhenAGestureEnds`, `InputMapperTest.aContactThatChangesToolEndsAsTheToolItBeganWith` | tested (5 000 seeded random gestures) |
 
 ## Counts
 
-48 invariants: 16 proved on their domain (5 of them also have a Kani harness; P-3 has the sixth), 28 tested by property or example tests (13 new, 15 existing), 3 counterexamples (#80, #136, #137; #136 and #137 fixed in the PR that added this file), 1 not checked.
+49 invariants: 16 proved on their domain (5 of them also have a Kani harness; P-3 has the sixth), 29 tested by property or example tests (14 new, 15 existing), 3 counterexamples (#80, #136, #137; #136 and #137 fixed in the PR that added this file), 1 not checked.
 
 ## Kani
 

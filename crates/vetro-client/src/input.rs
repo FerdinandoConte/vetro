@@ -82,8 +82,12 @@ impl Sender {
         let down = i.is_some_and(|i| self.active[i].down);
         let known = match e.action {
             PointerAction::Move | PointerAction::Up => down,
-            PointerAction::Cancel | PointerAction::HoverExit => i.is_some(),
-            PointerAction::Down | PointerAction::HoverMove => true,
+            PointerAction::Cancel => i.is_some(),
+            // The host refuses a hover for a contact that is down and keeps it down, so taking
+            // one would lose the contact here and drop its `Up` (#136).
+            PointerAction::HoverExit => i.is_some() && !down,
+            PointerAction::HoverMove => !down,
+            PointerAction::Down => true,
         };
         if !known {
             return;
@@ -115,6 +119,21 @@ impl Sender {
             (_, Some(i)) => self.active[i] = now,
             (_, None) => self.active.push(now),
         }
+    }
+}
+
+#[cfg(test)]
+impl Sender {
+    /// `(pointer id, down)` of each pointer the host was sent as down or hovering.
+    pub(crate) fn active_view(&self) -> impl Iterator<Item = (u32, bool)> + '_ {
+        self.active.iter().map(|a| (a.id, a.down))
+    }
+}
+
+#[cfg(test)]
+impl Receiver {
+    pub(crate) fn queue(&self) -> &Mutex<mpsc::Receiver<PointerEvent>> {
+        &self.0
     }
 }
 
@@ -284,8 +303,9 @@ mod tests {
         s.send(ev(1, 3, Pen, Down));
         s.send(ev(2, 3, Pen, Up));
         // Up, then nothing: an overflow later has no pen left to cancel.
+        s.send(ev(3, 1, Finger, Down));
         for t in 0..=QUEUE as u64 {
-            s.send(ev(3 + t, 1, Finger, Down));
+            s.send(ev(4 + t, 1, Finger, Move));
         }
         drain(&rx);
         s.send(ev(1_000, 2, Finger, Down));

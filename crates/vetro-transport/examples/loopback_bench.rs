@@ -81,8 +81,11 @@ fn info(frame_id: u32) -> FrameInfo {
 /// QUIC; also returns the datagram size quinn used, for the UDP run.
 async fn quic(frames: u32, bytes: usize, fec: u8) -> (Run, usize) {
     let local: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let t = Instant::now();
     let host_id = Identity::generate().unwrap();
     let client_id = Identity::generate().unwrap();
+    let identities = t.elapsed();
+    let t = Instant::now();
     let host = Host::bind(local, &host_id, [client_id.fingerprint()]).unwrap();
     let addr = host.local_addr().unwrap();
     let client = Client::bind(local, &client_id).unwrap();
@@ -91,6 +94,12 @@ async fn quic(frames: u32, bytes: usize, fec: u8) -> (Run, usize) {
         client.connect(addr, host_id.fingerprint(), None),
     );
     let (h, c) = (h.expect("host setup"), c.expect("client setup"));
+    // Session setup on loopback: bind both endpoints, QUIC + mutual TLS handshake, Hello exchange.
+    println!(
+        "quic: setup us: two identities={} bind+handshake+hello={}",
+        identities.as_micros(),
+        t.elapsed().as_micros()
+    );
 
     let rx = tokio::spawn(async move {
         let mut reassembler = Reassembler::new(ReassemblerConfig::for_refresh(120_000));

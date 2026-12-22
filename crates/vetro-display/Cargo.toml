@@ -20,6 +20,9 @@ windows = { version = "0.62.2", features = [
     "Win32_System_Threading",
 ] }
 
+[dev-dependencies]
+proptest = { version = "1.11.0", default-features = false, features = ["std"] }
+
 [[example]]
 name = "vdd_spike"
 test = true # its restore after a killed parent

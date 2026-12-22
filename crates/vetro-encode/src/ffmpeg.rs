@@ -476,3 +476,29 @@ impl Drop for Session {
 fn to_int(v: u32) -> Result<i32, Error> {
     i32::try_from(v).map_err(|_| Error(format!("{v} out of range")))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_size_ffmpeg_cannot_hold_is_refused_not_wrapped() {
+        assert_eq!(to_int(2960), Ok(2960));
+        assert_eq!(to_int(i32::MAX as u32), Ok(i32::MAX));
+        let e = to_int(1 << 31).unwrap_err().to_string();
+        assert!(e.contains("2147483648"), "{e}");
+    }
+
+    /// The engine's log has only this text to tell which of FFmpeg's calls failed.
+    #[test]
+    fn a_failed_ffmpeg_call_is_an_error_that_names_the_step() {
+        let Some(lib) = crate::hw_tests::lib() else {
+            return;
+        };
+        for ok in [0, 1] {
+            assert_eq!(check(lib, "frame pool", ok), Ok(()));
+        }
+        let e = check(lib, "frame pool", -22).unwrap_err().to_string();
+        assert!(e.contains("frame pool") && e.contains("-22"), "{e}");
+    }
+}

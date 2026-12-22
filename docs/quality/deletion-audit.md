@@ -2,7 +2,7 @@
 
 Goal from the owner: "delete half the codebase without breaking anything". Read by the lead as: delete as much as is *safe*, measured, not forced to 50 %. This file is the measurement. Measured on `main` at `1ef0a4f` (2026-12-21).
 
-**Result (updated 2026-12-22): no way was found to delete half the codebase without breaking anything. The experiment in §5 deleted 1,229 pieces of code one at a time; what could really be deleted is 25 lines of product code and 38 of duplicated test helpers, done in PR #142. Another 3.8 % (about 1,465 lines) can go once named events happen (§3). Nothing found suggests 50 % can be reached without removing features or tests.** Sections 1 to 4 are the first measurement, of 2026-12-21, with corrections marked.
+**Result (updated 2026-12-22): no way was found to delete half the codebase without breaking anything. The experiment in §5 deleted 1,229 pieces of code one at a time; what could really be deleted is 39 lines of product code and 38 of duplicated test helpers, done in PRs #142 and #166. Another 3.8 % (about 1,465 lines) can go once named events happen (§3). Nothing found suggests 50 % can be reached without removing features or tests.** Sections 1 to 4 are the first measurement, of 2026-12-21, with corrections marked.
 
 ## 1. Lines per area
 
@@ -61,7 +61,7 @@ Not candidates, though large: the HIL harness (`tools/hil`, 4,268 lines, the ADR
 | | Lines | Share of all 38,615 | Share of the 23,818 non-test lines |
 |---|---:|---:|---:|
 | Safe to delete on 2026-12-21, by this method | 0 | 0 % | 0 % |
-| Deleted in PR #142 after the experiment (§5) | 63 | 0.2 % | 0.1 % (25 lines) |
+| Deleted in PRs #142 and #166 after the experiment (§5) | 77 | 0.2 % | 0.2 % (39 lines) |
 | Can go when the events in §3 happen (1–3) | ~1,465 | 3.8 % | 6.2 % |
 | Needed for 50 % | 19,308 | 50 % | 81 % |
 
@@ -71,7 +71,7 @@ Why it is below 50 %: 38 % of the lines are tests, which are never cut. The rest
 
 The checks above look for names nobody uses. This one deletes code and asks the tests. `cargo-mutants` 27.1.0 replaces one function body at a time with a trivial value (or removes one match arm or one struct field), builds, and runs the tests, on GitHub runners ([`mutants.yml`](../../.github/workflows/mutants.yml)). "Noticed" means a named test failed or hung.
 
-**Runs.** [50944320663](../../../../actions/runs/50944320663) (commit `84e812c`): all 1,229 deletions, first against their own crate's tests on Linux, then the survivors against every crate's tests on Linux, then on Windows. [50979449957](../../../../actions/runs/50979449957): 205 of the 212 that had timed out, with a 300 s limit (cancelled before the last 7, which had all hung in a named test in the first run and count as hangs). [50988150705](../../../../actions/runs/50988150705) (commit `a138644`): the survivors again, after the changes of PR #142.
+**Runs.** [50944320663](../../../../actions/runs/50944320663) (commit `84e812c`): all 1,229 deletions, first against their own crate's tests on Linux, then the survivors against every crate's tests on Linux, then on Windows. [50979449957](../../../../actions/runs/50979449957): 205 of the 212 that had timed out, with a 300 s limit (cancelled before the last 7, which had all hung in a named test in the first run and count as hangs). [50988150705](../../../../actions/runs/50988150705) (commit `a138644`): the survivors again, after the changes of PR #142. [51038198966](../../../../actions/runs/51038198966): only the functions that PR #166 tests, on Windows, each against its own crate's tests.
 
 **Correction to the first run.** Its job `own (4)` is shown as cancelled because it hit the 58-minute limit, but all 100 of its deletions had finished. Its second and third stages had a real fault: the automatic 60 s limit cut off suites that were still passing (a passing suite takes up to 126 s). It reported 59 survivors; the true number was 226. The workflow now allows 300 s there.
 
@@ -87,15 +87,14 @@ The checks above look for names nobody uses. This one deletes code and asks the 
 
 | Group | Deletions | Decision |
 |---|---:|---|
-| Missing test | 83 | Tests added in PR #142; the last run shows a test now fails for each |
-| Missing test, added after the last run started | 2 | `Client::wait_idle`, `ClientLink::rtt`: the test passes, the deletion was not run again |
-| Unneeded code | 3 | Deleted: `HostSession::rtt`, `Tracker::rect`, a field equal to its default |
+| Missing test | 106 | Tests added in PR #142 (85) and PR #166 (21); a run shows that a test now fails for each |
+| Unneeded code | 4 | Deleted: `HostSession::rtt`, `Tracker::rect`, a field equal to its default, and the text of `ReassemblyError` (the client only counts a bad datagram; no product code printed it) |
 | Unneeded, not deleted here | 5 | `Layout::validate` and `with_vdd_primary` go with candidate 1; `Reassembler::buffered_bytes` serves only tests (the file was being changed in another task) |
-| Needs hardware or a desktop session | 91 | Virtual monitor, screen capture, encoder, pen and touch injection, tray window. CI runners do not have them, so no test there exercises this code. Not shown to be needed, and not shown to be unneeded |
+| Needs hardware or a desktop session | 89 | Virtual monitor, screen capture, encoder, pen and touch injection, tray window. CI runners do not have them, so no test there exercises this code. Not shown to be needed, and not shown to be unneeded |
 | Needs a real network | 11 | mDNS browse and advertise, LAN addresses, default route. `tests/discovery.rs` (ignored in CI) is the test for most of them; it was not run here |
 | Equivalent or not observable | 11 | Same value (`root_hint_subjects`), `Debug` text a trait requires, log lines, freed handles, thread priority, tables built earlier or later (`warm_up_fec`), a telemetry stream read only to free its window |
-| **Open: a test is missing** | 20 | In files another task was changing: `backend.rs`, `rate.rs` (`fec_percent`), `ffmpeg.rs` (`to_int`, `check`), `dda.rs` (`refused_for_now`), `d3d11.rs` (`bar_luma`), and the error texts of `vetro-encode`, `fragment.rs` and `reassembly.rs` |
 
+No survivor is listed any more as only lacking a test. The other groups come from reading the code, not from a run, so an entry can be wrong: `Lib::err` (2 deletions, FFmpeg's error text) was under "needs hardware" but needs only the FFmpeg files, which CI has; it is now tested.
 
 **By crate.** Lines are non-test Rust source with comments, at `84e812c`. "Protected" counts the lines of functions in which at least one deletion was noticed (after the new tests).
 
@@ -104,18 +103,18 @@ The checks above look for names nobody uses. This one deletes code and asks the 
 | apps/tray | 917 | 74 | 45 | 0 | 15 | 14 | 417 (45 %) | 0 | 0 | 0 |
 | crates/vetro-client | 2,920 | 168 | 84 | 9 | 9 | 66 | 894 (30 %) | 16 | 0 | 0 |
 | crates/vetro-display | 1,110 | 135 | 61 | 3 | 45 | 26 | 295 (26 %) | 0 | 0 | ~753 (candidate 1) |
-| crates/vetro-encode | 2,421 | 109 | 50 | 0 | 43 | 16 | 361 (14 %) | 0 | 0 | 0 |
+| crates/vetro-encode | 2,421 | 109 | 50 | 20 | 23 | 16 | 416 (17 %) | 0 | 0 | 0 |
 | crates/vetro-engine | 3,650 | 235 | 146 | 16 | 7 | 66 | 1,753 (48 %) | 0 | 29 | 0 |
 | crates/vetro-input | 764 | 62 | 37 | 11 | 10 | 3 | 329 (43 %) | 4 | 0 | ~604 (candidate 2) |
 | crates/vetro-ipc | 724 | 54 | 42 | 2 | 2 | 8 | 293 (40 %) | 0 | 0 | 0 |
-| crates/vetro-protocol | 1,660 | 94 | 55 | 13 | 4 | 22 | 468 (28 %) | 0 | 0 | 0 |
-| crates/vetro-transport | 1,556 | 157 | 67 | 6 | 5 | 78 | 402 (25 %) | 4 | 0 | 0 |
+| crates/vetro-protocol | 1,660 | 94 | 55 | 14 | 2 | 22 | 479 (28 %) | 14 | 0 | 0 |
+| crates/vetro-transport | 1,556 | 157 | 67 | 8 | 3 | 78 | 411 (26 %) | 4 | 0 | 0 |
 | tools/hil | 2,137 | 141 | 96 | 23 | 0 | 21 | 1,241 (58 %) | 1 | 9 | 0 |
-| **All** | **17,859** | **1,229** | **683** | **83** | **140** | **320** | **6,453 (36 %)** | **25** | **38** | **~1,357** |
+| **All** | **17,859** | **1,229** | **683** | **106** | **116** | **320** | **6,528 (36 %)** | **39** | **38** | **~1,357** |
 
-**The answer to "delete half the codebase without breaking anything": not done, and no way to do it was found.** The lines that could really go are 25 of product code (0.1 %) and 38 of duplicated test helpers. Besides the code above, `DiscoveredHost::socket_addrs` and `paired_hosts` went: tests noticed their deletion, but only their own tests called them (`paired_hosts` was replaced by `BrowseEvent.Found.refresh` in Kotlin).
+**The answer to "delete half the codebase without breaking anything": not done, and no way to do it was found.** The lines that could really go are 39 of product code (0.2 %) and 38 of duplicated test helpers. Besides the code above, `DiscoveredHost::socket_addrs` and `paired_hosts` went: tests noticed their deletion, but only their own tests called them (`paired_hosts` was replaced by `BrowseEvent.Found.refresh` in Kotlin).
 
-**What this proves.** At least 6,453 of 17,859 product lines (36 %) sit in functions that cannot be emptied without a test noticing. It is a lower bound.
+**What this proves.** At least 6,528 of 17,859 product lines (36 %) sit in functions that cannot be emptied without a test noticing. It is a lower bound.
 
 **What it does not prove.**
 - It does not prove that the other 64 % is needed: those lines are types, constants, imports, comments, unviable deletions and code only hardware can check. By itself the experiment does not rule out that half of the product code could go; together with §2 (no unused item found) and the rule that tests stay (§4), it found nothing near that.

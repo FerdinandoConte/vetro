@@ -21,8 +21,9 @@ use reed_solomon_simd::rate::{DefaultRateDecoder, RateDecoder};
 const DIRECT_MAX_MISSING: usize = 2;
 
 /// Solving costs `missing²` shard operations and the transform a few per position, so the first is
-/// used up to this ratio of the two (measured, #131).
-const SYNDROME_MAX_PER_POSITION: usize = 5;
+/// used up to this ratio of the two. Measured (#131): solving still wins at a ratio of 5.5 and loses
+/// at 7.1, with the positions rounded up to a power of two as below.
+const SYNDROME_MAX_PER_POSITION: usize = 6;
 
 /// Positions one frame can use: 256 (parity, rounded up) + `MAX_FRAGMENTS`, to a power of two.
 const MAX_POSITIONS: usize = 16_384;

@@ -11,7 +11,7 @@
 use crate::Error;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::thread::JoinHandle;
+use std::thread::Thread;
 use std::time::{Duration, Instant};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::SystemInformation::{
@@ -46,7 +46,7 @@ impl Shared {
 /// The thread that keeps the processor awake; dropping it ends the thread.
 pub struct Awake {
     shared: Arc<Shared>,
-    thread: Option<JoinHandle<()>>,
+    thread: Thread,
 }
 
 impl Awake {
@@ -79,7 +79,7 @@ impl Awake {
             .map_err(|e| Error(format!("keep-awake thread: {e}")))?;
         Ok(Self {
             shared,
-            thread: Some(thread),
+            thread: thread.thread().clone(),
         })
     }
 
@@ -87,19 +87,16 @@ impl Awake {
     pub fn frame(&self) {
         let until = self.shared.now_us() + HOLD.as_micros() as u64;
         self.shared.until_us.store(until, Ordering::Release);
-        if let Some(t) = &self.thread {
-            t.thread().unpark();
-        }
+        self.thread.unpark();
     }
 }
 
 impl Drop for Awake {
+    /// Does not wait for the thread: at the lowest priority it may not run for a long time on a busy
+    /// PC, and it owns all it uses.
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
-        if let Some(t) = self.thread.take() {
-            t.thread().unpark();
-            let _ = t.join();
-        }
+        self.thread.unpark();
     }
 }
 
@@ -257,7 +254,7 @@ mod tests {
         eprintln!("hybrid: {}", hybrid());
     }
 
-    /// A dropped helper ends at once, spinning or asleep.
+    /// The thread of a dropped helper ends, spinning or asleep, and the drop does not wait for it.
     #[test]
     fn drop_ends_the_thread() {
         for streaming in [false, true] {
@@ -265,9 +262,14 @@ mod tests {
             if streaming {
                 a.frame();
             }
+            let shared = Arc::downgrade(&a.shared);
             let t = Instant::now();
             drop(a);
-            assert!(t.elapsed() < Duration::from_secs(2));
+            // The thread holds the last reference.
+            while shared.strong_count() > 0 {
+                assert!(t.elapsed() < Duration::from_secs(10), "still running");
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
     }
 }

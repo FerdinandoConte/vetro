@@ -662,12 +662,16 @@ mod tests {
         );
     }
 
-    /// Waiting for a second report (#173) must not let a congested link queue more. The bounds
-    /// are what the rule before it gave (one report was enough); just under the target it cost
-    /// 33 ms, and one more report is 11 ms.
+    /// The queue when the first report of a delay rise cuts. Waiting for a second one (tried for
+    /// #173) costs up to 43 ms more, worst just above 0.7 × the target.
     #[test]
-    fn a_congested_link_queues_no_longer_than_before() {
-        for (kbps, bound_s) in [(10_000.0, 1.726), (30_000.0, 0.201), (45_000.0, 0.045)] {
+    fn a_congested_link_is_cut_at_the_first_report() {
+        for (kbps, bound_s) in [
+            (10_000.0, 1.726),
+            (30_000.0, 0.201),
+            (36_000.0, 0.118),
+            (45_000.0, 0.034),
+        ] {
             let (.., peak) = simulate(false, 200_000, |_| kbps, 20, 0);
             eprintln!("{kbps} kbit/s link: {:.0} ms of queue", peak * 1e3);
             assert!(peak <= bound_s, "{kbps} kbit/s: {peak:.3} s");

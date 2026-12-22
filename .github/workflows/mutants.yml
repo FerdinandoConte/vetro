@@ -24,7 +24,8 @@ env:
   DELETIONS: ': (replace .* with \(\)$|replace .* -> |delete match arm )'
   # Test code outside `#[cfg(test)]`, and the Android JNI and codec code, which only builds for Android.
   SKIP: --exclude **/invariants.rs --exclude **/hw_tests.rs --exclude crates/vetro-client/src/android/**
-  MUTANTS: --in-place --cap-lints=true --minimum-test-timeout 60
+  # A passing suite can take 126 s; the automatic limit is taken from the baseline, which may be a crate with few tests.
+  MUTANTS: --in-place --cap-lints=true
   # Files only compiled on Windows: linux skips them. Small `cfg(windows)` parts of other files survive on linux and are
   # tested on windows with the other survivors.
   WINDOWS_ONLY: >-
@@ -45,7 +46,7 @@ jobs:
       fail-fast: false
       max-parallel: 14 # leaves runners for the CI of other pull requests
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -60,7 +61,7 @@ jobs:
         run: |
           set -f # the globs are for cargo-mutants
           code=0
-          cargo mutants $MUTANTS $SKIP --exclude ${WINDOWS_ONLY// / --exclude } --re "$DELETIONS" --shard ${{ matrix.shard }}/10 -o "$RUNNER_TEMP/own" || code=$?
+          cargo mutants $MUTANTS $SKIP --exclude ${WINDOWS_ONLY// / --exclude } --minimum-test-timeout 60 --re "$DELETIONS" --shard ${{ matrix.shard }}/12 -o "$RUNNER_TEMP/own" || code=$?
           # 2 = some mutants survived, 3 = some timed out: both are results. Anything else (4: failing baseline) is an error.
           [[ $code == 0 || $code == 2 || $code == 3 ]]
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -102,7 +103,7 @@ jobs:
           python tools/mutants/survivors.py "$RUNNER_TEMP/survivors.toml" "${missed[@]}"
           set -f # the globs are for cargo-mutants
           code=0
-          cargo mutants $MUTANTS $SKIP --exclude ${WINDOWS_ONLY// / --exclude } --config "$RUNNER_TEMP/survivors.toml" --test-workspace=true --shard ${{ matrix.shard }}/14 -o "$RUNNER_TEMP/workspace" || code=$?
+          cargo mutants $MUTANTS $SKIP --exclude ${WINDOWS_ONLY// / --exclude } --config "$RUNNER_TEMP/survivors.toml" --test-workspace=true --timeout 300 --shard ${{ matrix.shard }}/14 -o "$RUNNER_TEMP/workspace" || code=$?
           # 2 = some mutants survived, 3 = some timed out: both are results. Anything else (4: failing baseline) is an error.
           [[ $code == 0 || $code == 2 || $code == 3 ]]
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -153,7 +154,7 @@ jobs:
           python tools/mutants/survivors.py "$RUNNER_TEMP/survivors.toml" "$RUNNER_TEMP/windows-only.txt" "${missed[@]}"
           set -f # the globs are for cargo-mutants
           code=0
-          cargo mutants $MUTANTS $SKIP --config "$RUNNER_TEMP/survivors.toml" --test-workspace=true --shard ${{ matrix.shard }}/28 -o "$RUNNER_TEMP/windows" || code=$?
+          cargo mutants $MUTANTS $SKIP --config "$RUNNER_TEMP/survivors.toml" --test-workspace=true --timeout 300 --shard ${{ matrix.shard }}/28 -o "$RUNNER_TEMP/windows" || code=$?
           # 2 = some mutants survived, 3 = some timed out: both are results. Anything else (4: failing baseline) is an error.
           [[ $code == 0 || $code == 2 || $code == 3 ]]
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

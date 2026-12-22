@@ -4,7 +4,6 @@ import android.app.Activity
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
-import android.graphics.Rect
 import android.graphics.Typeface
 import android.os.Build
 import android.os.Bundle
@@ -35,7 +34,7 @@ import kotlin.math.roundToInt
  * picture go to the PC ([InputMapper], unbuffered: every sample as the panel reports it); a
  * three-finger tap also shows or hides the HUD (ARCHITECTURE section 6.1). The PC's pointer is drawn
  * over the picture (it travels apart from the video), and a banner says when the PC shows its secure
- * desktop (M1-9).
+ * desktop (M1-9). Back, by gesture or key, ends the session and returns to [MainActivity] (#129).
  */
 class StreamActivity : Activity(), SurfaceHolder.Callback {
     companion object {
@@ -43,6 +42,7 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
         const val EXTRA_PORT = "port"
         const val EXTRA_FP = "fp"
         const val EXTRA_TOKEN = "token"
+        private const val BARS_SHOWN_MS = 3000L
     }
 
     private val ui = Handler(Looper.getMainLooper())
@@ -69,6 +69,8 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
     private var shapeGeneration = 0
     private var hotspotX = 0
     private var hotspotY = 0
+
+    private val rehideBars = Runnable { hideSystemBars() }
 
     // The Rust session thread is the only writer of state; reading it here is cheap, so poll.
     private val poll = object : Runnable {
@@ -161,8 +163,6 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
             addOnLayoutChangeListener { _, l, t, r, b, _, _, _, _ ->
                 val p = Letterbox.fit(r - l, b - t, streamW, streamH)
                 input.picture = p // the same rectangle the picture is drawn in
-                // Edge swipes over the picture are input, not system gestures (Android caps how much it honours).
-                systemGestureExclusionRects = listOf(Rect(p.left, p.top, p.left + p.width, p.top + p.height))
                 val lp = surfaceView.layoutParams
                 if (p.width > 0 && (lp.width != p.width || lp.height != p.height)) {
                     lp.width = p.width
@@ -174,6 +174,14 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
         // Touches start on the SurfaceView, which does not take them, so they come back to root.
         root.setOnTouchListener { _, ev -> onPointer(ev) }
         root.setOnHoverListener { _, ev -> input.onMotion(ev) }
+        // With BEHAVIOR_DEFAULT the bars a swipe reveals stay until we hide them again.
+        root.setOnApplyWindowInsetsListener { _, insets ->
+            ui.removeCallbacks(rehideBars)
+            if (insets.isVisible(WindowInsets.Type.statusBars()) || insets.isVisible(WindowInsets.Type.navigationBars())) {
+                ui.postDelayed(rehideBars, BARS_SHOWN_MS)
+            }
+            insets
+        }
         setContentView(root)
         root.requestUnbufferedDispatch(InputDevice.SOURCE_CLASS_POINTER) // once attached to the window
         hideSystemBars() // after setContentView: before it there is no decor view and the platform getter throws (issue #20)
@@ -210,7 +218,8 @@ class StreamActivity : Activity(), SurfaceHolder.Callback {
     private fun hideSystemBars() {
         window.insetsController?.let {
             it.hide(WindowInsets.Type.systemBars())
-            it.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            // Not the transient ("sticky") behaviour: Android turns the Back gesture off while it hides the bars (#129). API 30 has the same value as BEHAVIOR_SHOW_BARS_BY_SWIPE.
+            it.systemBarsBehavior = WindowInsetsController.BEHAVIOR_DEFAULT
         }
     }
 

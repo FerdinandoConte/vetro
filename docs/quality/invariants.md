@@ -100,12 +100,13 @@ Note on IPC-1: the RID is parsed with `u32::parse`, which also takes `+8192` or 
 | Id | Invariant | Where | Check | Status |
 |---|---|---|---|---|
 | A-1 | The letterboxed picture is inside the window, centred, fills one axis, and keeps the stream's ratio to within one pixel. | `Letterbox.kt:8` | `InvariantsTest.letterboxEverySmallSize` | proved (every window and stream size up to 24 × 24) |
-| A-2 | At native resolution a touch lands on the same pixel on the PC (`InputMapper.norm`, then the host's I-1 mapping); first and last pixel are 0 and 65 535; outside the picture it stays at the nearest edge. | `InputMapper.kt:55`, `vetro-input/src/lib.rs:50` | `InvariantsTest.everyPixelRoundTripsAtNativeResolution` | proved (every pixel, picture sizes 1..=64 and 1080, 1848, 2960, 16 384) |
+| A-2 | At native resolution a touch lands on the same pixel on the PC (`InputMapper.norm`, then the host's I-1 mapping); first and last pixel are 0 and 65 535; outside the picture it stays at the nearest edge. | `InputMapper.kt:58`, `vetro-input/src/lib.rs:50` | `InvariantsTest.everyPixelRoundTripsAtNativeResolution` | proved (every pixel, picture sizes 1..=64 and 1080, 1848, 2960, 16 384) |
 | A-3 | A pairing URI that is not well formed is refused. | `PairUri.kt:32` | existing `PairUriFuzzTest` | tested |
+| A-4 | Once a gesture is over nothing stays pressed on the PC, however Android ends each pointer: an up, one pointer cancelled alone (Android 12 and later) or the whole gesture cancelled (Android 11), also when a contact changes tool on the way or a pen hovers with its id (#134; the PC half is I-3). | `InputMapper.kt` `sample` | `InvariantsTest.nothingStaysPressedWhenAGestureEnds`, `InputMapperTest.aContactThatChangesToolEndsAsTheToolItBeganWith`, `aHoveringPenDoesNotTakeOverAFingerWithTheSameId` | tested (5 000 seeded random gestures) |
 
 ## Counts
 
-49 invariants: 19 proved (7 of them by Kani, 12 by an exhaustive check on their domain), 27 tested by property or example tests, 3 counterexamples, all fixed (#80 in PR #82; #136 and #137 in the PR that added this file), 0 not checked.
+50 invariants: 19 proved (7 of them by Kani, 12 by an exhaustive check on their domain), 28 tested by property or example tests, 3 counterexamples, all fixed (#80 in PR #82; #136 and #137 in the PR that added this file), 0 not checked.
 
 ## Kani
 

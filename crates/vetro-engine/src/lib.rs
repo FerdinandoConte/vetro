@@ -51,7 +51,7 @@ use telemetry::{FrameRecord, Record, Telemetry};
 use tokio::sync::{mpsc, watch};
 use vetro_display::{Error as DisplayError, Mode, Monitor, VirtualDisplay};
 use vetro_encode::backend;
-use vetro_encode::rate::RateController;
+use vetro_encode::rate::{CEILING_US, RateController};
 use vetro_ipc::{Device, PairingStarted, Settings, Status};
 use vetro_protocol::datagram::CursorPosition;
 use vetro_protocol::messages::{
@@ -105,6 +105,8 @@ struct Stream {
     rate: RateController,
     /// The peer's address if it is on the USB tethering cable ([`discovery::over_tether`]).
     usb_peer: Option<IpAddr>,
+    /// A report showed loss: until this host time the cable gets parity too.
+    lossy_until_us: Option<u64>,
     sent: Sent,
     /// The virtual monitor's name, for input mapping.
     monitor: Option<String>,
@@ -123,12 +125,19 @@ impl Stream {
         if let Some(kbps) = self.rate.on_feedback(fb, now_us, sent_kbps).bitrate_kbps {
             self.pump.set_bitrate(kbps);
         }
+        if fb.loss_permille > 0 {
+            self.lossy_until_us = Some(now_us.saturating_add(CEILING_US));
+        } else if self.lossy_until_us.is_some_and(|until| now_us >= until) {
+            self.lossy_until_us = None;
+        }
     }
 
-    /// FEC share of the next frame, sent to `peer`: none on the cable, rate control's on any other
-    /// link. A session QUIC migrates off the cable has another address, so it gets parity again.
+    /// FEC share of the next frame, sent to `peer`: none on the cable while the client reports no
+    /// loss, else rate control's. After a report with loss the cable goes back to none once
+    /// [`CEILING_US`] passed without another: until then every lost datagram would cost a
+    /// keyframe. A session QUIC migrates off the cable has another address, so it gets parity.
     fn fec_percent(&self, peer: IpAddr) -> u8 {
-        if self.usb_peer == Some(peer) {
+        if self.usb_peer == Some(peer) && self.lossy_until_us.is_none() {
             0
         } else {
             self.rate.fec_percent()
@@ -737,6 +746,7 @@ impl Engine {
             pump: Pump::start(source, self.clock)?,
             rate: RateController::new(kbps, live_retarget),
             usb_peer: usb.then_some(peer),
+            lossy_until_us: None,
             sent: Sent::new(self.clock.now_us()),
             monitor: monitor_name,
             overlay,
@@ -1304,6 +1314,7 @@ mod tests {
             pump: Pump::start(Box::new(MovingBars::new(60_000, CAP)), clock).unwrap(),
             rate: RateController::new(CAP, true),
             usb_peer: None,
+            lossy_until_us: None,
             sent: Sent::new(clock.now_us()),
             monitor: None,
             overlay: None,
@@ -1431,6 +1442,47 @@ mod tests {
             recovered |= key && complete;
         }
         assert!(recovered, "a whole keyframe follows the request");
+
+        // The client reports that loss: the next frame has parity, and a lost datagram is rebuilt.
+        let loss = LinkFeedback {
+            loss_permille: 10,
+            ..calm()
+        };
+        let now_us = engine.clock.now_us();
+        stream.as_mut().unwrap().on_feedback(&loss, now_us);
+        let (hd, complete, _) = one(&mut stream, &h, true).await;
+        assert!(hd.fec_parity > 0 && complete, "{hd:?}");
+    }
+
+    /// Parity on the cable follows the reports: none without loss, rate control's share from the
+    /// first report with loss until `CEILING_US` after the last one, then none again.
+    #[tokio::test]
+    async fn loss_on_usb_brings_parity_back_until_the_link_was_quiet() {
+        let peer: IpAddr = "10.42.0.129".parse().unwrap();
+        let mut st = moving_bars_stream(Clock::new());
+        st.usb_peer = Some(peer);
+        let mut fec_after = |now_us, loss_permille| {
+            let fb = LinkFeedback {
+                loss_permille,
+                ..calm()
+            };
+            st.on_feedback(&fb, now_us);
+            assert_ne!(st.rate.fec_percent(), 0);
+            (st.fec_percent(peer), st.rate.fec_percent())
+        };
+        assert_eq!(fec_after(1_000_000, 0).0, 0, "no loss");
+        assert_eq!(fec_after(2_000_000, 80), (16, 16), "rate control's share");
+        // Quiet for less than the period, then one more loss: the period starts again.
+        assert_eq!(fec_after(2_000_000 + CEILING_US - 1, 0), (5, 5));
+        let last = 2_000_000 + CEILING_US;
+        assert_eq!(fec_after(last, 1), (5, 5));
+        assert_eq!(fec_after(last + CEILING_US - 1, 0), (5, 5), "not before");
+        assert_eq!(
+            fec_after(last + CEILING_US, 0),
+            (0, 5),
+            "quiet for long enough"
+        );
+        assert_eq!(fec_after(last + CEILING_US + 100_000, 1), (5, 5), "again");
     }
 
     fn calm() -> LinkFeedback {

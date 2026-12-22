@@ -249,7 +249,7 @@ impl RateController {
 }
 
 /// Reed–Solomon parity for the measured loss: twice the loss, within [`FEC_MIN`]..=[`FEC_MAX`].
-/// Wi-Fi bounds; on USB tethering the engine sends no parity (section 7).
+/// On USB tethering the engine sends none while no loss is reported (section 7).
 pub fn fec_percent(loss_permille: u16) -> u8 {
     let twice_percent = u32::from(loss_permille).div_ceil(5);
     // Clamped to FEC_MAX, so it fits a u8.

@@ -486,21 +486,30 @@ mod tests {
     /// Our encoder gives the library's parity, and every method rebuilds the shards not in `have`.
     fn check(dec: &mut FecDecoder, all: &[u8], have: &[bool], data: usize, bytes: usize) {
         let enough = have.iter().filter(|h| **h).count() >= data;
-        let library = enough.then(|| library_recovers(all, have, data, bytes));
+        // The library takes milliseconds per decode in a debug build: over the 15 000 patterns of 9 and
+        // 10 shards that is a minute, so those are compared with the original data only.
+        let compare = !(9..=10).contains(&have.len());
+        let expected = enough.then(|| {
+            if compare {
+                library_recovers(all, have, data, bytes)
+            } else {
+                all[..data * bytes].to_vec()
+            }
+        });
         for method in [Method::Direct, Method::Syndrome, Method::Transform] {
             let mut got = all.to_vec();
             for (s, _) in got.chunks_exact_mut(bytes).zip(have).filter(|(_, h)| !**h) {
                 s.fill(0xEE);
             }
             let r = dec.recover_with(method, &mut got, have, data, bytes);
-            let Some(library) = &library else {
+            let Some(expected) = &expected else {
                 assert!(matches!(r, Err(Error::NotEnoughShards { .. })), "{have:?}");
                 continue;
             };
             r.unwrap();
             let n = data * bytes;
             assert!(
-                got[..n] == library[..] && got[..n] == all[..n],
+                got[..n] == expected[..] && got[..n] == all[..n],
                 "{method:?}: {data} data, {bytes} B, {have:?}"
             );
         }

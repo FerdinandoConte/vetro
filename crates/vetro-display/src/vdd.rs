@@ -1454,6 +1454,27 @@ mod tests {
     }
 
     #[test]
+    fn places_that_would_leave_a_gap_are_not_used() {
+        let hd = |id, x, y| (id, id, x, y, 1920, 1080);
+        // Dragged to the far side of the virtual monitor, 2960 pixels wide, which is now off.
+        let now = layout(&[hd(1, 0, 0), hd(2, 1920, 0)]);
+        assert!(now.moved_to(&[(1, 0, 0), (2, 4880, 0)]).is_none());
+        assert!(
+            now.moved_to(&[(1, 0, 0), (2, 1920, 1080)]).is_none(),
+            "a corner"
+        );
+        // The panel had 1920 pixels when the other one was put beside it.
+        let shrunk = layout(&[(1, 1, 0, 0, 1280, 720), hd(2, -1920, 0)]);
+        assert!(shrunk.moved_to(&[(1, 0, 0), (2, 1920, 0)]).is_none());
+        // The last of a chain need not touch the panel, but a second group must not exist.
+        let four = layout(&[hd(1, 0, 0), hd(2, 1920, 0), hd(3, 0, 1080), hd(4, 0, 2160)]);
+        let chain = [(1, 0, 0), (2, 1920, 0), (3, 3840, 0), (4, 3840, 1080)];
+        assert_eq!(four.moved_to(&chain).unwrap().places(vdd), chain);
+        let pairs = [(1, 0, 0), (2, 1920, 0), (3, 4880, 0), (4, 6800, 0)];
+        assert!(four.moved_to(&pairs).is_none());
+    }
+
+    #[test]
     fn removing_goes_back_to_how_the_monitor_was() {
         let dup = layout(&[PANEL, (VDD, 0, 0, 0, 1920, 1080)]);
         let ext = layout(&[PANEL_OWN, (VDD, 4, 2960, 0, 2960, 1848)]);

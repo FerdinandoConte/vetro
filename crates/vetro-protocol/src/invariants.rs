@@ -631,6 +631,9 @@ mod proofs {
         let data: usize = kani::any();
         let pct: u8 = kani::any();
         kani::assume(data >= 1 && data < usize::from(MAX_FRAGMENTS));
+        // True for every input (far below 2^64), so it excludes none: it spares the solver
+        // multiplying out.
+        kani::assume((data + 1) * usize::from(pct) == data * usize::from(pct) + usize::from(pct));
         let p = parity_count(data, pct);
         assert!(p <= 255);
         assert!(pct == 0 || p >= 1);

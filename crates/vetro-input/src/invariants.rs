@@ -125,32 +125,41 @@ mod tests {
 mod proofs {
     use crate::{Rect, axis};
 
-    /// `map` is `axis` on each side, so the two harnesses below hold for both coordinates.
-    #[kani::proof]
-    fn i1_map_is_axis_on_each_side() {
-        let r = Rect {
+    fn any_rect() -> Rect {
+        Rect {
             left: kani::any(),
             top: kani::any(),
             width: kani::any(),
             height: kani::any(),
-        };
-        let (vx, vy): (u16, u16) = (kani::any(), kani::any());
-        let (x, y) = r.map(vx, vy);
-        assert!(x == axis(r.left, r.width, vx) && y == axis(r.top, r.height, vy));
+        }
+    }
+
+    fn inside(origin: i32, size: u32, at: i32) -> bool {
+        let last = i64::from(origin) + i64::from(size.saturating_sub(1));
+        at >= origin && i64::from(at) <= last.min(i32::MAX.into())
+    }
+
+    // One harness per side: the solver needs minutes for each of these divisions.
+    #[kani::proof]
+    fn i1_any_x_maps_inside_any_rectangle() {
+        let r = any_rect();
+        assert!(inside(r.left, r.width, r.map(kani::any(), kani::any()).0));
     }
 
     #[kani::proof]
-    fn i1_any_position_maps_inside_any_rectangle() {
-        let (origin, size, v): (i32, u32, u16) = (kani::any(), kani::any(), kani::any());
-        let x = i64::from(axis(origin, size, v));
-        let last = i64::from(origin) + i64::from(size.saturating_sub(1));
-        assert!(x >= i64::from(origin) && x <= last.min(i32::MAX.into()));
+    fn i1_any_y_maps_inside_any_rectangle() {
+        let r = any_rect();
+        assert!(inside(r.top, r.height, r.map(kani::any(), kani::any()).1));
     }
 
     #[kani::proof]
     fn i1_positions_never_go_backwards() {
         let (origin, size, v): (i32, u32, u16) = (kani::any(), kani::any(), kani::any());
         kani::assume(v < u16::MAX);
+        // True for every input (nothing here reaches 2^64), so it excludes none: without it the
+        // solver spends its time on multiplying out and does not finish.
+        let span = u64::from(size.saturating_sub(1));
+        kani::assume(span * u64::from(v + 1) == span * u64::from(v) + span);
         assert!(axis(origin, size, v + 1) >= axis(origin, size, v));
     }
 }

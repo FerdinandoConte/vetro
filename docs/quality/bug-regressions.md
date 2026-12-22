@@ -80,13 +80,16 @@ before, so there is no pre-fix run), **pending** (waits on an open PR).
 | 36 | Yanked `serde`, `serde_core`, `serde_derive`, `pin-project-lite` in the lock file | PR #73, #74 / #59 | `Cargo.lock`, `deny.toml` (`yanked = "deny"`) | `cargo deny check` | gate | the gate catches it since PR #74 |
 | 37 | A frame more than 64 ids back read as a numbering restart, and a late fragment of the old numbering then as a second one: about a thousand frames falsely counted lost, plus a forced keyframe request | PR #82 / #80, ADR-0019 | `vetro-protocol/src/reassembly.rs`, `vetro-client/src/session.rs`, `src/feedback.rs` | `vetro-protocol/src/invariants.rs::p17_a_backward_jump_loses_nothing` (new); `reassembly::tests::a_backward_jump_with_a_frame_in_flight_changes_nothing`, `fragments_of_older_frames_change_nothing`; `tests/session.rs::frames_older_than_the_newest_are_ignored` | property | new, fails before (revert `80-restart-detection.patch`) / passes after. Evidence: `protocol-80-fails-before.txt` |
 | 38 | The PC's pointer flickered while it moved fast: moved by translation only, it was clipped by the window's transparent region, which Android recomputes only at a layout | #127 | `android/.../StreamActivity.kt` | none automatic; `overlay::tests::the_pointer_is_visible_exactly_when_the_last_position_said_so` rules out the Rust side and also passes before the fix | device-only | needs the real view tree and SurfaceFlinger; the project has no Robolectric. Manual step 13 |
+| 39 | Touch or pen stayed dead until the tablet reconnected, without a log line, when Windows refused the new synthetic device after a cancel | #175 | `vetro-input/src/win.rs` | `win::tests::touch_comes_back_after_its_device_could_not_be_made`, `the_pen_comes_back_after_its_device_could_not_be_made` (new) | example | new, fails before (revert `175-device-retry.patch`) / passes after. Evidence: `input-175-fails-before.txt` |
+| 40 | Input of an unpaired tablet was still injected while the session loop was busy (about 1 to 2 s with a client that does not read its control stream) | #175 | `vetro-engine/src/input.rs`, `src/lib.rs` | `input::tests::an_unpaired_device_injects_nothing_more_and_its_contacts_are_cancelled` (new); `regressions::only_the_unpaired_device_fails_the_input_check_and_at_once` (new, tests the API the fix added) | example | new, the first fails before (revert `175-unpair-and-rectangle.patch`) / both pass after. Evidence: `input-175-fails-before.txt` |
+| 41 | After a layout change during a gesture, moves still went to the old pixels, maybe on another monitor | #175 | `vetro-engine/src/input.rs` | `input::tests::a_monitor_that_moves_during_a_gesture_cancels_it` (new) | example | new, fails before (revert `175-unpair-and-rectangle.patch`) / passes after. Evidence: `input-175-fails-before.txt` |
 
 ## Counts
 
-- Bugs: 38: 32 in product code and the HIL harness, 3 in tests only, 3 in CI or dependencies.
-- New tests: 13 (11 property, 2 example), in rows 1, 2, 5, 7, 8, 13, 14, 15, 17, 25, 29, 30 and 37 (one property
-  covers both #26 rows).
-- Proven to fail on the pre-fix code: 12 of the 13 new tests (not the row 8 conversion, which the fix did not
-  change), plus 8 existing tests checked the same way (rows 9, 11, 13, 16, 17).
+- Bugs: 41: 35 in product code and the HIL harness, 3 in tests only, 3 in CI or dependencies.
+- New tests: 18 (11 property, 7 example), in rows 1, 2, 5, 7, 8, 13, 14, 15, 17, 25, 29, 30, 37 and 39-41 (one
+  property covers both #26 rows).
+- Proven to fail on the pre-fix code: 16 of the 18 new tests (not the row 8 conversion, which the fix did not
+  change, nor the second test of row 40, whose API came with the fix), plus 8 existing tests checked the same way (rows 9, 11, 13, 16, 17).
 - Device-only, covered by a manual step: rows 4, 8, 9 (view), 10, 11 (resize), 24 (timing), 38; row 12 still has no
   device to run on.

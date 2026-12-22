@@ -117,6 +117,11 @@ impl Tracker {
         self.rect = rect;
     }
 
+    /// What [`Tracker::set_rect`] set.
+    pub fn rect(&self) -> Option<Rect> {
+        self.rect
+    }
+
     /// No contact is down and the pen is out of range.
     pub fn idle(&self) -> bool {
         self.slots.iter().all(Option::is_none) && self.pen == PenState::Out

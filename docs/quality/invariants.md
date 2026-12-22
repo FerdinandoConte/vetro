@@ -66,6 +66,9 @@ Precondition of C-4, kept by the hardware and Android: one tool per pointer id, 
 | I-2 | Pen pressure maps into `0..=1024`, 0 to 0 and 65 535 to 1024, never backwards; a pen not in contact reports 0. | `track.rs:337` | `i2_every_pressure_maps_into_the_windows_range` | proved (all 65 536 pressures) |
 | I-3 | No contact stays down: every frame lists every live contact, a refused injection cancels what Windows has, and `cancel_all` leaves nothing. | `track.rs:178`, `:236` | existing `nothing_stays_down_and_every_frame_is_valid` | tested |
 | I-4 | Client time going back is refused. | `track.rs:137` | existing `a_client_time_that_goes_back_is_refused` | tested (example) |
+| I-5 | A synthetic device that Windows refused to make again is tried again while input comes, at most once per second, with one log line for each time it is lost (#175). | `win.rs` `Slot::make` | `touch_comes_back_after_its_device_could_not_be_made`, `the_pen_comes_back_…` | tested (example) |
+| I-6 | After an unpair no batch of that device is injected and its contacts are cancelled, whatever the session loop is doing; another device's unpair changes nothing. | `vetro-engine/src/input.rs` `run`, `lib.rs` `paired_check` | `an_unpaired_device_injects_nothing_more_and_its_contacts_are_cancelled`, `only_the_unpaired_device_fails_the_input_check_and_at_once` | tested (example). A batch being injected during the unpair still ends |
+| I-7 | A batch is mapped to the rectangle the monitor has when the batch starts; if that changed, what was down is cancelled first. | `vetro-engine/src/input.rs` `run` | `a_monitor_that_moves_during_a_gesture_cancels_it` | tested (example). A change while a batch is injected shows at the next one |
 
 ## Tray IPC (`crates/vetro-ipc`, engine side `crates/vetro-engine/src/ipc.rs`)
 
@@ -106,7 +109,7 @@ Note on IPC-1: the RID is parsed with `u32::parse`, which also takes `+8192` or 
 
 ## Counts
 
-50 invariants: 19 proved (7 of them by Kani, 12 by an exhaustive check on their domain), 28 tested by property or example tests, 3 counterexamples, all fixed (#80 in PR #82; #136 and #137 in the PR that added this file), 0 not checked.
+53 invariants: 19 proved (7 of them by Kani, 12 by an exhaustive check on their domain), 31 tested by property or example tests, 3 counterexamples, all fixed (#80 in PR #82; #136 and #137 in the PR that added this file), 0 not checked.
 
 ## Kani
 

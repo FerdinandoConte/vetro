@@ -60,7 +60,7 @@ Also measured live on the real desktop (2026-12-20, [#23](https://github.com/Fer
 
 ## Known limitations
 - **Administrator windows ignore touch and pen** (Task Manager, installers, UAC prompts): Windows blocks input from a normal program into them (UIPI). A privileged service lifts this later ([ADR-0009](docs/adr/0009-input-injection.md)).
-- **Password, PIN and UAC screens are not shown:** Windows does not allow copying the secure desktop, so the tablet keeps the last picture and shows a banner until you close the prompt. The lock screen (Win+L) is shown normally.
+- **Password, PIN and UAC screens are not shown:** Windows does not allow copying the secure desktop, so the tablet keeps the last picture and shows a banner until you close the prompt. While the PC is locked (Win+L) the tablet is black: Windows shows the lock screen only on the primary display.
 - **No glass-to-glass number yet**, and no USB number: see above.
 - **USB tethering** ([#28](https://github.com/FerdinandoConte/vetro/issues/28), in review) needs a one-time administrator step so Windows does not send your Internet traffic through the tablet.
 - **The virtual monitor after a PC restart** with a tablet connected is not measured ([ADR-0021](docs/adr/0021-vdd-control-through-windows.md)). If a monitor nobody sees stays on, press **Win+P** and choose **PC screen only**.

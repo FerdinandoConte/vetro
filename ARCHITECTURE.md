@@ -121,7 +121,7 @@ Service-level objectives (G2G): **USB p50 ≤ 20 ms, p99 ≤ 40 ms; Wi-Fi (5/6 G
 
 ### 5.4 Input injector
 - Touch: `CreateSyntheticPointerDevice(PT_TOUCH, 10 contacts)`; pen: `CreateSyntheticPointerDevice(PT_PEN, 1)`; events via `InjectSyntheticPointerInput` with pressure, tilt, rotation, hover (in-range without contact), barrel and eraser buttons.
-- Coordinates arrive normalised to [0, 1] of the virtual monitor and are mapped to its desktop rectangle in physical pixels (the injecting thread is Per-Monitor-V2 DPI aware; the rectangle is read again at the start of every gesture, see below).
+- Coordinates arrive normalised to [0, 1] of the virtual monitor and are mapped to its desktop rectangle in physical pixels (the injecting thread is Per-Monitor-V2 DPI aware; the rectangle is read again before every batch, see below).
 - Runs on its own high-priority thread fed by its own QUIC stream, never queued behind video.
 - MVP runs unprivileged: injection into elevated windows is blocked by UIPI. A privileged Windows service lifts this in v1.0.
 

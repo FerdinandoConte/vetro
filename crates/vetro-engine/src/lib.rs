@@ -118,15 +118,27 @@ impl Stream {
     /// Rate control input: one client report plus what the host sent over the same time.
     fn on_feedback(&mut self, fb: &vetro_protocol::messages::LinkFeedback, now_us: u64) {
         let sent_kbps = self.sent.kbps(now_us);
-        if let Some(kbps) = self.rate.on_feedback(fb, now_us, sent_kbps).bitrate_kbps {
+        let mut fb = fb.clone();
+        if fb.delay_gradient_us > 0 {
+            // The client's delay starts at the capture: take out what the PC itself added (#173).
+            fb.delay_gradient_us = (fb.delay_gradient_us - self.sent.rise_us).max(0);
+        }
+        if let Some(kbps) = self.rate.on_feedback(&fb, now_us, sent_kbps).bitrate_kbps {
             self.pump.set_bitrate(kbps);
         }
     }
 }
 
-/// What the host sent between two `LinkFeedback`s, for the app-limited rule.
+/// What the host sent between two `LinkFeedback`s: how much, for the app-limited rule, and how
+/// long after the capture, to tell the PC's delay from the link's.
 struct Sent {
     bytes: u64,
+    /// Shortest capture → send among the window's frames, as the client takes the shortest delay.
+    delay_us: Option<u64>,
+    /// The same of the last window that had a frame.
+    last_delay_us: Option<u64>,
+    /// How much it rose in the last measured window, 0 when it fell.
+    rise_us: i32,
     /// Start of the window (host clock).
     since_us: u64,
     /// The last measurement.
@@ -137,9 +149,17 @@ impl Sent {
     fn new(now_us: u64) -> Self {
         Self {
             bytes: 0,
+            delay_us: None,
+            last_delay_us: None,
+            rise_us: 0,
             since_us: now_us,
             kbps: 0,
         }
+    }
+
+    fn frame(&mut self, bytes: usize, delay_us: u64) {
+        self.bytes += bytes as u64;
+        self.delay_us = Some(self.delay_us.map_or(delay_us, |d| d.min(delay_us)));
     }
 
     /// The sent rate for a report taken at `now_us`. Reports closer together than half an
@@ -151,6 +171,12 @@ impl Sent {
         if dt >= u64::from(LINK_FEEDBACK_INTERVAL_US / 2) {
             self.kbps = u32::try_from(self.bytes * 8_000 / dt).unwrap_or(u32::MAX);
             (self.bytes, self.since_us) = (0, now_us);
+            self.rise_us = 0;
+            if let Some(d) = self.delay_us.take() {
+                let rise = d.saturating_sub(self.last_delay_us.unwrap_or(d));
+                self.rise_us = i32::try_from(rise).unwrap_or(i32::MAX);
+                self.last_delay_us = Some(d);
+            }
         }
         self.kbps
     }
@@ -737,7 +763,8 @@ impl Engine {
         let send_us = self.clock.now_us();
         let out = match res {
             Ok(datagrams) => {
-                stream.sent.bytes += frame.data.len() as u64;
+                let own_delay_us = send_us.saturating_sub(frame.meta.capture_us);
+                stream.sent.frame(frame.data.len(), own_delay_us);
                 stream.rate.set_live(frame.meta.bitrate_kbps, send_us);
                 // Host frame times go to the JSONL only (the HIL harness reads them there);
                 // sending them on the telemetry stream (`TelemetryMessage::HostFrame`) would put

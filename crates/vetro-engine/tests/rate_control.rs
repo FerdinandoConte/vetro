@@ -15,6 +15,8 @@ use vetro_client::clock::Clock;
 use vetro_client::session::{self, Config as ClientConfig};
 use vetro_client::telemetry::Stats;
 use vetro_client::{Decoder, DecoderError, DecoderEvents};
+#[cfg(windows)]
+use vetro_encode::mmcss::{Mmcss, TASK};
 use vetro_engine::{Config, Engine};
 use vetro_protocol::datagram::FrameInfo;
 use vetro_protocol::messages::{Configure, Display, Profile};
@@ -51,6 +53,10 @@ impl Decoder for NullDecoder {
 /// A relay between one client and the host. Client → host passes at once; host → client goes
 /// through a FIFO drained at `kbps` (token bucket, 10 ms burst) and dropped at the tail beyond
 /// 250 ms of queue, like a congested Wi-Fi hop.
+///
+/// Its threads stand in for the network, which a busy PC does not slow down, so on Windows they
+/// run above normal-priority programs. Otherwise they wake every 70-110 ms under load and, with
+/// 10 ms of burst, carry a tenth of the capacity: the bitrate rightly went to the floor (#173).
 struct Relay {
     addr: SocketAddr,
     kbps: Arc<AtomicU32>,
@@ -77,6 +83,8 @@ impl Relay {
         // Client → host.
         let (f, u, c, st) = (front.clone(), up.clone(), client.clone(), stop.clone());
         threads.push(std::thread::spawn(move || {
+            #[cfg(windows)]
+            let _hot = Mmcss::register(TASK);
             let mut buf = vec![0; 65_536];
             while !st.load(Relaxed) {
                 if let Ok((n, from)) = f.recv_from(&mut buf) {
@@ -88,6 +96,8 @@ impl Relay {
         // Host → queue.
         let (u, q, k, st) = (up.clone(), queue.clone(), kbps.clone(), stop.clone());
         threads.push(std::thread::spawn(move || {
+            #[cfg(windows)]
+            let _hot = Mmcss::register(TASK);
             let mut buf = vec![0; 65_536];
             while !st.load(Relaxed) {
                 if let Ok(n) = u.recv(&mut buf) {
@@ -103,6 +113,8 @@ impl Relay {
         // Queue → client, at the capacity.
         let (f, q, k, st) = (front, queue, kbps.clone(), stop.clone());
         threads.push(std::thread::spawn(move || {
+            #[cfg(windows)]
+            let _hot = Mmcss::register(TASK);
             let (mut credit, mut last) = (0.0f64, Instant::now());
             while !st.load(Relaxed) {
                 std::thread::sleep(Duration::from_millis(1));

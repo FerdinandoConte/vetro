@@ -12,7 +12,10 @@
 //!   an unused target is not probed up either. The next busy report decides.
 //! - **Overuse** (delay grew by [`OVERUSE_US`] or more, or loss before FEC reached
 //!   [`HEAVY_LOSS_PERMILLE`]): back off to [`BACKOFF`] × the lower of the target and the
-//!   received rate, never below half the target in one step. A cut opens a hold of
+//!   received rate, never below half the target in one step. A delay rise alone needs two
+//!   reports in a row: in one report it is as often a hiccup (a busy PC, Wi-Fi) that the next
+//!   report takes back (#173). Heavy loss, or less than [`SHORTFALL`] of the sent rate
+//!   arriving, cuts at the first report. A cut opens a hold of
 //!   [`HOLD_US`] (no probing) and a ceiling at the rate the link delivered while congested:
 //!   probing stops at [`CEILING_MARGIN`] × that ceiling for [`CEILING_US`].
 //! - **No compounding:** the next cut waits until the last one is live in the encoder and one
@@ -44,6 +47,9 @@ pub const OVERUSE_US: i32 = 2_000;
 /// Loss before FEC (per mille) that counts as congestion even without a delay signal: above
 /// this the 25 % FEC ceiling is close to overwhelmed.
 pub const HEAVY_LOSS_PERMILLE: u16 = 100;
+/// Below this share of the sent rate arriving, a delay rise is a queue at the first report. Not
+/// closer to 1: the host and the client count over windows a frame or two apart.
+pub const SHORTFALL: f64 = 0.7;
 /// Back-off factor applied to the delivered rate.
 pub const BACKOFF: f64 = 0.85;
 /// Largest cut in one report: never below this fraction of the current target.
@@ -165,8 +171,10 @@ impl RateController {
             let measured_at_last_cut = (self.live == self.applied
                 && now_us >= self.live_us.saturating_add(interval))
                 || now_us >= self.applied_us.saturating_add(ACTUATOR_TIMEOUT_US);
-            let allowed =
-                measured_at_last_cut && (now_us >= self.hold_until_us || self.last_overuse);
+            let plain = fb.loss_permille >= HEAVY_LOSS_PERMILLE
+                || received < f64::from(sent_kbps) * SHORTFALL;
+            let allowed = measured_at_last_cut
+                && (self.last_overuse || (plain && now_us >= self.hold_until_us));
             self.last_overuse = true;
             if allowed {
                 // Never above what the encoder was told: a waiting increase is not a base.

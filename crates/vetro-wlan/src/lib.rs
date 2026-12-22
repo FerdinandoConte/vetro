@@ -101,6 +101,10 @@ impl Drop for Wlan {
 /// Media streaming mode, requested until this is dropped.
 pub struct Streaming(Wlan);
 
+// SAFETY: nothing can be called through a shared `Streaming`: it has no `&self` method, and its
+// field is private.
+unsafe impl Sync for Streaming {}
+
 impl Streaming {
     /// Fails when the adapter is not connected or Windows refuses.
     pub fn start(adapter: &str) -> Result<Self> {

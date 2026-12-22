@@ -650,6 +650,25 @@ async fn drain_host_telemetry(link: &ClientLink) {
 mod tests {
     use super::*;
 
+    /// The app shows these texts.
+    #[test]
+    fn errors_say_what_went_wrong() {
+        let decoder = DecoderError {
+            what: "configure",
+            code: -38,
+        };
+        for (e, says) in [
+            (Error::Protocol("two hellos"), "two hellos"),
+            (Error::Decoder(decoder), "configure (-38)"),
+            (
+                Error::Transport(vetro_transport::Error::Timeout),
+                "timed out",
+            ),
+        ] {
+            assert!(e.to_string().contains(says), "{e}");
+        }
+    }
+
     #[test]
     fn a_telemetry_message_a_full_queue_refuses_is_counted() {
         let (tel, _rx) = mpsc::channel(1);

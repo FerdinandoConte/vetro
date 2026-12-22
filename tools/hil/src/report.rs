@@ -502,6 +502,7 @@ pub fn baseline_summary(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analyze::tests::base;
     use crate::analyze::{
         BaseRun, BaseStage, CapRow, Drops, Episode, GateRow, Keyframes, Phase, Silence,
         quic_overhead,
@@ -571,16 +572,6 @@ mod tests {
         }
     }
 
-    fn base(p99: f64, p99_spread: f64) -> BaseStage {
-        BaseStage {
-            n: 14_000,
-            p50: p99,
-            p95: p99,
-            p99,
-            p99_spread,
-        }
-    }
-
     fn gate(verdict: Verdict) -> Gate {
         Gate {
             verdict,
@@ -641,6 +632,19 @@ mod tests {
             pattern: "gpu-bars",
             setup,
         }
+    }
+
+    #[test]
+    fn a_stage_missing_from_the_run_is_flagged_and_microseconds_are_whole() {
+        let mut g = gate(Verdict::Unconfirmed);
+        g.rows[1].base = Some(base(1.0, 0.2));
+        g.rows[1].regressed = true;
+        let s = setup();
+        let md = |g: &Gate| render(&run(&s), &[], &analysis(), None, g, &quic_overhead(&[]));
+        assert!(md(&g).contains("| MISSING |"));
+        g.verdict = Verdict::Noisy;
+        assert!(md(&g).contains("| missing (not gated) |"));
+        assert_eq!((usec(Some(12.4)), usec(None)), ("12".into(), "–".into()));
     }
 
     fn md(verdict: Verdict, guards: &[Guard]) -> String {

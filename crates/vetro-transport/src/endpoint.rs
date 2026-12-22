@@ -586,10 +586,6 @@ impl HostSession {
         Ok(self.conn.send_datagram(Bytes::copy_from_slice(dgram))?)
     }
 
-    pub fn rtt(&self) -> Duration {
-        self.conn.rtt()
-    }
-
     /// Resolves when the session ends, with the reason.
     pub async fn closed(&self) -> Error {
         self.conn.closed().await.into()
@@ -879,6 +875,36 @@ mod tests {
         );
         assert!(h.unwrap().newly_paired && c.is_ok());
         assert_eq!(r.host.paired(), vec![good_id.fingerprint()]);
+    }
+
+    /// Closing the host tells every client, and `wait_idle` waits for them: the process may exit
+    /// only after the close packets have left.
+    #[tokio::test]
+    async fn closing_the_host_ends_its_sessions_and_wait_idle_waits_for_them() {
+        let (id, c) = client();
+        let r = rig(&[id.fingerprint()]);
+        let (h, s) = tokio::join!(
+            async { r.host.accept().await.unwrap().establish().await },
+            c.connect(r.addr, r.host_id.fingerprint(), None),
+        );
+        let (_h, s) = (h.unwrap(), s.unwrap());
+        let idle = tokio::time::timeout(Duration::from_millis(200), r.host.wait_idle()).await;
+        assert!(idle.is_err(), "a session is open");
+        let idle = tokio::time::timeout(Duration::from_millis(200), c.wait_idle()).await;
+        assert!(idle.is_err(), "for the client too");
+        assert!(
+            s.rtt() > Duration::ZERO,
+            "keyframe requests are paced by it"
+        );
+        r.host.close();
+        let end = tokio::time::timeout(Duration::from_secs(5), s.closed()).await;
+        assert!(
+            matches!(&end, Ok(Error::Connection(quinn::ConnectionError::ApplicationClosed(a)))
+                if a.error_code == close_code::NORMAL.into()),
+            "{end:?}"
+        );
+        let idle = tokio::time::timeout(Duration::from_secs(10), r.host.wait_idle()).await;
+        assert!(idle.is_ok(), "every session has ended");
     }
 
     #[tokio::test]

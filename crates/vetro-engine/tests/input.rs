@@ -2,6 +2,9 @@
 //! injector mapped to the virtual monitor's rectangle, every contact still down is cancelled when the session ends, and each batch is in
 //! the telemetry file. A fake display and a fake injector: nothing touches the PC.
 
+mod common;
+
+use common::scratch;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use vetro_display::{Error as DisplayError, Mode, Monitor, Preset, Snapshot, VirtualDisplay};
@@ -117,8 +120,7 @@ async fn configure(c: &mut ClientSession) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn touches_reach_the_monitor_and_end_with_the_session() {
-    let dir = std::env::temp_dir().join(format!("vetro-input-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = scratch("input");
     let jsonl = dir.join("t.jsonl");
     let cfg = Config {
         bind: "127.0.0.1:0".parse().unwrap(),

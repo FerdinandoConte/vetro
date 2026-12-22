@@ -581,7 +581,6 @@ pub fn scripted(t: &Telemetry, warmup_us: u64) -> Scripted {
             host: std::mem::take(&mut host[p]),
             client: t.client.clone(),
             clock: t.clock.clone(),
-            link: Vec::new(),
             ..Telemetry::default()
         };
         Phase {
@@ -1202,7 +1201,7 @@ pub fn baseline_from(runs: &[BaselineRun]) -> Result<Option<TransportBaseline>, 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::parse::{ClientFrame, LinkReport, Policy, RunInfo};
     use proptest::prelude::*;
@@ -1280,6 +1279,25 @@ mod tests {
             .unwrap()
             .1
             .unwrap()
+    }
+
+    #[test]
+    fn names_and_budgets_follow_the_architecture() {
+        for t in [Transport::Usb, Transport::Wifi] {
+            assert_eq!(Transport::parse(t.key()), Some(t));
+        }
+        assert_eq!(Transport::parse("USB"), None);
+        let budget = |t| STAGES.map(|s| budget_p50_ms(t, s));
+        let five = Some(5.0);
+        assert_eq!(
+            budget(Transport::Usb),
+            [Some(1.5), five, None, Some(1.5), None, five, five, None]
+        );
+        assert_eq!(budget(Transport::Wifi)[TRANSPORT], Some(6.0));
+        assert_eq!(
+            STAGES.map(host_only),
+            [true, true, true, false, false, false, false, false]
+        );
     }
 
     #[test]
@@ -1761,7 +1779,7 @@ mod tests {
         })
     }
 
-    fn base(p99: f64, p99_spread: f64) -> BaseStage {
+    pub(crate) fn base(p99: f64, p99_spread: f64) -> BaseStage {
         BaseStage {
             n: 14_000,
             p50: p99,

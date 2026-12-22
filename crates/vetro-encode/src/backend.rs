@@ -382,7 +382,28 @@ mod tests {
         );
         let m = Backend::Mf.options(Profile::H264High);
         assert_eq!(opt(&m, "scenario"), Some("display_remoting"));
-        assert_eq!(opt(&m, "profile"), Some("100"));
+        // FFmpeg's AV_PROFILE_* numbers: the profile the client was told it gets.
+        for (p, id) in [
+            (Profile::H264ConstrainedBaseline, "578"),
+            (Profile::H264Main, "77"),
+            (Profile::H264High, "100"),
+            (Profile::HevcMain, "1"),
+        ] {
+            assert_eq!(opt(&Backend::Mf.options(p), "profile"), Some(id), "{p:?}");
+        }
+    }
+
+    /// Wrong here, an encoder is opened on frames it cannot read, or a bitrate change is sent to
+    /// an encoder that ignores it.
+    #[test]
+    fn only_qsv_needs_mapped_frames_and_only_nvenc_retargets_in_place() {
+        use Backend::{Amf, Mf, Nvenc, Qsv};
+        let which = |f: fn(Backend) -> bool| [Qsv, Nvenc, Amf, Mf].map(f);
+        assert_eq!(
+            which(Backend::takes_d3d11_frames),
+            [false, true, true, true]
+        );
+        assert_eq!(which(Backend::retargets_live), [false, true, false, false]);
     }
 
     #[test]

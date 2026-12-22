@@ -2,7 +2,7 @@
 
 Goal from the owner: "delete half the codebase without breaking anything". Read by the lead as: delete as much as is *safe*, measured, not forced to 50 %. This file is the measurement. Measured on `main` at `1ef0a4f` (2026-12-21).
 
-**Result: the code that can go today without losing a feature, a test, a safety check or a measuring tool for an open risk is 0 % of the codebase. Another 3.9 % (about 1,500 lines) can go once named events happen (table below). 50 % cannot be reached without removing features or tests.**
+**Result (updated 2026-12-22): no, half the codebase cannot go. The experiment in §5 deleted 1,229 pieces of code one at a time; what could really be deleted is 25 lines of product code and 38 of duplicated test helpers, done in PR #142. Another 3.8 % (about 1,465 lines) can go once named events happen (§3). 50 % cannot be reached without removing features or tests.** Sections 1 to 4 are the first measurement, of 2026-12-21, with corrections marked.
 
 ## 1. Lines per area
 
@@ -33,7 +33,7 @@ Shares: product code with its comments 57.1 %, tests 38.3 %, examples 4.6 %. Tes
 | Check | Method | Finding |
 |---|---|---|
 | Private dead code | rustc's `dead_code` lint, enforced by `cargo clippy --all-targets -- -D warnings` in CI | Nothing. One `allow`: `crates/vetro-encode/src/lib.rs:18` `#[cfg_attr(not(windows), allow(dead_code))] mod retry`, needed because the retry is only called on Windows. |
-| Unused `pub` items (rustc does not warn) | Every `pub fn/struct/enum/trait/const/static/type` in non-test code; its name counted as a word in non-test Rust and Kotlin code | No item is unused. Six are used only by tests or examples: `socket_addrs` (client discovery), `buffered_bytes` (reassembly, PR #82's file), `send_raw`, `accept_stream`, `send_raw_datagram` (transport test hooks that send malformed input to the trust boundary) and `with_vdd_primary` (only `vdd_spike`, see §3). About 40 lines together; the transport hooks are how the security tests reach the boundary, so they stay. |
+| Unused `pub` items (rustc does not warn) | Every `pub fn/struct/enum/trait/const/static/type` in non-test code; its name counted as a word in non-test Rust and Kotlin code | No item is unused *(corrected by §5: a name count misses a method whose name another type also has, `HostSession::rtt` and `Tracker::rect`, and a function only its own test calls, `paired_hosts`; all three are deleted)*. Six are used only by tests or examples: `socket_addrs` (client discovery, deleted in PR #142), `buffered_bytes` (reassembly, PR #82's file), `send_raw`, `accept_stream`, `send_raw_datagram` (transport test hooks that send malformed input to the trust boundary) and `with_vdd_primary` (only `vdd_spike`, see §3). About 40 lines together; the transport hooks are how the security tests reach the boundary, so they stay. |
 | Unused dependencies | Each entry in each crate's `[dependencies]`, `[dev-dependencies]`, `[build-dependencies]` and target tables, searched as an identifier in that crate's Rust files; workspace dependencies against the crates that inherit them | None unused. |
 | Duplicate dependency versions | `cargo tree --workspace --duplicates` | Only third-party transitive pairs (`base64`, `getrandom`, `jni-sys`, `miniz_oxide`, …). Not our code; removing them means changing or dropping a direct dependency. |
 | Duplicated code | Sliding window of 8 normalised non-blank, non-comment lines over all Rust files | About 1 % of the code. Largest repeats: the `ServerCertVerifier`/`ClientCertVerifier` method pairs in `vetro-transport/src/verify.rs` (each trait needs its own, security code), the engine tests' engine-plus-paired-client setup (8 sites, each with a different config), the test helpers `field` (4 copies), `scratch` (3) and `unhex` (2), and the 15-line `Clock` in both `vetro-client/src/clock.rs` and `vetro-engine/src/source.rs`. |
@@ -50,9 +50,9 @@ Shares: product code with its comments 57.1 %, tests 38.3 %, examples 4.6 %. Tes
 | 1 | `crates/vetro-display/examples/vdd_spike.rs`, `Layout::with_vdd_primary`, the example's `[[example]]` and dev-dependency tables | ~753 | R5 is settled (ADR-0021) | It holds its own test (`test = true`: the restore after a killed parent) | High. It is the only tool that measures R10 (`--primary`, DWM rate with the virtual monitor primary). R10 is open and waits for the owner's decision on making the virtual monitor primary; if the answer is yes, `with_vdd_primary` moves into the engine instead. | R10 is closed by the owner's decision |
 | 2 | `crates/vetro-input/examples/inject_probe.rs` and its dev-dependency table | ~604 | M1-10 is done | The measured numbers in ARCHITECTURE §5.4 come from it | Medium. M1-10's device checks are still pending, and the probe is the only way to measure again what Windows delivers after a Windows update. | M1 is tagged and the ARCHITECTURE input numbers are frozen |
 | 3 | `tools/spikes/aoa-probe.ps1` | 108 | M0-7 spike, already recorded in ADR-0016 | The ADR's evidence | Medium. ADR-0016 is still Proposed and M2 starts with an AOA pre-spike that can reuse it. | ADR-0016 is accepted or replaced at the M2 pre-spike |
-| 4 | Engine test helpers `field`, `scratch`, `unhex` into one `tests/common/mod.rs` | ~30 net | Same bodies in 2–4 files | Every engine test still runs | Low for behaviour, but the files are the ones goals 3 and 4 and #130 add tests to now: a merge conflict for each. | Goals 3 and 4 have landed |
+| 4 | Engine test helpers `field`, `scratch`, `unhex` into one `tests/common/mod.rs` | ~30 net | Same bodies in 2–4 files | Every engine test still runs | Low for behaviour, but the files are the ones goals 3 and 4 and #130 add tests to now: a merge conflict for each. | **Done in PR #142** (29 lines net) |
 | 5 | One `Clock` instead of two | ~15 | Same 15 lines in client and engine | Client and engine tests | Low, but the only shared crate is `vetro-protocol`, which is the wire format; a clock does not belong there. Not recommended. | Not planned |
-| | **Total** | **~1,510** | | | | |
+| | **Total still to go (1 to 3)** | **~1,465** | | | | |
 
 Not candidates, though large: the HIL harness (`tools/hil`, 4,268 lines, the ADR-0018 performance gate), `tools/vdd-admin.ps1` (656, the owner's one administrator step), the tray (1,795, M1-12), the comments (2,893 lines, 13 % of product code: `SAFETY:` notes, measured numbers and section references that reviews depend on), and every test.
 
@@ -60,14 +60,72 @@ Not candidates, though large: the HIL harness (`tools/hil`, 4,268 lines, the ADR
 
 | | Lines | Share of all 38,615 | Share of the 23,818 non-test lines |
 |---|---:|---:|---:|
-| Safe to delete now | 0 | 0 % | 0 % |
-| Can go when the events in §3 happen (1–5) | ~1,510 | 3.9 % | 6.3 % |
+| Safe to delete on 2026-12-21, by this method | 0 | 0 % | 0 % |
+| Deleted in PR #142 after the experiment (§5) | 63 | 0.2 % | 0.1 % (25 lines) |
+| Can go when the events in §3 happen (1–3) | ~1,465 | 3.8 % | 6.2 % |
 | Needed for 50 % | 19,308 | 50 % | 81 % |
 
 Why it is below 50 %: 38 % of the lines are tests, which are never cut. The rest has no unused item, no unused dependency and about 1 % duplication, and every script and example is called from CI, the HIL, an ADR or a guide. The code is small because each milestone was written against acceptance criteria and reviewed for scope; there is no dead layer to remove. Reaching 50 % would mean removing features the milestones require (for example the tray, the HIL gate, input injection), which is not "without breaking anything".
 
-## 5. How to measure again
+## 5. Deletion experiment (2026-12-22)
 
+The checks above look for names nobody uses. This one deletes code and asks the tests. `cargo-mutants` 27.1.0 replaces one function body at a time with a trivial value (or removes one match arm or one struct field), builds, and runs the tests, on GitHub runners ([`mutants.yml`](../../.github/workflows/mutants.yml)). "Noticed" means a named test failed or hung.
+
+**Runs.** [50944320663](../../../../actions/runs/50944320663) (commit `84e812c`): all 1,229 deletions, first against their own crate's tests on Linux, then the survivors against every crate's tests on Linux, then on Windows. [50979449957](../../../../actions/runs/50979449957): the 212 that had timed out, with a 300 s limit. [50988150705](../../../../actions/runs/50988150705) (commit `a138644`): the survivors again, after the changes of PR #142.
+
+**Correction to the first run.** Its job `own (4)` is shown as cancelled because it hit the 58-minute limit, but all 100 of its deletions had finished. Its second and third stages had a real fault: the automatic 60 s limit cut off suites that were still passing (a passing suite takes up to 126 s). It reported 59 survivors; the true number was 226. The workflow now allows 300 s there.
+
+| Result | Deletions |
+|---|---:|
+| Tested | 1,229 |
+| Did not compile, so says nothing (unviable) | 320 |
+| Noticed: a named test failed | 648 |
+| Noticed: a named test hung (counted apart: a hang is a failure in CI, but it does not say what broke) | 35 |
+| Survived | 226 |
+
+**What happened to the 226 survivors:**
+
+| Group | Deletions | Decision |
+|---|---:|---|
+| Missing test | 83 | Tests added in PR #142; the last run shows a test now fails for each |
+| Missing test, added after the last run started | 2 | `Client::wait_idle`, `ClientLink::rtt`: the test passes, the deletion was not run again |
+| Unneeded code | 3 | Deleted: `HostSession::rtt`, `Tracker::rect`, a field equal to its default |
+| Unneeded, not deleted here | 5 | `Layout::validate` and `with_vdd_primary` go with candidate 1; `Reassembler::buffered_bytes` serves only tests (the file was being changed in another task) |
+| Needs hardware or a desktop session | 91 | Virtual monitor, screen capture, encoder, pen and touch injection, tray window. Runners have none of them, so those tests skip there. Not shown to be needed, and not shown to be unneeded |
+| Needs a real network | 11 | mDNS browse and advertise, LAN addresses, default route. `tests/discovery.rs` (ignored in CI) is the test for most of them; it was not run here |
+| Equivalent or not observable | 11 | Same value (`root_hint_subjects`), `Debug` text a trait requires, log lines, freed handles, thread priority, tables built earlier or later (`warm_up_fec`), a telemetry stream read only to free its window |
+| **Open: a test is missing** | 20 | In files another task was changing: `backend.rs`, `rate.rs` (`fec_percent`), `ffmpeg.rs` (`to_int`, `check`), `dda.rs` (`refused_for_now`), `d3d11.rs` (`bar_luma`), and the error texts of `vetro-encode`, `fragment.rs` and `reassembly.rs` |
+
+
+**By crate.** Lines are non-test Rust source with comments, at `84e812c`. "Must stay" counts the lines of functions in which at least one deletion was noticed (after the new tests).
+
+| Crate | Lines | Tested | Noticed | Noticed after new tests | Still survive | Unviable | Must stay | Product lines deleted | Duplicate test-helper lines deleted | Can go later |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| apps/tray | 917 | 74 | 45 | 0 | 15 | 14 | 417 (45 %) | 0 | 0 | 0 |
+| crates/vetro-client | 2,920 | 168 | 84 | 9 | 9 | 66 | 894 (30 %) | 16 | 0 | 0 |
+| crates/vetro-display | 1,110 | 135 | 61 | 3 | 45 | 26 | 295 (26 %) | 0 | 0 | ~753 (candidate 1) |
+| crates/vetro-encode | 2,421 | 109 | 50 | 0 | 43 | 16 | 361 (14 %) | 0 | 0 | 0 |
+| crates/vetro-engine | 3,650 | 235 | 146 | 16 | 7 | 66 | 1,753 (48 %) | 0 | 29 | 0 |
+| crates/vetro-input | 764 | 62 | 37 | 11 | 10 | 3 | 329 (43 %) | 4 | 0 | ~604 (candidate 2) |
+| crates/vetro-ipc | 724 | 54 | 42 | 2 | 2 | 8 | 293 (40 %) | 0 | 0 | 0 |
+| crates/vetro-protocol | 1,660 | 94 | 55 | 13 | 4 | 22 | 468 (28 %) | 0 | 0 | 0 |
+| crates/vetro-transport | 1,556 | 157 | 67 | 6 | 5 | 78 | 402 (25 %) | 4 | 0 | 0 |
+| tools/hil | 2,137 | 141 | 96 | 23 | 0 | 21 | 1,241 (58 %) | 1 | 9 | 0 |
+| **All** | **17,859** | **1,229** | **683** | **83** | **140** | **320** | **6,453 (36 %)** | **25** | **38** | **~1,357** |
+
+**The answer to "delete half the codebase without breaking anything": no.** The lines that could really go are 25 of product code (0.1 %) and 38 of duplicated test helpers. Besides the code above, `DiscoveredHost::socket_addrs` and `paired_hosts` went: tests noticed their deletion, but only their own tests called them (`paired_hosts` was replaced by `BrowseEvent.Found.refresh` in Kotlin).
+
+**What this proves.** At least 6,453 of 17,859 product lines (36 %) sit in functions that cannot be emptied without a test noticing. It is a lower bound.
+
+**What it does not prove.**
+- It does not prove that the other 64 % is needed: those lines are types, constants, imports, comments, unviable deletions and code only hardware can check. By itself the experiment does not rule out that half of the product code could go; together with §2 (no unused item found) and the rule that tests stay (§4), it found nothing near that.
+- "Noticed" means tested, not used by the product: `paired_hosts` was noticed.
+- A deletion is one function at a time. It says nothing about removing a whole feature together with its tests.
+- Not covered: Kotlin, the Android-only Rust (`vetro-client/src/android`), PowerShell scripts, examples, benches.
+
+## 6. How to measure again
+
+- Deletion experiment: run the `Deletion experiment` workflow by hand (about 50 jobs, one to two hours). It is not a required check.
 - Lines: `git ls-files` with the extensions above; each file read with `splitlines()` (the total equals `git ls-files ... | xargs cat | wc -l`: 38,615); a Rust file splits at the first `#[cfg(test)]` line followed by `mod`.
 - Unused `pub` items: collect `^\s*pub(\(...\))?\s+(fn|struct|enum|trait|const|static|type)\s+NAME` from non-test code and count `\bNAME\b` in non-test Rust and Kotlin code; a count of 1 is the definition alone.
 - With the tools installed (owner's step, not needed for this audit): `cargo machete`, and `cargo +nightly udeps --workspace --all-targets`.

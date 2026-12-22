@@ -144,16 +144,16 @@ pub fn default_route_ip() -> Option<Ipv4Addr> {
     }
 }
 
-/// One log line per USB tethering adapter now, and a warning when it carries the default
-/// route (R3) with the one-time administrator fix of `docs/it/GUIDA.md`. Cold path.
-pub fn tether_report() -> Vec<String> {
-    let nics = interfaces();
+/// One log line per USB tethering adapter of `nics` ([`interfaces`]), and a warning when it
+/// carries the default route (R3, see [`route_thief`]) with the one-time administrator fix of
+/// `docs/it/GUIDA.md`. Cold path.
+pub fn tether_report(nics: &[Nic], default_ip: Option<Ipv4Addr>) -> Vec<String> {
     let mut out: Vec<String> = nics
         .iter()
         .filter(|n| is_tether(n) && reachable(n))
         .map(|n| format!("USB tethering on {} ({}, {})", n.name, n.description, n.ip))
         .collect();
-    if let Some(n) = route_thief(&nics, default_route_ip()) {
+    if let Some(n) = route_thief(nics, default_ip) {
         out.push(format!(
             "USB tethering on {} carries this PC's default route, so its internet goes through \
              the tablet; one-time fix in an administrator PowerShell (docs/it/GUIDA.md, \
@@ -360,8 +360,23 @@ mod tests {
             route_thief(std::slice::from_ref(&usb), ip("192.168.42.10")),
             None
         );
+        // The log names the adapter, and only a stolen route adds the fix with its index.
+        let quiet = tether_report(&both, ip("192.168.1.20"));
+        assert_eq!(quiet.len(), 1, "{quiet:?}");
+        assert!(quiet[0].contains("Ethernet 21") && quiet[0].contains("192.168.42.10"));
+        let warned = tether_report(&both, ip("192.168.42.10"));
+        assert_eq!(warned.len(), 2, "{warned:?}");
+        assert!(warned[1].contains("-InterfaceIndex 21 "), "{warned:?}");
         let down = Nic { up: false, ..usb };
         assert_eq!(route_thief(&[wifi, down], ip("192.168.42.10")), None);
+    }
+
+    #[test]
+    fn the_machine_is_read_for_real() {
+        let nics = interfaces();
+        assert!(nics.iter().any(|n| n.ip.is_loopback()), "{nics:?}");
+        #[cfg(windows)]
+        assert_eq!(computer_name(), std::env::var("COMPUTERNAME").unwrap());
     }
 
     #[test]

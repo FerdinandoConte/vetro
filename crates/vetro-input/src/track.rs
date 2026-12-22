@@ -117,10 +117,6 @@ impl Tracker {
         self.rect = rect;
     }
 
-    pub fn rect(&self) -> Option<Rect> {
-        self.rect
-    }
-
     /// No contact is down and the pen is out of range.
     pub fn idle(&self) -> bool {
         self.slots.iter().all(Option::is_none) && self.pen == PenState::Out
@@ -653,6 +649,7 @@ mod tests {
         assert_eq!(cancel.len(), 1, "only the contact the system had");
         assert_eq!(cancel[0].phase, Phase::Cancel);
         assert!(t.idle() && !f.down[0]);
+        assert_eq!(Error("refused".into()).to_string(), "refused");
         // The client's next events for those ids are refused until a new down.
         let c = t.apply(&[finger(3, 1, PointerAction::Move)], &mut f);
         assert_eq!(c.rejected, 1);
@@ -701,8 +698,32 @@ mod tests {
         assert_eq!(c.rejected, 2);
         assert!(f.pens[0].eraser);
         t.cancel_all(&mut f);
-        assert_eq!(f.pens.last().unwrap().phase, PenPhase::Cancel);
+        assert!(f.pens[0].pressure > 0);
+        let last = f.pens.last().unwrap();
+        assert_eq!((last.phase, last.pressure), (PenPhase::Cancel, 0));
         assert_eq!(f.pen, Sys::Out);
+    }
+
+    #[test]
+    fn a_cancel_the_system_refuses_is_counted() {
+        struct Gone;
+        impl Injector for Gone {
+            fn monitor_rect(&mut self, _: &str) -> Option<Rect> {
+                None
+            }
+            fn touch(&mut self, _: &[Touch]) -> Result<(), Error> {
+                Err(Error("device gone".into()))
+            }
+            fn pen(&mut self, _: &Pen) -> Result<(), Error> {
+                Err(Error("device gone".into()))
+            }
+        }
+        let (mut t, mut f) = (tracker(), Fake::new());
+        t.apply(&[finger(1, 1, PointerAction::Down)], &mut f);
+        // The refused frame, then the refused cancel of the finger that was down.
+        let c = t.apply(&[finger(2, 1, PointerAction::Move)], &mut Gone);
+        assert_eq!((c.frames, c.errors), (0, 2));
+        assert!(t.idle());
     }
 
     #[test]

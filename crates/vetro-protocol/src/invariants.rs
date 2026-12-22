@@ -577,13 +577,13 @@ mod proofs {
         }
     }
 
-    /// Any video datagram up to one byte past the largest valid one: shorter than the overhead
-    /// is `Truncated`; an accepted one is consistent and its payload is exactly the bytes after
-    /// the header.
+    /// Any video datagram of 1..=2048 bytes: shorter than the overhead is `Truncated`; an accepted
+    /// one is consistent and its payload is exactly the bytes after the header. The bound is
+    /// memory: at the largest datagram (65,553 bytes) the solver needs more than a runner has.
     #[kani::proof]
     #[kani::unwind(25)]
     fn p3_decode_video_datagram() {
-        const N: usize = VIDEO_DATAGRAM_OVERHEAD + MAX_FRAGMENT_PAYLOAD + 1;
+        const N: usize = 2048;
         let mut buf: [u8; N] = kani::any();
         buf[0] = KIND_VIDEO;
         let len: usize = kani::any();

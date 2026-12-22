@@ -43,7 +43,7 @@ fn main() {
         GetCurrentProcess, GetCurrentThread, GetSystemTimes,
         PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
         PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
-        ProcessPowerThrottling, SetProcessInformation, SetThreadInformation,
+        ProcessPowerThrottling, SetProcessInformation, SetThreadAffinityMask, SetThreadInformation,
         THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED,
         THREAD_POWER_THROTTLING_STATE, ThreadPowerThrottling,
     };
@@ -121,6 +121,7 @@ fn main() {
     impl Meter {
         /// Time in each idle state (%), entries to the deepest one per second, clock against the
         /// nominal one (%).
+        /// Then the time in the deepest state (%) of every logical processor.
         const AVERAGES: [PCWSTR; 5] = [
             w!(r"\Processor Information(_Total)\% C1 Time"),
             w!(r"\Processor Information(_Total)\% C2 Time"),
@@ -143,7 +144,14 @@ fn main() {
             Self(
                 q,
                 add(w!(r"\Energy Meter(RAPL_Package0_PKG)\Energy")),
-                Self::AVERAGES.map(add).to_vec(),
+                Self::AVERAGES
+                    .into_iter()
+                    .map(add)
+                    .chain((0..16).map(|i| {
+                        let path = format!(r"\Processor Information(0,{i})\% C3 Time");
+                        add(PCWSTR(windows::core::HSTRING::from(path).as_ptr()))
+                    }))
+                    .collect(),
             )
         }
 
@@ -299,6 +307,8 @@ fn main() {
         refresh_mhz: hz * 1000,
         bitrate_kbps: 50_000,
     };
+    // SAFETY: the only thread of this example so far.
+    unsafe { std::env::set_var("VETRO_NO_AWAKE", "1") };
     let clock = Clock::open(&dev);
     let meter = Meter::open();
     let mut enc = FfmpegEncoder::open(&dev, &settings).expect("encoder");
@@ -348,6 +358,11 @@ fn main() {
             // the processor's light sleep (`tpause`), or only while a frame is in the encoder
             // (`-enc`).
             let busy = Arc::new(AtomicBool::new(false));
+            // `-onp`, `-one`: pinned to the performance or the efficiency cores (i7-1260P: logical
+            // processors 0-7 and 8-15).
+            let mut pin = [("-onp", 0xff), ("-one", 0xff00)]
+                .into_iter()
+                .find_map(|(s, mask)| name.contains(s).then_some(mask));
             // `-late-enc`: only from 4 ms into the call, when the bitstream is due.
             let late_start = name.contains("-late").then(|| Duration::from_millis(4));
             let awake = ["spin", "tpause"]
@@ -357,8 +372,14 @@ fn main() {
                     let gated = name.ends_with("-enc").then(|| busy.clone());
                     let mut first = true;
                     Background::start(move || {
-                        if std::mem::take(&mut first) && eco {
-                            eco_thread();
+                        if std::mem::take(&mut first) {
+                            if eco {
+                                eco_thread();
+                            }
+                            if let Some(mask) = pin.take() {
+                                // SAFETY: the calling thread, and processors this PC has.
+                                unsafe { SetThreadAffinityMask(GetCurrentThread(), mask) };
+                            }
                         }
                         if let Some(b) = &gated
                             && !b.load(Ordering::Acquire)
@@ -384,9 +405,17 @@ fn main() {
             let _wake = on("wake-cpu")
                 .then(|| Background::start(|| std::thread::sleep(Duration::from_micros(500))));
             let mmcss = on("mmcss").then(|| Mmcss::register(TASK).expect("mmcss"));
-            if name.contains('=') {
+            // `awake`: the encoder with its own keep-awake thread (`vetro_encode::awake`).
+            let reopen = name.contains('=') || *name == "awake";
+            if reopen {
                 // SAFETY: no other thread of this example runs now.
-                unsafe { std::env::set_var("VETRO_QSV_OPT", name) };
+                unsafe {
+                    if *name == "awake" {
+                        std::env::remove_var("VETRO_NO_AWAKE");
+                    } else {
+                        std::env::set_var("VETRO_QSV_OPT", name);
+                    }
+                }
                 enc = match FfmpegEncoder::open(&dev, &settings) {
                     Ok(e) => e,
                     Err(e) => {
@@ -453,8 +482,17 @@ fn main() {
             let watts = (meter.joules() - joules) / (secs + 0.25);
             let a = meter.averages();
             let idle = format!(
-                "C1 {:>4.1} C2 {:>4.1} C3 {:>4.1} % {:>5.0}/s clock {:>3.0} %",
-                a[0], a[1], a[2], a[3], a[4]
+                "C1 {:>4.1} C2 {:>4.1} C3 {:>4.1} % {:>5.0}/s clock {:>3.0} %  C3 per CPU {}",
+                a[0],
+                a[1],
+                a[2],
+                a[3],
+                a[4],
+                a[5..]
+                    .iter()
+                    .map(|x| format!("{x:.0}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
             );
             let load = 100.0 - 100.0 * (now.0 - cpu.0) as f64 / (now.1 - cpu.1) as f64;
             let share = |f: &[[f64; 3]]| f.len() as f64;
@@ -488,9 +526,12 @@ fn main() {
             }
             drop(mmcss);
             drop(awake);
-            if name.contains('=') {
+            if reopen {
                 // SAFETY: as above.
-                unsafe { std::env::remove_var("VETRO_QSV_OPT") };
+                unsafe {
+                    std::env::remove_var("VETRO_QSV_OPT");
+                    std::env::set_var("VETRO_NO_AWAKE", "1");
+                }
                 enc = FfmpegEncoder::open(&dev, &settings).expect("encoder");
             }
             if on("no-qos") {

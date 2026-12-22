@@ -323,6 +323,20 @@ mod tests {
             (e.tilt_x, e.tilt_y, e.rotation_deg, e.buttons),
             (-90, 90, 359, 3)
         );
+        // The codes `InputMapper.kt` sends.
+        for (code, tool) in [Finger, Pen, Eraser].into_iter().enumerate() {
+            let mut r = r;
+            r[2] = code as i64;
+            assert_eq!(event(&r, 0, 0).unwrap().tool, tool);
+        }
+        for (code, action) in [Down, Move, Up, Cancel, HoverMove, HoverExit]
+            .into_iter()
+            .enumerate()
+        {
+            let mut r = r;
+            r[3] = code as i64;
+            assert_eq!(event(&r, 0, 0).unwrap().action, action);
+        }
         // A record newer than "now" is now; one older than the session is its start.
         assert_eq!(event(&r, 10_000, 0).unwrap().client_ts_us, 10_000);
         assert_eq!(event(&r, 10, i64::MAX).unwrap().client_ts_us, 0);

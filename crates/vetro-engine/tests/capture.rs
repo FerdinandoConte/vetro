@@ -19,6 +19,9 @@
 //! screen after the wake-up nudge).
 #![cfg(windows)]
 
+mod common;
+
+use common::{field, scratch};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -187,16 +190,6 @@ fn percentile(v: &mut [u64], p: f64) -> f64 {
     v[i] as f64 / 1000.0
 }
 
-fn field(line: &str, name: &str) -> u64 {
-    let key = format!("\"{name}\":");
-    let start = line.find(&key).unwrap() + key.len();
-    let digits: String = line[start..]
-        .chars()
-        .take_while(char::is_ascii_digit)
-        .collect();
-    digits.parse().unwrap()
-}
-
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "changes the PC's screens and moves the mouse; run on an idle PC (module docs)"]
 async fn live_desktop_capture_is_damage_driven() {
@@ -225,8 +218,7 @@ async fn live_desktop_capture_is_damage_driven() {
         tokio::time::sleep(Duration::from_secs(10)).await;
     };
 
-    let dir = std::env::temp_dir().join(format!("vetro-capture-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = scratch("capture");
     let tele = dir.join("capture.jsonl");
     let marker = std::env::var_os("LOCALAPPDATA")
         .map(|d| PathBuf::from(d).join("Vetro").join("virtual-monitor-on"));

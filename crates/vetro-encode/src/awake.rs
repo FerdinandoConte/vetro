@@ -46,7 +46,7 @@ impl Shared {
 /// The thread that keeps the processor awake; dropping it ends the thread.
 pub struct Awake {
     shared: Arc<Shared>,
-    thread: Option<JoinHandle<()>>,
+    thread: JoinHandle<()>,
 }
 
 impl Awake {
@@ -77,29 +77,23 @@ impl Awake {
             .name("vetro-awake".into())
             .spawn(move || run(&s, on_ac))
             .map_err(|e| Error(format!("keep-awake thread: {e}")))?;
-        Ok(Self {
-            shared,
-            thread: Some(thread),
-        })
+        Ok(Self { shared, thread })
     }
 
     /// Call it before every encode. Never blocks.
     pub fn frame(&self) {
         let until = self.shared.now_us() + HOLD.as_micros() as u64;
         self.shared.until_us.store(until, Ordering::Release);
-        if let Some(t) = &self.thread {
-            t.thread().unpark();
-        }
+        self.thread.thread().unpark();
     }
 }
 
 impl Drop for Awake {
+    /// Does not wait for the thread: at the lowest priority it may not run for a long time on a busy
+    /// PC, and it owns all it uses.
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
-        if let Some(t) = self.thread.take() {
-            t.thread().unpark();
-            let _ = t.join();
-        }
+        self.thread.thread().unpark();
     }
 }
 
@@ -192,7 +186,7 @@ mod tests {
     fn used(a: &Awake) -> Duration {
         let mut t = [FILETIME::default(); 4];
         let [created, exited, kernel, user] = &mut t;
-        let h = HANDLE(a.thread.as_ref().unwrap().as_raw_handle());
+        let h = HANDLE(a.thread.as_raw_handle());
         // SAFETY: a live thread handle and four live out-parameters.
         unsafe { GetThreadTimes(h, created, exited, kernel, user) }.unwrap();
         let ticks = |f: &FILETIME| u64::from(f.dwHighDateTime) << 32 | u64::from(f.dwLowDateTime);
@@ -257,7 +251,7 @@ mod tests {
         eprintln!("hybrid: {}", hybrid());
     }
 
-    /// A dropped helper ends at once, spinning or asleep.
+    /// The thread of a dropped helper ends, spinning or asleep, and the drop does not wait for it.
     #[test]
     fn drop_ends_the_thread() {
         for streaming in [false, true] {
@@ -265,9 +259,14 @@ mod tests {
             if streaming {
                 a.frame();
             }
+            let shared = Arc::downgrade(&a.shared);
             let t = Instant::now();
             drop(a);
-            assert!(t.elapsed() < Duration::from_secs(2));
+            // The thread holds the last reference.
+            while shared.strong_count() > 0 {
+                assert!(t.elapsed() < Duration::from_secs(10), "still running");
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
     }
 }

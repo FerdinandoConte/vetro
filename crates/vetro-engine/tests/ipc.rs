@@ -4,9 +4,12 @@
 //! that goes on when the tray disconnects. On Windows the tray talks over the real named pipe
 //! (`ipc::serve_pipe`, `pipe::connect`); elsewhere over an in-memory stream.
 
+mod common;
+
+use common::{scratch, unhex};
 use serde_json::Value;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 use tokio::io::{
     AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadHalf, WriteHalf,
@@ -25,13 +28,6 @@ use vetro_transport::{Client, ClientSession, Error, Fingerprint, Identity};
 
 const REFRESH_MHZ: u32 = 60_000;
 const WAIT: Duration = Duration::from_secs(10);
-
-fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("vetro-ipc-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
 
 struct Running {
     engine_addr: SocketAddr,
@@ -196,11 +192,6 @@ impl Tray {
             }
         }
     }
-}
-
-fn unhex<const N: usize>(s: &str) -> [u8; N] {
-    assert_eq!(s.len(), 2 * N, "{s}");
-    std::array::from_fn(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap())
 }
 
 fn uri_param<'a>(uri: &'a str, k: &str) -> &'a str {

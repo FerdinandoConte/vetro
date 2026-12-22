@@ -9,7 +9,7 @@
 //! [`Browser`] exists (section 6.1), or the radio filters the multicast replies.
 
 use mdns_sd::{IfKind, ResolvedService, ServiceDaemon, ServiceEvent, instance_name_unescaped};
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::Ipv4Addr;
 use std::time::Duration;
 use vetro_protocol::discovery::{HostAdvert, SERVICE_TYPE};
 use vetro_protocol::version::PROTOCOL_VERSION;
@@ -20,7 +20,7 @@ pub struct DiscoveredHost {
     /// Instance name (the PC's name), for display.
     pub name: String,
     /// SHA-256 of the host certificate, as claimed by an unauthenticated advertisement: a hint
-    /// for matching the pins already stored (see [`paired_hosts`]). Never pin it for a new
+    /// for matching the pins already stored. Never pin it for a new
     /// host: the pairing QR is the only trusted source of a fingerprint.
     pub fingerprint: [u8; 32],
     /// IPv4 addresses, sorted. Never empty. The engine listens on IPv4 only.
@@ -29,13 +29,6 @@ pub struct DiscoveredHost {
 }
 
 impl DiscoveredHost {
-    /// Addresses to try, in order.
-    pub fn socket_addrs(&self) -> impl Iterator<Item = SocketAddr> + '_ {
-        self.addrs
-            .iter()
-            .map(|ip| SocketAddr::new((*ip).into(), self.port))
-    }
-
     /// `Some` when `resolved` is a usable host of our protocol major: a valid TXT record, at
     /// least one IPv4 address and a port.
     fn from_resolved(resolved: &ResolvedService) -> Option<Self> {
@@ -51,15 +44,6 @@ impl DiscoveredHost {
                 port: resolved.get_port(),
             })
     }
-}
-
-/// The hosts among `found` whose certificate is one of `paired` (the fingerprints the app
-/// stored at pairing): connect to these without asking.
-pub fn paired_hosts<'a>(
-    found: &'a [DiscoveredHost],
-    paired: &'a [[u8; 32]],
-) -> impl Iterator<Item = &'a DiscoveredHost> {
-    found.iter().filter(|h| paired.contains(&h.fingerprint))
 }
 
 /// What a [`Browser`] reports.
@@ -151,8 +135,10 @@ mod tests {
         assert_eq!(h.name, "My PC");
         assert_eq!(h.fingerprint, [7; 32]);
         assert_eq!(h.port, 47800);
-        let addrs: Vec<String> = h.socket_addrs().map(|a| a.to_string()).collect();
-        assert_eq!(addrs, ["10.0.0.2:47800", "192.168.1.9:47800"]);
+        assert_eq!(
+            h.addrs,
+            [Ipv4Addr::new(10, 0, 0, 2), Ipv4Addr::new(192, 168, 1, 9)]
+        );
     }
 
     #[test]
@@ -172,21 +158,5 @@ mod tests {
         .unwrap()
         .as_resolved_service();
         skip(no_fp);
-    }
-
-    #[test]
-    fn matches_a_paired_fingerprint() {
-        let host = |fp: u8| DiscoveredHost {
-            name: format!("pc{fp}"),
-            fingerprint: [fp; 32],
-            addrs: vec![Ipv4Addr::LOCALHOST],
-            port: 1,
-        };
-        let found = [host(1), host(2), host(3)];
-        let names: Vec<&str> = paired_hosts(&found, &[[3; 32], [1; 32], [9; 32]])
-            .map(|h| h.name.as_str())
-            .collect();
-        assert_eq!(names, ["pc1", "pc3"]);
-        assert_eq!(paired_hosts(&found, &[]).count(), 0);
     }
 }

@@ -527,6 +527,11 @@ impl HostSession {
         StreamAcceptor(self.conn.clone())
     }
 
+    /// The client's address now; it changes when QUIC migrates the session to another path.
+    pub fn peer_ip(&self) -> std::net::IpAddr {
+        self.conn.remote_address().ip()
+    }
+
     /// Largest datagram the path takes right now (grows with MTU discovery).
     pub fn max_datagram_size(&self) -> Option<usize> {
         self.conn.max_datagram_size()

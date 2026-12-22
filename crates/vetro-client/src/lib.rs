@@ -10,6 +10,7 @@
 //!   (#43); platform-neutral so x86 tests cover it.
 //! - [`input`]: touch and pen from the app to the host's input stream (M1-10).
 //! - [`telemetry`]: per-frame stage times and lock-free session counters.
+//! - [`hud`]: per-stage latency percentiles for the app's HUD (#168).
 //! - [`overlay`]: the PC's pointer and the secure-desktop banner, for the app to draw (M1-9).
 //! - `release`: the hand-off of decoded buffers to the thread that releases them.
 //! - `android` (Android only): the NDK `AMediaCodec` decoder and the JNI surface for the app.
@@ -27,6 +28,7 @@ pub mod clock;
 mod decoder;
 pub mod discovery;
 mod feedback;
+pub mod hud;
 pub mod input;
 #[cfg(test)]
 mod invariants;

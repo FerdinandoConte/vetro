@@ -541,6 +541,7 @@ mod tests {
         // Absurd inputs stay inside the frame limit and above zero.
         assert_eq!(MovingBars::new(1, u32::MAX).key_bytes, MAX_SYNTHETIC_FRAME);
         assert_eq!(MovingBars::new(u32::MAX, 1).p_bytes, 1);
+        assert!(s.overlay().is_none(), "it captures no screen");
     }
 
     #[test]
@@ -678,6 +679,11 @@ mod tests {
         let m = s.next_frame(false, &clock, &mut buf).unwrap();
         assert!(!m.keyframe && m.bitrate_kbps == 4_000);
         assert!(!s.fatal());
+        // A forced keyframe from a dead encoder: the script reports it.
+        let dead = Encoded::new(Broken { empty: false }, Box::new(|_, _| {}), 1_000_000);
+        let mut s = Scripted::new(Box::new(dead));
+        assert!(s.next_frame(true, &clock, &mut buf).is_none());
+        assert!(s.fatal());
     }
 
     /// Writes the painted sequence number as the "bitstream"; the next `fail` encodes fail.
@@ -804,6 +810,9 @@ mod tests {
         }
     }
 
+    /// How long [`Screen`] takes to convert a picture.
+    const FILL: Duration = Duration::from_millis(2);
+
     /// A screen that plays a script of waits; its "picture" is the number of frames seen.
     struct Screen {
         script: std::collections::VecDeque<Result<Tick, Error>>,
@@ -840,6 +849,7 @@ mod tests {
             if self.fill_fails {
                 return Err(Error("GPU reset".into()));
             }
+            std::thread::sleep(FILL);
             s.set(self.pictures);
             Ok(())
         }
@@ -881,7 +891,11 @@ mod tests {
 
         let m = d.next_frame(false, &clock, &mut buf).unwrap();
         assert_eq!(buf, 1u32.to_le_bytes(), "the new picture is encoded");
-        assert!(m.capture_us <= m.encode_start_us && m.encode_start_us <= m.encode_end_us);
+        assert!(
+            m.capture_us + FILL.as_micros() as u64 <= m.encode_start_us
+                && m.encode_start_us <= m.encode_end_us,
+            "the conversion counts as capture, not as encode: {m:?}"
+        );
         // Still: nothing, though the pointer moved; a keyframe request re-encodes the picture.
         assert!(d.next_frame(false, &clock, &mut buf).is_none());
         let c = overlay.changes().await;
@@ -889,8 +903,9 @@ mod tests {
         let m = d.next_frame(true, &clock, &mut buf).unwrap();
         assert!(m.keyframe);
         assert_eq!(buf, 1u32.to_le_bytes());
+        d.set_bitrate(4_000);
         let m = d.next_frame(false, &clock, &mut buf).unwrap();
-        assert!(!m.keyframe);
+        assert!(!m.keyframe && m.bitrate_kbps == 4_000);
         assert_eq!(buf, 2u32.to_le_bytes());
         assert_eq!(d.coder.encoder.forced, [false, true, false]);
         assert!(!d.fatal());

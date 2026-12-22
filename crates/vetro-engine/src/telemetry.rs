@@ -450,7 +450,12 @@ mod tests {
         // Nothing drains the channel yet: the second record is dropped and counted.
         r.record(rec(0));
         r.record(rec(1));
-        drop(r);
+        let t = Telemetry {
+            rec: r,
+            writer: None,
+        };
+        assert_eq!(t.dropped(), 1);
+        drop(t);
         let mut out = Vec::new();
         write_all(&rx, &dropped, &mut out).unwrap();
         let text = String::from_utf8(out).unwrap();

@@ -107,6 +107,18 @@ the error is constant within a session and differs between sessions. The summary
 - **clock sync**: drift (ppm) and the error of the client's live estimate (minimum-RTT sample of
   the last 8, up to 8 s old) against the fit, versus the < 0.5 ms USB target;
 - **queueing**: transport minus its fastest frame, an upper bound of the host send-queue delay;
+- **transport episodes** (#154): on Wi-Fi, stretches of slow transport about 66 s apart decide the
+  raw p99 of a two-minute run by how many of them fall in it. An episode is at least 40 frames with
+  a transport over 20 ms, each sent at most 400 ms after the previous slow one. The summary lists
+  each one (start, length, slow frames, peak) and gives transport p99 for all frames and without the
+  frames from 100 ms before to 100 ms after an episode. The limits fit 120 Hz and were fixed on
+  2026-12-22, from earlier runs and before the A/B of #154. The second p99 is for comparing runs:
+  the gate and the baseline use the raw one, and a report never quotes it alone. Episodes and both
+  figures cover only frames after the warm-up that have a client record: frames that never arrived
+  count nowhere here, only in the completeness. **The second p99 can hide a regression:** slow
+  frames need not be dense, so one every 400 ms for 16 s takes all 16 s out, and on a link that is
+  always slow nothing is left (`–`). The share of frames left out is printed beside it: compare two
+  runs by the second p99 only when both shares are small, and look at the raw one first;
 - **keyframes** (after the warm-up, so not the opening IDR): per minute, bitrate changes per minute (each one an IDR on QSV), keyframe size,
   transport of keyframes versus other frames;
 - **rate control**: cap, settled bitrate (median of the second half) against the cap and against

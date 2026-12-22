@@ -31,6 +31,11 @@ use vetro_transport::{Client, ClientSession, Error, Fingerprint, Identity};
 const REFRESH_MHZ: u32 = 120_000;
 const FRAMES: usize = 30;
 const WAIT: Duration = Duration::from_secs(10);
+/// A longer gap between two datagrams of a 120 Hz stream is a stall. The longest gap seen on a
+/// 4-core CI runner with 10 busy loops beside the test was GAPMAX (#169).
+const STALL: Duration = Duration::from_secs(2);
+/// The keyframe asked for halfway must come within this many complete frames (10 s at 120 Hz).
+const MAX_FRAMES: usize = 1200;
 /// A session's first keyframe must reach the client within this many complete frames.
 const KEYFRAME_WINDOW: usize = 10;
 
@@ -124,7 +129,8 @@ async fn start_stream(c: &mut ClientSession) {
 }
 
 /// Receives `FRAMES` complete frames, checking every byte; asks for a keyframe halfway and
-/// expects one. With `fresh` the stream just opened: if its first complete frame is not a
+/// expects one. Its fragments may be lost on a loaded PC (the host's send queue drops the oldest
+/// first), so while it is awaited every loss asks again, as a real client does (#169). With `fresh` the stream just opened: if its first complete frame is not a
 /// keyframe (frame 0 was lost on the network, allowed, ARCHITECTURE section 10) the client asks
 /// for one on every frame until a keyframe arrives, as a real client does; see
 /// `assert_opens_with_keyframe` for the check. Returns `(frame_id, len, keyframe)` of each.
@@ -139,11 +145,12 @@ async fn receive(c: &mut ClientSession, fresh: bool) -> Vec<(u32, usize, bool)> 
     let (mut last_dgram, mut longest_gap) = (Instant::now(), Duration::ZERO);
     // Fragments of each keyframe that arrived after the request, of how many.
     let mut key_fragments: BTreeMap<u32, (u16, u16)> = BTreeMap::new();
-    let deadline = Instant::now() + WAIT;
+    let mut lost_at_ask = 0;
     while got.len() < FRAMES || !keyframe_after_ask {
-        let Ok(dgram) = tokio::time::timeout_at(deadline.into(), c.read_datagram()).await else {
+        let dgram = tokio::time::timeout(STALL, c.read_datagram()).await;
+        let Some(dgram) = dgram.ok().filter(|_| got.len() < MAX_FRAMES) else {
             panic!(
-                "no {FRAMES} frames and requested keyframe in {WAIT:?}: {} frames, last {:?}, \
+                "the stream stalled or the requested keyframe never came: {} frames, last {:?}, \
                  keyframe asked at frame {asked_at:?}, fragments of later keyframes \
                  {key_fragments:?}, {} frames lost (last {:?}), longest gap between datagrams \
                  {longest_gap:?}, last datagram {:?} ago",
@@ -185,11 +192,12 @@ async fn receive(c: &mut ClientSession, fresh: bool) -> Vec<(u32, usize, bool)> 
         }
         keyframe_after_ask |= key && asked_at.is_some_and(|id| f.info.frame_id > id);
         got.push((f.info.frame_id, f.data.len(), key));
-        if got.len() == FRAMES / 2 {
-            asked_at = Some(f.info.frame_id);
-            let kf = ControlMessage::KeyframeRequest(KeyframeRequest {
-                lost_frame_id: f.info.frame_id,
-            });
+        let (id, lost) = (f.info.frame_id, reassembler.lost_frames());
+        let answer_lost = asked_at.is_some() && !keyframe_after_ask && lost > lost_at_ask;
+        if got.len() == FRAMES / 2 || answer_lost {
+            asked_at.get_or_insert(id);
+            lost_at_ask = lost;
+            let kf = ControlMessage::KeyframeRequest(KeyframeRequest { lost_frame_id: id });
             c.control_tx.send(&kf).await.unwrap();
         }
     }

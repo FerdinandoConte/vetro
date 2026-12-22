@@ -1,0 +1,35 @@
+diff --git a/crates/vetro-protocol/src/reassembly.rs b/crates/vetro-protocol/src/reassembly.rs
+index a733643..439e670 100644
+--- a/crates/vetro-protocol/src/reassembly.rs
++++ b/crates/vetro-protocol/src/reassembly.rs
+@@ -290,19 +290,18 @@ impl Reassembler {
+                 if let Some(l) = self.last_finished
+                     && !is_newer(header.frame_id, l)
+                 {
+-                    let stuck = WATCHDOG_INTERVALS.saturating_mul(self.cfg.frame_timeout_us);
+-                    if u64::from(l.wrapping_sub(header.frame_id)) > WATCHDOG_INTERVALS
+-                        && now_us.saturating_sub(self.finished_us) > stuck
+-                    {
+-                        // Far back while nothing finished for that long: the numbering broke.
+-                        // Take this frame as lost (a keyframe request names it) and the newest
+-                        // finished one, so the next frame goes through; never decode this one.
+-                        self.last_finished = Some(header.frame_id);
+-                        self.finished_us = now_us;
+-                        self.lost += 1;
+-                        self.last_lost = Some(header.frame_id);
++                    // REVERT #80: further back than 64 frames reads as a numbering restart.
++                    if u64::from(l.wrapping_sub(header.frame_id)) <= WATCHDOG_INTERVALS {
++                        return Ok(PushOutcome::Ignored);
+                     }
+-                    return Ok(PushOutcome::Ignored);
++                    for s in &mut self.slots {
++                        if s.active {
++                            s.active = false;
++                            self.lost += 1;
++                        }
++                    }
++                    self.last_finished = None;
++                    self.last_lost = None;
+                 }
+                 let Some(i) = self.free_slot(header.frame_id) else {
+                     return Ok(PushOutcome::Ignored);

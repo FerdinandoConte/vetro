@@ -30,3 +30,15 @@ test tests::a_report_that_waited_through_a_stall_prevents_the_silence_cut ... ok
 test regressions::the_pairing_window_is_open_exactly_while_its_opener_holds_it ... ok
 test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 78 filtered out; finished in 2.09s
 # exit 0
+# branch m1/80-reassembler-late-fragments 8ccd132 (PR #82, main 0ff4226 merged), fixes in place
+# cargo test -p vetro-protocol --lib p17
+   Compiling vetro-protocol v0.0.0 (%USERPROFILE%/Progetto_senza_nome/.claude/worktrees/agent-a8408cd58cab1d66c/crates/vetro-protocol)
+test invariants::tests::p17_a_backward_jump_loses_nothing ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 83 filtered out; finished in 0.02s
+# exit 0
+# cargo test -p vetro-protocol --test regressions
+   Compiling vetro-protocol v0.0.0 (%USERPROFILE%/Progetto_senza_nome/.claude/worktrees/agent-a8408cd58cab1d66c/crates/vetro-protocol)
+test a_client_stall_never_loses_a_frame_whose_fragments_waited_in_the_socket ... ok
+test a_frame_whose_fragments_keep_coming_is_never_cut_off ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 12.52s
+# exit 0

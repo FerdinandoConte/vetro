@@ -77,6 +77,11 @@ pub trait Encoder: Send {
     fn set_bitrate(&mut self, kbps: u32) -> Result<(), Error>;
 
     fn bitrate_kbps(&self) -> u32;
+
+    /// Replaces the encoder with a new one of the same settings, after a failed
+    /// [`Encoder::encode`] left it in an unknown state (QSV: an empty bitstream). Its first frame
+    /// is an IDR. Cold: blocks for as long as opening an encoder takes (about 200 ms for QSV).
+    fn reset(&mut self) -> Result<(), Error>;
 }
 
 /// What one wait on the screen gave (ARCHITECTURE section 5.2).

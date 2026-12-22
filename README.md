@@ -60,12 +60,12 @@ Also measured live on the real desktop (2026-12-20, [#23](https://github.com/Fer
 
 ## Known limitations
 - **Administrator windows ignore touch and pen** (Task Manager, installers, UAC prompts): Windows blocks input from a normal program into them (UIPI). A privileged service lifts this later ([ADR-0009](docs/adr/0009-input-injection.md)).
-- **Password, PIN and UAC screens are not shown:** Windows does not allow copying the secure desktop, so the tablet keeps the last picture and shows a banner until you close the prompt. The lock screen (Win+L) is shown normally.
+- **Password, PIN and UAC screens are not shown:** Windows does not allow copying the secure desktop, so the tablet keeps the last picture and shows a banner until you close the prompt. While the PC is locked (Win+L) the tablet is black: Windows shows the lock screen only on the primary display.
 - **No glass-to-glass number yet**, and no USB number: see above.
 - **USB tethering** ([#28](https://github.com/FerdinandoConte/vetro/issues/28), in review) needs a one-time administrator step so Windows does not send your Internet traffic through the tablet.
 - **The virtual monitor after a PC restart** with a tablet connected is not measured ([ADR-0021](docs/adr/0021-vdd-control-through-windows.md)). If a monitor nobody sees stays on, press **Win+P** and choose **PC screen only**.
 - **Unsigned for now:** the installer and the APK are not signed; releases wait for the owner's signing setup ([#29](https://github.com/FerdinandoConte/vetro/issues/29)).
-- **Open M1 issues** that can affect you: [#86](https://github.com/FerdinandoConte/vetro/issues/86) (picture shape in unusual windows, device check pending), [#99](https://github.com/FerdinandoConte/vetro/issues/99) (picture after a session ends, device check pending), [#77](https://github.com/FerdinandoConte/vetro/issues/77) and [#80](https://github.com/FerdinandoConte/vetro/issues/80) (the tablet can drop frames after a stall), [#103](https://github.com/FerdinandoConte/vetro/issues/103) (thread priority), [#114](https://github.com/FerdinandoConte/vetro/issues/114) (USB bitrate), and the milestone's tracking issue [#14](https://github.com/FerdinandoConte/vetro/issues/14).
+- **Open M1 issues** that can affect you: [#86](https://github.com/FerdinandoConte/vetro/issues/86) (picture shape in unusual windows, device check pending), [#99](https://github.com/FerdinandoConte/vetro/issues/99) (picture after a session ends, device check pending), [#103](https://github.com/FerdinandoConte/vetro/issues/103) (thread priority), [#114](https://github.com/FerdinandoConte/vetro/issues/114) (USB bitrate), and the milestone's tracking issue [#14](https://github.com/FerdinandoConte/vetro/issues/14).
 - **Not planned, ever:** using the tablet's RAM or CPU for the PC, audio mixing in both directions, USB plus Wi-Fi bonding, an X11 host. See [ADR-0013](docs/adr/0013-out-of-scope.md).
 
 ## Troubleshooting

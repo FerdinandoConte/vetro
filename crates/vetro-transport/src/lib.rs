@@ -98,6 +98,23 @@ pub enum Error {
     Evicted,
 }
 
+impl Error {
+    /// The link went away and the host did not say why (#128): silence until the idle or setup
+    /// timeout, a dead socket, a refused setup. Trying again may work. An application close
+    /// code, a failed handshake or another version is an answer, not a loss.
+    pub fn is_lost(&self) -> bool {
+        use quinn::ConnectionError as C;
+        match self {
+            Self::Io(_) | Self::Timeout => true,
+            Self::Connection(e) => !matches!(
+                e,
+                C::ApplicationClosed(_) | C::LocallyClosed | C::VersionMismatch
+            ),
+            _ => false,
+        }
+    }
+}
+
 impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
@@ -209,6 +226,25 @@ impl From<quinn::ReadError> for Error {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn only_a_connection_that_ends_without_an_answer_is_lost() {
+        use quinn::ConnectionError as C;
+        // What a connection sees when its endpoint died of a socket error.
+        let dead_endpoint = C::TransportError(quinn::TransportErrorCode::INTERNAL_ERROR.into());
+        for e in [C::TimedOut, C::Reset, dead_endpoint] {
+            assert!(Error::from(e.clone()).is_lost(), "{e:?}");
+        }
+        assert!(Error::Timeout.is_lost());
+        for e in [C::LocallyClosed, C::VersionMismatch] {
+            assert!(!Error::from(e.clone()).is_lost(), "{e:?}");
+        }
+        for code in 0..=6 {
+            assert!(!closed_with(code).is_lost(), "close code {code}");
+        }
+        let alert = C::TransportError(quinn::TransportErrorCode::crypto(42).into());
+        assert!(!Error::from(alert).is_lost(), "a refused handshake");
+    }
 
     fn closed_with(code: u64) -> Error {
         quinn::ConnectionError::ApplicationClosed(quinn::ApplicationClose {

@@ -700,7 +700,7 @@ mod bench {
     use reed_solomon_simd::{ReedSolomonDecoder, ReedSolomonEncoder};
     use std::hint::black_box;
     use std::time::Instant;
-    use vetro_protocol::fec::{FecDecoder, FecEncoder, Method};
+    use vetro_protocol::fec::{FecDecoder, Method};
 
     const REPS: usize = 7;
     const SHARD: usize = 1178; // MTU 1200 less the header, as in fec_bench
@@ -813,7 +813,6 @@ mod bench {
             gf8::Code::<true>(gf8::Field::new(), Vec::new()),
         );
         let mut lib_enc = None;
-        let mut ours = FecEncoder::new();
         let mut streamed_gfni = gf16::Streamed {
             engine: gf16::GfniEngine::new(),
             work: Vec::new(),
@@ -849,23 +848,6 @@ mod bench {
                         "library",
                         true,
                         Box::new(|a, d, p| library_encode(&mut lib_enc, a, d, p)),
-                    ),
-                    (
-                        "streamed (FecEncoder)",
-                        true,
-                        Box::new(|a, d, _| {
-                            let (data, parity) = a.split_at_mut(d * SHARD);
-                            ours.encode(
-                                data.as_chunks::<SHARD>().0.iter().map(|s| &s[..]),
-                                parity
-                                    .as_chunks_mut::<SHARD>()
-                                    .0
-                                    .iter_mut()
-                                    .map(|s| &mut s[..]),
-                                SHARD,
-                            )
-                            .unwrap();
-                        }),
                     ),
                     (
                         "streamed gfni",

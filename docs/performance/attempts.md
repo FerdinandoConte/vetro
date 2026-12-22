@@ -33,35 +33,62 @@ The kept methods (`vetro_protocol::fec`) produce the same parity and recover the
 
 ## 4. Encode tail
 
-HIL shows encode p99 20–34 ms. The encoder alone (`encode_tail` on branch `m1/131-encode-tail`, 2960 × 1848 at 120 Hz, 5 turns of 5 s, PC idle for about 10 minutes at the start) does not reproduce that in its median turn. Milliseconds, median of the turns (lowest–highest):
+This is the largest real lever: HIL encode p99 is 20–34 ms against a p50 of about 7 ms. All of it was measured with `encode_tail` (branch `m1/131-encode-tail`): the encoder alone with the `gpu-bars` pattern, 2960 × 1848 at 120 Hz, variants taking turns inside one run. No administrator rights are needed for any reading: GPU clock from `D3DKMTQueryAdapterInfo`, package power from Windows' energy meter (RAPL), idle states from the *Processor Information* counters.
 
-| Variant | p50 | p99 |
-|---|---|---|
-| base | 7.92 | 10.14 (9.42–121.41) |
-| keep the GPU awake | 7.59 | 9.44 (9.00–32.63) |
-| keep the CPU awake | 7.94 | 10.34 (8.44–203.47) |
-| 1 ms timer | 7.94 | 10.60 (9.44–172.29) |
-| GPU thread priority | 8.02 | 10.14 (9.14–79.41) |
-| no power throttling (QoS) | 7.87 | 12.11 (9.89–57.07) |
-| MMCSS | 7.85 | 9.54 (9.25–41.62) |
-| flush after drawing | 7.37 | 9.10 (8.86–9.83) |
-| no copy | 7.23 | 10.66 (8.11–19.57) |
-| all | 7.12 | 9.77 (8.41–11.41) |
+With the PC idle the bench reproduces what HIL shows (2026-12-22 05:57–05:59, CPU 2 %): p50 6.6–7.7 ms, p99 24–28 ms, 6–12 % of frames over 12 ms, 107–116 fps. The iGPU clock reads 0 (parked) on most frames and averages 130–320 MHz of 1400. Reading the clock changes nothing (`no-clock` below).
 
-The ranges overlap, so no variant is shown to remove the tail. Flush had the narrowest range, so it was tried in the engine over loopback (`bench_host_stages`, 5 alternating pairs of 20 s, PC in use):
+### One change at a time
 
-| | encode p50, runs 1–5 | encode p99, runs 1–5 |
-|---|---|---|
-| without flush | 7.11, 5.44, 5.53, 6.66, 7.37 | 11.03, 8.26, 8.08, 14.30, 10.85 |
-| with flush | 6.43, 5.34, 5.43, 5.82, 5.79 | 31.74, 9.29, 8.34, 9.32, 9.31 |
+4 turns of 12 s each, 06:00–06:08, idle-guard `bench_ok: true` at the start. Median of the turns (lowest–highest):
 
-Inconclusive for p99: flush was worse in three pairs of five, and the HIL tail did not appear in the runs without it.
+| Variant | fps | p50 ms | p99 ms | over 12 ms | iGPU MHz | Verdict |
+|---|---|---|---|---|---|---|
+| base | 112.0 | 7.2 | 26.8 (25.1–28.4) | 9.6 % (8.3–12.3) | 276 | |
+| no-clock (control) | 112.8 | 7.1 | 28.9 (24.9–30.4) | 9.9 % (8.1–12.1) | – | |
+| process power throttling off | 110.1 | 7.4 | 32.3 (25.5–33.3) | 10.3 % (6.1–11.7) | 196 | dropped |
+| GPU thread priority 7 | 113.4 | 7.2 | 23.8 (20.1–30.2) | 8.6 % (3.4–12.0) | 270 | dropped |
+| MMCSS on the encode thread | 111.4 | 7.2 | 26.8 (21.1–29.6) | 11.1 % (4.8–12.7) | 179 | no effect here (the engine has it already) |
+| a small GPU copy every ms | 112.5 | 6.6 | 28.3 (13.9–29.7) | 9.2 % (1.4–12.3) | 664 | dropped: clock doubled, tail the same |
+| a CPU wake-up every 0.5 ms | 111.3 | 6.4 | 28.7 (23.7–31.0) | 11.5 % (7.5–11.9) | 179 | dropped |
+| **one CPU thread spinning** | 118.9 | 6.8 | 18.3 (14.2–19.4) | 7.0 % (1.5–7.6) | 367 | followed up below |
+| `low_power=0` | 78.1 | 12.0 | 25.8 (23.3–25.8) | 50.8 % (30.6–60.3) | 1322 | **rejected**: cannot reach 120 fps |
+| `async_depth=2` | – | – | – | – | – | **rejected**: the encoder holds one frame back (the first call returns no packet), so every frame arrives one interval (8.3 ms) later, more than a normal encode takes |
 
-From existing HIL recordings (20–21 December):
+The lowest p99 of the GPU priority and GPU copy rows come from turns in which other programs held the CPU at about 20 %. Outside load has the same effect as the spinning thread. That is a likely source of HIL's rare "fast state", but it was not checked in HIL.
 
-- **Windows' 15.625 ms timer tick is not the cause:** in the three runs tested, slow frames sit on it no more than chance would put them (R 0.04–0.06, chance about 0.03).
-- Slow frames do follow a **15.00 ms cycle** (R 0.10–0.42 in nearly all runs). In the four runs folded on it, their ends gather at two points about 7 ms apart. The source is **not identified**.
-- Not tested: async depth, surface pool size.
+### Which kind of spinning
+
+6 rounds of 10 s turns, base and spin in ABBA order (12 turns each), 06:26–06:34, below-normal priority. These are the 3 rounds in which the base turns had CPU ≤ 5 %; over all 6 rounds the order is the same. Median (lowest–highest):
+
+| Variant | turns | fps | p50 ms | p99 ms | over 12 ms | package W | time in deepest idle state |
+|---|---|---|---|---|---|---|---|
+| base | 6 | 115.8 | 7.4 | 20.4 (19.9–21.6) | 10.2 % (9.5–10.7) | 13.2 | 96.1 % |
+| spin | 6 | 119.1 | 6.8 | 16.4 (15.8–19.1) | 7.2 % (3.9–10.3) | 23.5 | 87.2 % |
+| spin, EcoQoS | 3 | 120.0 | 7.1 | 9.4 (8.3–9.5) | 0.1 % (0.0–0.1) | 17.8 | 90.9 % |
+| **`vetro_encode::awake`** (EcoQoS, as built) | 3 | 120.0 | 7.1 | **10.1** (9.7–10.5) | **0.1 %** (0.0–0.2) | 18.8 | 89.8 % |
+| spin pinned to the efficiency cores | 3 | 119.6 | 6.8 | 14.2 (14.1–15.3) | 1.8 % (1.5–2.0) | 18.2 | 90.6 % |
+| spin, EcoQoS, pinned to the performance cores | 3 | 119.4 | 7.0 | 13.2 (13.1–13.2) | 2.6 % (2.5–3.0) | 23.8 | 87.1 % |
+
+Cheaper forms, one clean turn each before the run was stopped (06:10–06:12, **not repeated**; base p99 25.5 and 29.4 ms, 12.8–13.8 W):
+
+| Variant | p99 ms | over 12 ms | package W |
+|---|---|---|---|
+| `tpause`, EcoQoS | 8.2 | 0.1 % | 16.0 |
+| `tpause`, EcoQoS, only during the encode call | 11.5 | 0.3 % | 19.2 |
+| spin, EcoQoS, only during the encode call | 11.4 | 0.2 % | 20.4 |
+| spin, EcoQoS, only from 4 ms into the call | 17.7 | 2.7 % | 14.2 |
+| spin, only from 4 ms into the call | 19.8 | 10.0 % | 15.9 |
+
+- **Kept:** `vetro_encode::awake`, in its own PR from `m1/131-keep-awake`. In this bench, encode p99 is 2.0× lower and p50 is unchanged. HIL has not confirmed it yet.
+- **Cost:** 5.6 W of package power while frames flow, about one of the 16 logical processors. It is off on battery and on a still screen.
+- **Not built:** polling for the bitstream on the encode thread. FFmpeg waits for QSV inside `avcodec_send_frame`, so that needs a patched FFmpeg. `tpause` drew less in its single turn, but it is x86-only assembly and needs a repeat first.
+
+### What the cause is, and is not
+
+- **Not simply "the CPU sleeps":** idle time does not rank the variants. The plain spin leaves the CPU less idle than the EcoQoS spin (87 % against 91 % in the deepest state) and has 70 times as many slow frames.
+- **Not the parked GPU clock:** a frame that starts with the GPU parked is as likely to be slow as one that does not (9.9 % against 9.2 %, and 10.4 % against 10.8 %, in the two clean base turns).
+- **Not Windows' 15.625 ms timer tick:** in the three HIL runs tested, slow frames sit on it no more than chance would put them (R 0.04–0.06, chance about 0.03).
+- **Not established:** why EcoQoS helps more than the same thread at normal quality of service. Slow frames in the HIL recordings of 20–21 December also follow a 15.00 ms cycle (R 0.10–0.42 in nearly all runs) whose source is unknown.
 
 ## Still open
 

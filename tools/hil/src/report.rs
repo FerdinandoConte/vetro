@@ -2,9 +2,9 @@
 //! labels only: no paths, addresses, serial numbers or names.
 
 use crate::analyze::{
-    Analysis, BASELINE_RUNS, Check, ENCODER_SWAP_US, Gate, MOTION_START_US, Pct, QUIC_BUDGET_MS,
-    QuicOverhead, SCRIPT_PHASE_US, SILENCE_US, Scripted, Transport, TransportBaseline, Verdict,
-    budget_p50_ms, threshold,
+    Analysis, BASELINE_RUNS, Check, ENCODER_SWAP_US, EPISODE_FRAMES, EPISODE_GAP_US, Gate,
+    MOTION_START_US, Pct, QUIC_BUDGET_MS, QuicOverhead, SCRIPT_PHASE_US, SILENCE_US, SLOW_MS,
+    Scripted, Transport, TransportBaseline, Verdict, budget_p50_ms, threshold,
 };
 use crate::parse::{Guard, Setup};
 use std::collections::BTreeMap;
@@ -283,6 +283,28 @@ pub fn render(
         q(&k.transport_other),
     );
 
+    let transport = a.stages.iter().find(|(n, _)| *n == "transport");
+    let transport = transport.and_then(|(_, p)| *p);
+    let left_out = transport.map_or("–".into(), |p| {
+        let kept = a.transport_outside.map_or(0, |o| o.n);
+        format!("{:.1} %", 100.0 * (p.n - kept) as f64 / p.n as f64)
+    });
+    let _ = writeln!(
+        m,
+        "### Transport episodes\n\nAt least {EPISODE_FRAMES} frames over {SLOW_MS} ms, each sent at most {} ms after the previous one (#154).\n\n- Transport p99: all frames {} ms, without episodes {} ms ({left_out} of the frames left out)\n- Episodes: {}{}\n",
+        EPISODE_GAP_US / 1000,
+        f2(transport.map(|p| p.p99)),
+        f2(a.transport_outside.map(|p| p.p99)),
+        a.episodes.len(),
+        a.episodes
+            .iter()
+            .map(|e| format!(
+                "\n  - session {}, at {:.1} s: {:.1} s, {} slow frames, peak {:.0} ms",
+                e.session, e.start_s, e.seconds, e.slow_frames, e.peak_ms
+            ))
+            .collect::<String>(),
+    );
+
     let _ = writeln!(m, "### Rate control\n");
     match &a.rate {
         None => {
@@ -482,7 +504,8 @@ mod tests {
     use super::*;
     use crate::analyze::tests::base;
     use crate::analyze::{
-        BaseRun, BaseStage, CapRow, Drops, GateRow, Keyframes, Phase, Silence, quic_overhead,
+        BaseRun, BaseStage, CapRow, Drops, Episode, GateRow, Keyframes, Phase, Silence,
+        quic_overhead,
     };
     use crate::parse::Policy;
 
@@ -513,6 +536,14 @@ mod tests {
             seconds: 60.0,
             clock: None,
             queueing: Some(p),
+            episodes: vec![Episode {
+                session: 1,
+                start_s: 37.8,
+                seconds: 2.3,
+                slow_frames: 127,
+                peak_ms: 53.2,
+            }],
+            transport_outside: Some(p),
             keyframes: Keyframes {
                 count: 2,
                 per_minute: 2.0,
@@ -656,12 +687,45 @@ mod tests {
         assert!(md.contains("host 119.8 fps (baseline 120.0), client records 90.0 % of host frames · telemetry drops: engine 0, app no counter"), "{md}");
         assert!(md.contains("CPU 4 %, free RAM 5.5 GB → ok"), "{md}");
         assert!(
+            md.contains("- Transport p99: all frames – ms, without episodes 3.00 ms (– of the frames left out)\n- Episodes: 1\n  - session 1, at 37.8 s: 2.3 s, 127 slow frames, peak 53 ms"),
+            "{md}"
+        );
+        assert!(
             md.contains("Setup keys: windows_build 10.0.26300 · information: gpu_driver Intel(R) Iris(R) Xe Graphics 31.0.101.5592x · changed since baseline: gpu_driver"),
             "{md}"
         );
         assert!(md.contains("No clock samples"));
         assert!(md.contains("8.5/min"));
         assert!(md.contains("INCOMPLETE: PC or tablet bench missing"));
+    }
+
+    #[test]
+    fn the_p99_without_episodes_comes_with_the_share_left_out() {
+        let s = setup();
+        let line = |outside: Option<usize>| {
+            let mut a = analysis();
+            let p = |n, p99| Pct {
+                n,
+                p50: 5.0,
+                p95: 8.0,
+                p99,
+                max: 60.0,
+            };
+            a.stages[1].1 = Some(p(1000, 31.74));
+            a.transport_outside = outside.map(|n| p(n, 9.65));
+            let g = gate(Verdict::Noisy);
+            let md = render(&run(&s), &[], &a, None, &g, &quic_overhead(&[]));
+            let l = md.lines().find(|l| l.starts_with("- Transport p99"));
+            l.unwrap().to_owned()
+        };
+        assert_eq!(
+            line(Some(982)),
+            "- Transport p99: all frames 31.74 ms, without episodes 9.65 ms (1.8 % of the frames left out)"
+        );
+        assert_eq!(
+            line(None),
+            "- Transport p99: all frames 31.74 ms, without episodes – ms (100.0 % of the frames left out)"
+        );
     }
 
     #[test]

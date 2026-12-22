@@ -1,35 +1,68 @@
 # Speed-up attempts (#131, goal 1)
 
-**Status: provisional, work in progress.** Every number below was taken while the owner was using the PC or shortly after, with `bench_ok: false` from `tools/idle-guard.ps1`, at below-normal priority: all are **noisy** and must be repeated on the idle PC before any is quoted as final. Speed-ups are per stage, never end to end.
+What was tried to make each software stage faster, with its numbers, whether it was kept or not. A speed-up here is always of **one stage**, never end to end; [the last section](#what-the-kept-changes-add-up-to) says what they add up to.
 
-Machine: Galaxy Book2 Pro 360 (i7-1260P, Iris Xe), on AC, 2026-12-21/22. "Before" is the code on `main`. FEC figures are medians of 7 repetitions with hot caches, 1178-byte shards (`cargo run --release -p vetro-protocol --example fec_attempts`). A cell without a spread means that it still has to be recorded.
+Machine: Galaxy Book2 Pro 360 (i7-1260P, Iris Xe), on AC, 2026-12-22 05:57–07:10, PC idle unless a table says otherwise (`tools/idle-guard.ps1`). Values are medians (lowest–highest). The tablet's CPU was not measured.
+
+| Attempt | Stage alone, before → after | Verdict |
+|---|---|---|
+| Rebuild lost fragments over the frame's own positions | 100 KB frame, 5 % loss: 201 → 21 µs | **kept**, PR #151 |
+| Keep-awake thread during QSV encode | encode p99 20.4 → 9.1 ms, p50 unchanged, +3.9 W | **proposed**, PR #150, off by default; HIL pending |
+| Streamed FEC encoder | 100 KB: 19.4 → 17.9 µs; 1 MB: 262 → 280 µs | dropped |
+| GFNI instructions for FEC encode | 100 KB: 19.4 → 9.9 µs | dropped |
+| Another code (GF(2⁸)) for FEC | 100 KB, 8 missing: 20 → 27 µs | dropped |
+| Send the data before computing the parity | 400 KB frame: 1.30 → 1.27 ms | dropped |
+| One copy less when sending | 100 KB: 4.1 → 3.9 µs | dropped |
+| Seven other encoder settings and helpers | no gain, or worse | dropped, section 4 |
 
 ## 1. FEC recovery
 
-| Hypothesis | Change | Shape | Before | After | Verdict |
-|---|---|---|---|---|---|
-| The decoder spends its time on a 65 536-point transform that depends only on the loss pattern | same transform over only the positions in use | 85+9, 1 / 8 missing | 257.6 / 245.6 µs | 63.5 / 72.9 µs | kept for many losses |
-| One or two lost shards need no transform | direct sum over the received shards | 85+9, 1 / 2 missing | 257.6 / 247.7 µs | 7.4 / 13.7 µs | kept |
-| A few lost shards: re-encode, then solve on the parity | syndrome method | 85+9, 5 / 8 missing | 251.6 / 245.6 µs | 18.6 / 22.0 µs | kept |
-| the same, 1 MB frame | methods chosen by loss count | 849+85, 1 / 5 / 42 / 85 missing | 2122 / 2044 / 2440 / 1947 µs | 173 / 512 / 1417 / 1742 µs | kept |
-| the same, largest frame | methods chosen by loss count | 6866+255, 1 / 85 / 255 missing | 28 040 / 20 215 / 21 345 µs | 2761 / 6999 / 23 010 µs | kept; no gain at 255 |
-| A GF(2⁸) Cauchy code is faster | new code, **changes the wire format** | 85+9, 1 / 8 missing | 257.6 / 245.6 µs | 4.1 / 18.2 µs | dropped: little better than the wire-compatible methods, and above 256 shards its interleaved blocks failed to recover a loss of 85 of 849 that today's code recovers |
+`fec_attempts` (`cargo run --release -p vetro-protocol --example fec_attempts`), 06:53, CPU 2 % at the start, `bench_ok: true`, 7 repetitions, 1178-byte shards, hot caches. "Before" is `reed-solomon-simd`'s decoder. Times in µs; "85+9" is data + parity shards.
 
-The kept methods (`vetro_protocol::fec`) produce the same parity and recover the same bytes as `reed-solomon-simd`: every loss pattern of every shape up to 10 shards, and by proptest above that. They are **not used by the reassembler yet**: that change waits for PR #82, which edits the same file. The method thresholds changed after these runs and have not been measured.
+| Hypothesis | Change | Shape, missing | Before | After | Verdict |
+|---|---|---|---|---|---|
+| The time goes into a 65 536-point transform that depends only on the loss pattern | the same decoder, that transform only over the positions in use | 85+9, 8 | 208.9 (195.0–214.8) | 64.3 (59.7–173.5) | kept for many losses |
+| | | 849+85, 85 | 929.7 (831.1–1028.0) | 782.0 (757.1–1055.0) | kept; the ranges overlap |
+| One or two lost shards need no transform | direct sum over the received shards | 85+9, 1 | 215.3 (199.1–230.1) | 7.0 (6.8–8.2) | kept |
+| | | 849+85, 1 | 1024.6 (868.3–2167.8) | 84.9 (70.2–107.8) | kept |
+| For a few more, encode again and solve on the parity | syndrome method | 85+9, 5 | 216.5 (209.9–223.5) | 21.0 (17.0–22.7) | kept |
+| | | 849+85, 42 | 870.5 (814.3–1153.4) | 433.7 (404.0–465.9) | kept |
+| | | 6866+255, 85 | 12 073 (11 580–12 475) | 4460 (4335–4528) | kept |
+| The same at the parity limit | any of the three | 6866+255, 255 | 12 479 (12 064–13 574) | 12 366 (11 658–12 958) | no gain |
+| A GF(2⁸) Cauchy code is faster | new code, **changes the wire format** | 85+9, 1 / 8 | 7.2 / 20.3 (kept methods) | 4.8 / 26.8 | dropped: at a normal frame it is not better than the kept methods. With few shards missing it is much faster on large frames (up to 32×), but above 256 shards its interleaved blocks cannot recover a loss of 85 of 849 that today's code recovers |
+
+The three methods are `vetro_protocol::fec`. The syndrome method is used up to `missing² ≤ 6 × positions` (rounded up to a power of two): that picks the faster method in all ten cases measured near the limit.
+
+In the reassembler (`fec_bench`, main against the branch, 12 runs each in A B B A order, 06:43–06:46, CPU 0–40 %, `bench_ok: true` in 22 of the 24 runs), time per frame in µs:
+
+| Frame | Parity | Loss | Before | After | |
+|---|---|---|---|---|---|
+| 100 KB | 10 % | 5 % | 201.1 (195.8–223.4) | 20.6 (19.6–22.8) | 9.8× |
+| 100 KB | 25 % | 16.7 % | 204.1 (196.7–239.6) | 39.5 (37.2–42.7) | 5.2× |
+| 1 MB | 10 % | 5 % | 957.2 (887.2–1151.8) | 491.9 (469.5–538.0) | 1.9× |
+| 1 MB | 25 % | 16.7 % | 1642.2 (1560.9–1751.1) | 1458.2 (1397.5–1612.1) | 1.1× |
+
+Without loss nothing changes beyond the spread. `fec_bench` also prints a shorter `warm_up_fec` (5.0 → 0.5 ms); that is not a gain, because creating the reassembler, which the bench does before that timer starts, now builds the same tables. These runs had the method limit at `3 ×`; the four shapes pick the same method at `6 ×`.
 
 ## 2. FEC encode
 
+Same bench, 7 repetitions, µs.
+
 | Hypothesis | Change | Shape | Before | After | Verdict |
 |---|---|---|---|---|---|
-| Working one block at a time keeps the data in cache | streamed encoder, same bytes | 85+9 / 849+85 / 6866+255 | 17.8 / 533 / 6484 µs | 16.4 / 486 / 6064 µs | provisional: 6–9 %, may be noise |
-| GFNI instructions double the speed | streamed encoder with GFNI | 85+9 | 17.8 µs | 9.0 µs | dropped: saves under 10 µs, needs `unsafe`, x86 only |
+| Working one block at a time keeps the data in cache | streamed encoder, same bytes | 85+9 | 19.4 (17.1–20.4) | 17.9 (16.0–19.0) | dropped: the ranges overlap, and 1 MB is not faster |
+| | | 849+85 | 261.8 (254.1–307.3) | 279.7 (261.3–296.0) | |
+| | | 6866+255 | 3584 (3282–3764) | 3044 (2700–3261) | the only real gain, at a frame size that a normal stream does not reach |
+| GFNI instructions double the speed | the same with GFNI | 85+9 | 19.4 (17.1–20.4) | 9.9 (8.7–10.7) | dropped: under 10 µs per frame, needs `unsafe`, x86 only |
+
+The numbers of the streamed encoder come from code that is no longer in the tree (it was `FecEncoder`, last in commit b5143c2 of PR #151).
 
 ## 3. Copies and send order
 
 | Hypothesis | Change | Before | After | Verdict |
 |---|---|---|---|---|
-| Writing datagrams straight into the send buffer saves a copy | one copy into a zeroed `BytesMut` (`copy_bench`, 7 repetitions) | 100 KB: 7.1 µs (7.1–7.8); 1 MB: 150.5 µs (146.3–167.4) | 6.3 µs (6.2–7.3); 93.6 µs (89.2–123.6) | bench only: under 1 µs at 100 KB; not adopted |
-| Data can leave while the parity is computed | `Fragmenter::data`, then `Fragmenter::parity` | not measured | not measured | open. In the code; `VETRO_PARITY_FIRST` restores the old order for the A/B and must go before merge |
+| Writing datagrams straight into the send buffer saves a copy | one copy into a zeroed `BytesMut` (`copy_bench`, 7 repetitions, CPU 28 %, `bench_ok: false`: **noisy**) | 100 KB: 4.1 µs (3.9–4.3); 1 MB: 92.4 µs (86.5–102.9) | 3.9 µs (3.6–4.0); 61.6 µs (54.0–67.5) | dropped: 0.2 µs at a normal frame |
+| Data can leave while the parity is computed | `send_frame` sends the data, then computes and sends the parity (`loopback_bench`, QUIC, 1200 frames, 10 % parity, 6 runs each, alternating, 06:54–07:04, CPU 0–18 %), p50 | 52 KB: 426 µs (384–451); 400 KB: 1299 µs (1282–1348) | 428 µs (382–453); 1271 µs (1239–1290) | dropped: nothing at a normal frame, 2 % at 400 KB with overlapping ranges, and p99 the same (2452 against 2449 µs) |
 
 ## 4. Encode tail
 
@@ -56,9 +89,9 @@ With the PC idle the bench reproduces what HIL shows (2026-12-22 05:57–05:59, 
 
 The lowest p99 of the GPU priority and GPU copy rows come from turns in which other programs held the CPU at about 20 %. Outside load has the same effect as the spinning thread. That is a likely source of HIL's rare "fast state", but it was not checked in HIL.
 
-### Which kind of spinning
+### Which kind of spinning (first run)
 
-6 rounds of 10 s turns, base and spin in ABBA order (12 turns each), 06:26–06:34, below-normal priority. These are the 3 rounds in which the base turns had CPU ≤ 5 %; over all 6 rounds the order is the same. Median (lowest–highest):
+6 rounds of 10 s turns, base and spin in ABBA order (12 turns each), 06:26–06:34, below-normal priority, idle-guard "owner-active" (an automated pointer check had just reset the idle timer). The table has the **clean** rounds only, 3 of the 6. *Rule:* a round is clean when every base turn in it had a PC-wide CPU load of at most 5 %. The rule was chosen after seeing this run and then kept fixed for the second one. Over all 6 rounds base p99 is 14.1–21.6 ms and `awake` 9.3–10.9 ms, so the ranges stay apart without the rule too. Median (lowest–highest):
 
 | Variant | turns | fps | p50 ms | p99 ms | over 12 ms | package W | time in deepest idle state |
 |---|---|---|---|---|---|---|---|
@@ -79,19 +112,39 @@ Cheaper forms, one clean turn each before the run was stopped (06:10–06:12, **
 | spin, EcoQoS, only from 4 ms into the call | 17.7 | 2.7 % | 14.2 |
 | spin, only from 4 ms into the call | 19.8 | 10.0 % | 15.9 |
 
-- **Kept:** `vetro_encode::awake`, in its own PR from `m1/131-keep-awake`. In this bench, encode p99 is 2.0× lower and p50 is unchanged. HIL has not confirmed it yet.
-- **Cost:** 5.6 W of package power while frames flow, about one of the 16 logical processors. It is off on battery and on a still screen.
+### Second run: the thread as reviewed
+
+The review of PR #150 found that EcoQoS does not lower the scheduling priority and that the bench process ran below normal, unlike the engine. The thread now has the lowest thread priority, and the bench ran at normal process priority: 07:06–07:10, PC idle for 43 minutes, A B B A, 6 rounds of 10 s turns, **all rounds**:
+
+| | turns | fps | p50 ms | p99 ms | over 12 ms | package W |
+|---|---|---|---|---|---|---|
+| off | 12 | 117.0 (114.2–118.9) | 7.1 (5.8–7.6) | 20.4 (18.5–21.7) | 9.6 % (4.7–10.8) | 13.1 (11.6–17.8) |
+| `VETRO_KEEP_AWAKE=1` | 12 | 120.0 (120.0–120.1) | 7.0 (6.8–7.3) | **9.1** (8.0–9.7) | **0.0 %** (0.0–0.1) | 17.0 (15.4–21.0) |
+
+The 4 clean rounds give 20.5 (18.8–21.7) and 9.1 ms (8.1–9.7).
+
+- **Proposed:** `vetro_encode::awake`, PR #150, **off by default**. In this bench encode p99 is 2.2× lower and p50 is unchanged. HIL has not confirmed it yet, and only one processor was measured.
+- **Cost:** 3.9 W of package power while frames flow, about one of the 16 logical processors. It is off on battery and on a still screen. Heat and fan over a long session are not measured.
 - **Not built:** polling for the bitstream on the encode thread. FFmpeg waits for QSV inside `avcodec_send_frame`, so that needs a patched FFmpeg. `tpause` drew less in its single turn, but it is x86-only assembly and needs a repeat first.
 
-### What the cause is, and is not
+### The cause is not established
+
+No variant or counter explains why the thread works. What was ruled out, and what is open:
 
 - **Not simply "the CPU sleeps":** idle time does not rank the variants. The plain spin leaves the CPU less idle than the EcoQoS spin (87 % against 91 % in the deepest state) and has 70 times as many slow frames.
 - **Not the parked GPU clock:** a frame that starts with the GPU parked is as likely to be slow as one that does not (9.9 % against 9.2 %, and 10.4 % against 10.8 %, in the two clean base turns).
 - **Not Windows' 15.625 ms timer tick:** in the three HIL runs tested, slow frames sit on it no more than chance would put them (R 0.04–0.06, chance about 0.03).
-- **Not established:** why EcoQoS helps more than the same thread at normal quality of service. Slow frames in the HIL recordings of 20–21 December also follow a 15.00 ms cycle (R 0.10–0.42 in nearly all runs) whose source is unknown.
+- **Open:** why EcoQoS helps more than the same thread at normal quality of service. Slow frames in the HIL recordings of 20–21 December also follow a 15.00 ms cycle (R 0.10–0.42 in nearly all runs) whose source is unknown.
+
+## What the kept changes add up to
+
+- **End to end, p50: nothing measurable.** The FEC change acts only on frames that lost a fragment, and the HIL runs linked in [`floors.md`](floors.md) lost none. The keep-awake thread does not move the encode p50.
+- **End to end, p99: not measured.** The encoder alone goes from 20.4 to 9.1 ms. Encode is the largest part of the gap between total p50 and p99, so total p99 should fall, but only the HIL A/B of PR #150 can say by how much, and only with the switch on.
+- **The largest per-stage factor is about 10×** at a normal frame size (9.8× in the reassembler), 80× in the decoder alone for the smallest case measured, one missing shard of a 30 KB frame (151.4 → 1.9 µs). Not 100×.
+- **100× end to end cannot be reached with software.** Total p50 is 18.0 ms on USB, so 100× is 0.18 ms. The two hardware codecs alone take about 7 and 8 ms per frame. If every software stage took no time at all, the total would fall by less than 1 % ([`floors.md`](floors.md)). It would need an encoder and a decoder about 100× faster, a link with almost no queueing, and more than 120 Hz, since one frame lasts 8.33 ms.
 
 ## Still open
 
-Idle-PC repeats (hot and cold caches), the send-order A/B, the reassembler change after #82, the source of the 15 ms cycle, the best total from the kept changes, and what 100× would need.
-
-Gates so far: `cargo test --release -p vetro-protocol` passes. Clippy still fails in the two bench examples (`fec_attempts.rs`, `copy_bench.rs`). Workspace tests, `cargo deny check`, the Android build and an aarch64 run have not been done.
+- The HIL A/B of PR #150, and the owner's decision on its default.
+- FEC recovery with cold caches, and on the tablet's CPU.
+- The source of the 15 ms cycle, and why the keep-awake thread works.

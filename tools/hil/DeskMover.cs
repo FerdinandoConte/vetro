@@ -57,7 +57,7 @@ public class Display {
 public static class MotionPath {
     public const long PhaseUs = 10000000;  // SCRIPT_PHASE_US of vetro-hil; a test there compares them
     // vetro-hil counts the phases from the first moving frame, a little after the first move. Each
-    // moving phase ends this early, and all but the first start this late, so none of its frames
+    // moving phase ends this early, and all but the first start this late, so none of its moves
     // counts as still.
     public const long EdgeUs = 40000;
 

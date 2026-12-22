@@ -247,13 +247,20 @@ between the edges.
   program there does not hide it.
 - **When it goes away:** after `-Seconds`, when the engine exits, on Ctrl+C or an error, and with
   the driver's process if that is killed (it is a thread of it).
+- **The engine:** the driver also stops it on Ctrl+C or an error during the measurement. A driver
+  that is killed cannot: its engine keeps running, so end `vetro-engine.exe` in Task Manager. The
+  driver stops the engine by killing it, so after any run the virtual monitor stays on until the
+  next engine start removes it (ADR-0021).
 - **Pace:** a high-resolution waitable timer, at 1.25 steps per refresh: the timer and the monitor
   do not run in step, and one step per refresh would leave some refreshes with nothing new. The
   summary gives the CPU cost of the thread; the work of the desktop window manager is not in it.
 - **Phases:** they start at the first frame the engine wrote after the first move. The window stops
   40 ms before the end of a moving phase and starts 40 ms late (the first one on time), so none of
-  its frames counts as still; the frame rate while moving reads up to 0.8 % low for it. Frames in a
-  still phase are forced keyframes or something else that changed there, such as the taskbar clock.
+  moves counts as still; the frame rate while moving reads up to 0.8 % low for it.
+- **Frames while still:** expect one per still phase, six in 120 s, not 0. The engine repeats the
+  last picture once, 100 ms after it, in case its last datagram was lost (ARCHITECTURE §5.2). The
+  summary names the expected number and subtracts nothing. More frames are forced keyframes or
+  something else that changed there, such as the taskbar clock, each with its own repeat.
 - **The PC's screen must be on and unlocked:** Windows composes no desktop otherwise. No frame after
   the first move stops the run with exit 3.
 

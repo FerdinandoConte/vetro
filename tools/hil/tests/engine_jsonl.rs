@@ -71,6 +71,7 @@ fn copied_schedule_and_timeout_match_the_engine() {
     use vetro_engine::source;
     use vetro_hil::analyze;
     assert_eq!(analyze::SCRIPT_PHASE_US, source::SCRIPT_PHASE_US);
+    assert_eq!(analyze::TRAIL_US, source::TRAIL_US);
     assert_eq!(analyze::SILENCE_US, vetro_encode::rate::FEEDBACK_TIMEOUT_US);
     for t in (0..100).map(|i| i * analyze::SCRIPT_PHASE_US / 4) {
         for t in [t.saturating_sub(1), t] {

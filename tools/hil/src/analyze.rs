@@ -500,6 +500,17 @@ pub fn script_moving(elapsed_us: u64) -> bool {
     (elapsed_us / SCRIPT_PHASE_US).is_multiple_of(2)
 }
 
+/// The engine repeats the last picture of a real desktop once, this long after it
+/// (`vetro_engine::source::TRAIL_US`; a test checks the copy).
+pub const TRAIL_US: u64 = 100_000;
+
+/// The still phases that began in a run of `motion`: the engine's repeat of the last moving
+/// picture falls in each of them, so a healthy run has this many frames while still.
+pub fn expected_repeats(motion: &Motion) -> u64 {
+    let last_us = ((motion.seconds * 1e6) as u64).saturating_sub(1);
+    last_us.saturating_add(SCRIPT_PHASE_US) / (2 * SCRIPT_PHASE_US)
+}
+
 /// A cut this soon after a still→moving transition reads as a false overuse at motion start.
 pub const MOTION_START_US: u64 = 1_000_000;
 
@@ -1622,7 +1633,8 @@ pub(crate) mod tests {
     }
 
     /// A real desktop with the harness's window (#103): frames before the window moves, then its
-    /// 40 s schedule from 7 s on, a clock tick in a still phase, and a frame when it closes.
+    /// 40 s schedule from 7 s on, the engine's repeat of the last picture in each still phase, a
+    /// clock tick in one of them, and a frame when it closes.
     #[test]
     fn automatic_motion_is_split_by_the_windows_own_schedule() {
         let zero = BEHIND + 7_000_000;
@@ -1648,13 +1660,23 @@ pub(crate) mod tests {
                 push(1, zero + i * 10_000);
             }
         }
+        push(1, zero + 9_950_000 + TRAIL_US);
+        push(1, zero + 29_950_000 + TRAIL_US);
         push(1, zero + 15_000_000);
         push(1, zero + 40_000_500);
         let s = scripted(&t, 2_000_000, Some(&motion));
-        assert_eq!((s.moving.frames, s.still.frames), (996 + 992, 1), "{s:?}");
+        assert_eq!((s.moving.frames, s.still.frames), (996 + 992, 3), "{s:?}");
         assert!((s.moving.seconds - 20.0).abs() < 1e-5, "{s:?}");
         assert!((s.still.seconds - 20.0).abs() < 1e-5, "{s:?}");
         assert_eq!(s.motion_starts, 1);
+        assert_eq!(expected_repeats(&motion), 2);
+        for (seconds, n) in [(0.0, 0), (10.0, 0), (15.0, 1), (30.0, 1), (120.0, 6)] {
+            let m = Motion {
+                seconds,
+                ..motion.clone()
+            };
+            assert_eq!(expected_repeats(&m), n, "{seconds} s");
+        }
     }
 
     /// `DeskMover.cs` moves the window on the same schedule.

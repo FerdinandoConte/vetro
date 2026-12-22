@@ -4,7 +4,8 @@
 use crate::analyze::{
     Analysis, BASELINE_RUNS, Check, ENCODER_SWAP_US, EPISODE_FRAMES, EPISODE_GAP_US, Gate,
     MOTION_START_US, Pct, QUIC_BUDGET_MS, QuicOverhead, SCRIPT_PHASE_US, SILENCE_US, SLOW_MS,
-    Scripted, Transport, TransportBaseline, Verdict, budget_p50_ms, threshold,
+    Scripted, TRAIL_US, Transport, TransportBaseline, Verdict, budget_p50_ms, expected_repeats,
+    threshold,
 };
 use crate::parse::{Guard, Motion, Setup};
 use std::collections::BTreeMap;
@@ -391,8 +392,11 @@ pub fn render(
             ENCODER_SWAP_US / 1000,
             match run.motion {
                 Some(m) => format!(
-                    "The motion was automatic: the harness moved a window of its own on the virtual monitor ({} Hz), nobody dragged one. Moving it took {:.2} % of one logical processor, without the work of the Windows desktop compositor. The window stands still in a still phase: the frames there are forced keyframes or something else that changed on that monitor (the taskbar clock, for example).",
-                    m.refresh_hz, m.cpu_percent
+                    "The motion was automatic: the harness moved a window of its own on the virtual monitor ({} Hz), nobody dragged one. Moving it took {:.2} % of one logical processor, without the work of the Windows desktop compositor. The window stands still in a still phase.\n\n**Expected while still: {} frames**, one per still phase, because the engine repeats the last picture once, {} ms after it, in case the last datagram was lost. They are counted above, not subtracted. More than that is a forced keyframe or something else that changed on that monitor (the taskbar clock, for example), each with a repeat of its own.",
+                    m.refresh_hz,
+                    m.cpu_percent,
+                    expected_repeats(m),
+                    TRAIL_US / 1000,
                 ),
                 None => "A still phase sends no frames (as a still desktop), so its stages hold forced keyframes only and its bitrate changes are zero by construction: a decision taken while still shows on the next moving frame.".into(),
             },
@@ -852,6 +856,11 @@ mod tests {
             "{md}"
         );
         assert!(md.contains("- Still: 20 s, 0 frames (0.0 fps)") && !md.contains("Scripted"));
+        assert!(
+            md.contains("**Expected while still: 2 frames**, one per still phase")
+                && md.contains("once, 100 ms after it"),
+            "{md}"
+        );
         let plain = render(&run(&st), &[], &a, None, &gate(Verdict::Noisy), &q);
         assert!(plain.contains("### Feedback silence") && !plain.contains("Scripted"));
     }

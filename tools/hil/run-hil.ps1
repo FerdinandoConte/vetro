@@ -705,8 +705,10 @@ $ended = Read-Engine ($Seconds + $WarmupSec) '(ended|EXITED)'
 Stop-Engine
 if ($ended) { Stop-Run 3 'La sessione si e'' chiusa durante la misura: guarda engine.log e scrivi a Claude.' }
 } finally {
-    # Also on Ctrl+C or an error; the window goes with this process or the engine in any case.
+    # Also on Ctrl+C or an error: neither the window nor the engine may stay. After a normal end the
+    # engine is already stopped, and this does nothing.
     if ($mover) { $mover.Stop() }
+    Stop-Engine
 }
 if ($mover) {
     if ($mover.Problem) { Stop-Run 3 "La finestra che si muove da sola si e' fermata ($($mover.Problem)): rilancia; se si ripete, scrivi a Claude." }

@@ -94,7 +94,7 @@ The checks above look for names nobody uses. This one deletes code and asks the 
 | Needs a real network | 11 | mDNS browse and advertise, LAN addresses, default route. `tests/discovery.rs` (ignored in CI) is the test for most of them; it was not run here |
 | Equivalent or not observable | 11 | Same value (`root_hint_subjects`), `Debug` text a trait requires, log lines, freed handles, thread priority, tables built earlier or later (`warm_up_fec`), a telemetry stream read only to free its window |
 
-No survivor is left that only lacks a test. Of the 23 deletions the last run covers, two had been put under "needs hardware" by mistake: `Lib::err`, FFmpeg's error text, needs only the FFmpeg files, which CI has.
+No survivor is listed any more as only lacking a test. The other groups come from reading the code, not from a run, so an entry can be wrong: `Lib::err` (2 deletions, FFmpeg's error text) was under "needs hardware" but needs only the FFmpeg files, which CI has; it is now tested.
 
 **By crate.** Lines are non-test Rust source with comments, at `84e812c`. "Protected" counts the lines of functions in which at least one deletion was noticed (after the new tests).
 

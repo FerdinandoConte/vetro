@@ -82,7 +82,8 @@ async fn pair_then_reconnect_with_pinned_certs_and_use_every_channel() {
     assert_eq!(c.input_tx.priority(), Some(PRIORITY_INPUT));
     assert_eq!(c.control_tx.priority(), Some(PRIORITY_CONTROL));
     assert_eq!(c.telemetry_tx.priority(), Some(PRIORITY_TELEMETRY));
-    assert_eq!(h.telemetry_tx.priority(), Some(PRIORITY_TELEMETRY));
+    let host_telemetry = h.telemetry_tx.as_mut().unwrap();
+    assert_eq!(host_telemetry.priority(), Some(PRIORITY_TELEMETRY));
     const { assert!(PRIORITY_INPUT > PRIORITY_CONTROL && PRIORITY_CONTROL > PRIORITY_TELEMETRY) };
 
     // Control, both directions.
@@ -126,7 +127,7 @@ async fn pair_then_reconnect_with_pinned_certs_and_use_every_channel() {
     assert_eq!(tele_rx.recv().await.unwrap(), Some(tele.clone()));
 
     // Telemetry, host -> client.
-    h.telemetry_tx.send(&tele).await.unwrap();
+    h.telemetry_tx.as_mut().unwrap().send(&tele).await.unwrap();
     let mut host_tele = c.accept_telemetry().await.unwrap();
     assert_eq!(host_tele.recv().await.unwrap(), Some(tele));
 

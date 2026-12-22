@@ -451,7 +451,7 @@ impl Connecting {
             newly_paired,
             control_tx,
             control_rx,
-            telemetry_tx,
+            telemetry_tx: Some(telemetry_tx),
             conn,
             bufs: Mutex::default(),
         })
@@ -485,7 +485,8 @@ pub struct HostSession {
     pub newly_paired: bool,
     pub control_tx: MsgSender<ControlMessage>,
     pub control_rx: MsgReceiver<ControlMessage>,
-    pub telemetry_tx: MsgSender<TelemetryMessage>,
+    /// `Some` until taken, for a task of its own.
+    pub telemetry_tx: Option<MsgSender<TelemetryMessage>>,
     conn: Connection,
     bufs: Mutex<SendBufs>,
 }

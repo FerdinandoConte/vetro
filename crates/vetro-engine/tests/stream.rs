@@ -310,6 +310,16 @@ async fn in_process_engine_streams_and_shuts_down_cleanly() {
         .unwrap();
     start_stream(&mut c).await;
     let received = receive(&mut c, true).await;
+    // The same frame times that go to the JSONL reach the client, for its HUD (#168).
+    let mut host_times = c.accept_telemetry().await.unwrap();
+    let mut times = Vec::new();
+    while times.len() < FRAMES {
+        let m = tokio::time::timeout(WAIT, host_times.recv()).await;
+        match m.expect("host frame times").unwrap() {
+            Some(TelemetryMessage::HostFrame(t)) => times.push(t),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
 
     e.stop().await;
     assert_eq!(close_code(&c).await, 0, "a clean stop closes with code 0");
@@ -318,6 +328,27 @@ async fn in_process_engine_streams_and_shuts_down_cleanly() {
     assert!(lines.len() >= FRAMES);
     assert_logged(&lines, 0, &received);
     assert_opens_with_keyframe(&lines, 0, &received);
+    for (t, l) in times.iter().zip(&lines) {
+        assert_eq!(
+            [
+                u64::from(t.frame_id),
+                t.capture_us,
+                t.encode_start_us,
+                t.encode_end_us,
+                t.send_us,
+                u64::from(t.encoded_bytes),
+            ],
+            [
+                "frame_id",
+                "capture_us",
+                "encode_start_us",
+                "encode_end_us",
+                "send_us",
+                "encoded_bytes",
+            ]
+            .map(|k| field(l, k))
+        );
+    }
     let text = std::fs::read_to_string(&tele).unwrap();
     for l in [
         r#"{"type":"link_feedback","session":0,"#,

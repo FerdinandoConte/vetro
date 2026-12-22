@@ -1,0 +1,60 @@
+//! The host's stage times of each frame, sent to the client for its latency HUD (#168).
+//!
+//! The session loop only queues a record; a task of its own writes the client's telemetry
+//! stream. A client that stops reading that stream stops the task, never the loop.
+
+use crate::telemetry::Recorder;
+use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel};
+use std::time::Duration;
+use tokio::time::MissedTickBehavior;
+use vetro_protocol::messages::{HostFrameTimes, TelemetryMessage};
+use vetro_transport::MsgSender;
+
+/// Records waiting for the task: over 100 ms of frames at 500 fps.
+pub const QUEUE: usize = 64;
+/// How often the task empties the queue. It polls instead of parking in `recv` (as
+/// `telemetry::write_all` does), so queueing takes no lock and wakes nobody; the records of
+/// several frames also share a packet.
+pub const POLL: Duration = Duration::from_millis(50);
+
+pub struct HostTimes {
+    tx: SyncSender<HostFrameTimes>,
+    drops: Recorder,
+}
+
+impl HostTimes {
+    /// Starts the task, which ends with the connection or once this is dropped. Records that do
+    /// not fit are counted as drops of `drops`.
+    pub fn start(stream: MsgSender<TelemetryMessage>, drops: Recorder) -> Self {
+        let (tx, rx) = sync_channel(QUEUE);
+        tokio::spawn(write(rx, stream));
+        Self { tx, drops }
+    }
+
+    /// Never waits, never allocates, takes no lock.
+    pub fn record(&self, t: HostFrameTimes) {
+        if let Err(TrySendError::Full(_)) = self.tx.try_send(t) {
+            self.drops.count_drop();
+        }
+    }
+}
+
+async fn write(rx: Receiver<HostFrameTimes>, mut stream: MsgSender<TelemetryMessage>) {
+    let mut tick = tokio::time::interval(POLL);
+    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        loop {
+            let next = rx.try_recv();
+            match next {
+                Ok(t) => {
+                    if stream.send(&TelemetryMessage::HostFrame(t)).await.is_err() {
+                        return;
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return,
+            }
+        }
+    }
+}

@@ -23,6 +23,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\hil\run-hil.ps1 -Trans
 | Parameter | Meaning |
 |---|---|
 | `-Transport usb\|wifi` | Which link the tablet uses; picks the baseline and the §4 budgets. Required. |
+| `-Device <model>` | Which device to use when other Android devices are attached, for example `-Device SM-X906B` (see "Other Android devices"). |
 | `-Issue <n>` | Tracking issue to comment on (M1: 14). Required unless `-NoPost`. |
 | `-NoPost` | Write the summary locally only. |
 | `-Seconds <n>` | Measured time after the tablet connects (default 120, ADR-0018; the first 2 s are warm-up). |
@@ -33,7 +34,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\hil\run-hil.ps1 -Trans
 | `-SkipBuild` | Use the binaries already in `target/`. |
 | `-UpdateBaseline` | Measure five `gpu-bars` runs on this clean commit (one Pair tap each; a run that does not qualify is repeated, at most 8 sessions) and write `bench/baseline.json` from them; merge by PR. The benches run before the first session only. |
 | `-Confirm` | Rerun the newest first failure (`bench/hil/raw/*/failing.json`) once, on the same commit. |
-| `-SelfTest` | Check the toolchain and USB tethering logic, then print what a run would pick on this PC. No tablet, no build; CI runs it. |
+| `-SelfTest` | Check the toolchain, USB tethering and device choice logic, then print what a run would pick on this PC. No tablet, no build; CI runs it. |
 
 Exit code: 0 done (gate passed or flaky, noisy, not gated, or baseline written), 10 performance
 gate failed and confirmed by the rerun, 11 rerun needed (a first failure: run again with
@@ -69,6 +70,19 @@ Every run (physical steps):
    `-UpdateBaseline` the PC beeps again for each of the five runs: one tap each.
 4. After exit 11 with "Prima prova fallita", run the same command again with `-Confirm` (one more
    tap): only the same stage or cap failing again blocks the PR.
+
+**Other Android devices** may stay attached; the run never touches them. It uses the first that applies:
+1. `-Device <model>`: the whole model name as `adb devices -l` shows it (`-` or `_`, any case);
+2. the device whose serial number is in the environment variable `ANDROID_SERIAL`;
+3. the only device attached.
+
+None or two of the chosen model, an absent `ANDROID_SERIAL` device, or several devices and no choice
+stop the run (exit 3) with a message that lists the models, never the serial numbers. Without a choice
+a device that is not ready counts too: it may be the tablet. If only another device is attached, rule 3
+takes it, so pass `-Device` whenever nobody is watching. Every adb command names the device (`-s`); the
+APK build ends with its own Gradle process (`--no-daemon`) and stops no shared daemon. The driver never
+stops the adb server, but adb itself replaces a running server of another version: use one
+platform-tools for all the work on the PC.
 
 Close any running `vetro-engine` (or the tray's engine) first: the run starts its own on port
 47800 and the tray pipe.

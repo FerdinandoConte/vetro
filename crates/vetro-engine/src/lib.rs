@@ -1288,6 +1288,42 @@ mod tests {
         }
     }
 
+    /// #173: a busy PC's own delay swings by 10 ms while the link's queue grows by 11 ms per
+    /// report. The client's delay holds both, in windows aligned with the host's or one report
+    /// apart, and the queue must show through.
+    #[tokio::test]
+    async fn a_swinging_pc_delay_does_not_hide_a_congested_link() {
+        let cfg = Config {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            ..Config::default()
+        };
+        let engine = Engine::bind(&cfg, &Identity::generate().unwrap()).unwrap();
+        let ((_host, _client, h), _c, _rx) = telemetry_pair().await;
+        // Capture times lie up to 10 ms back.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let pc_us = |report: u64| (report % 2) * 10_000;
+        for apart in [0, 1] {
+            let mut st = moving_bars_stream(engine.clock);
+            st.sent = Sent::new(0);
+            for i in 1..=6 {
+                let mut f = st.pump.mailbox.take().await.unwrap();
+                f.meta.capture_us = engine.clock.now_us() - pc_us(i + apart);
+                // One interval at the cap, so the report is not app-limited.
+                f.data.resize(CAP as usize * 1_000 / 8 / 10, 0);
+                engine
+                    .send(&h, 0, &mut Fragmenter::new(), &mut st, f)
+                    .unwrap();
+                let report = LinkFeedback {
+                    delay_gradient_us: 11_000 + pc_us(i) as i32 - pc_us(i - 1) as i32,
+                    received_kbps: CAP * 9 / 10,
+                    ..calm()
+                };
+                st.on_feedback(&report, i * u64::from(LINK_FEEDBACK_INTERVAL_US));
+            }
+            assert!(st.rate.bitrate_kbps() < CAP, "windows {apart} report apart");
+        }
+    }
+
     /// What the overlay reports reaches the client: the position as a datagram, the shape and
     /// the capture state on the control stream.
     #[tokio::test]

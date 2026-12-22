@@ -72,20 +72,6 @@ pub enum ReassemblyError {
     Fec(reed_solomon_simd::Error),
 }
 
-impl core::fmt::Display for ReassemblyError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::InvalidHeader(field) => write!(f, "invalid fragment header: {field}"),
-            Self::Inconsistent => f.write_str("fragment disagrees with its frame"),
-            Self::TooLarge => f.write_str("frame exceeds the size limit"),
-            Self::BadLength => f.write_str("frame length prefix out of range"),
-            Self::Fec(e) => write!(f, "reed-solomon: {e}"),
-        }
-    }
-}
-
-impl std::error::Error for ReassemblyError {}
-
 /// A complete frame. `data` borrows the reassembler's buffer: hand it to the decoder before the
 /// next `push`.
 #[derive(Debug, PartialEq, Eq)]

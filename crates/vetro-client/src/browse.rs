@@ -3,8 +3,8 @@
 //! functions in `android::browse` only convert arguments and the returned string.
 //!
 //! Everything in an event comes from an unauthenticated LAN record. The name is sanitized and
-//! bounded here; the fingerprint is only a hint for matching a stored pin (see
-//! [`crate::discovery::paired_hosts`]): the pairing QR is the only source of a pin.
+//! bounded here; the fingerprint is only a hint for matching a stored pin: the pairing QR is
+//! the only source of a pin.
 
 use crate::discovery::{Browser, HostEvent};
 use std::collections::BTreeMap;

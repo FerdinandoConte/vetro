@@ -19,6 +19,8 @@ pub mod rate;
 mod retry;
 
 #[cfg(windows)]
+mod awake;
+#[cfg(windows)]
 pub mod d3d11;
 #[cfg(windows)]
 pub mod dda;

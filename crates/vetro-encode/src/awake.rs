@@ -20,7 +20,7 @@ use windows::Win32::System::SystemInformation::{
 use windows::Win32::System::Threading::{
     GetCurrentThread, SetThreadInformation, SetThreadPriority,
     THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED,
-    THREAD_POWER_THROTTLING_STATE, THREAD_PRIORITY_LOWEST, ThreadPowerThrottling,
+    THREAD_POWER_THROTTLING_STATE, THREAD_PRIORITY_IDLE, ThreadPowerThrottling,
 };
 
 /// How long after a frame the thread keeps spinning: longer than the gap between the frames of a
@@ -89,7 +89,7 @@ impl Awake {
 }
 
 impl Drop for Awake {
-    /// Does not wait for the thread: at the lowest priority it may not run for a long time on a busy
+    /// Does not wait for the thread: at idle priority it may not run for a long time on a busy
     /// PC, and it owns all it uses.
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
@@ -120,10 +120,11 @@ fn run(s: &Shared, on_ac: fn() -> bool) {
 
 /// Asks Windows to run the calling thread for efficiency (EcoQoS): an efficiency core where there
 /// is one, at a low clock. EcoQoS does not lower the scheduling priority, so that is set too: any
-/// other thread that wants the core gets it.
+/// other thread that wants the core gets it. Idle, not lowest: lowest follows the process's class
+/// and would equal an ordinary program's priority with `VETRO_ABOVE_NORMAL=1` (#180).
 fn efficient() -> windows::core::Result<()> {
     // SAFETY: the pseudo-handle of the calling thread.
-    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST) }?;
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE) }?;
     let state = THREAD_POWER_THROTTLING_STATE {
         Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
         ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,

@@ -47,6 +47,9 @@
   powershell -NoProfile -ExecutionPolicy Bypass -File tools\hil\run-hil.ps1 -Transport wifi -Issue 14 -UpdateBaseline
 
 .EXAMPLE
+  powershell -NoProfile -ExecutionPolicy Bypass -File tools\hil\run-hil.ps1 -Transport wifi -NoPost -SkipBuild -WaitIdleMinutes 0 -Load 8 -Watch
+
+.EXAMPLE
   powershell -NoProfile -ExecutionPolicy Bypass -File tools\hil\run-hil.ps1 -SelfTest
 #>
 [CmdletBinding(DefaultParameterSetName = 'Run')]
@@ -66,6 +69,10 @@ param(
     # tethering adapter's IPv4; left out, the script finds it and uses port 47800.
     [string]$Bind,
     [switch]$SkipBuild,
+    # Busy loops at normal priority while the session is measured (#180). The run is never VALID.
+    [ValidateRange(0, 256)][int]$Load = 0,
+    # Also write where the engine's time goes: per thread on a CPU or waiting for one, and the GPU (EngineWatch.cs, #180).
+    [switch]$Watch,
     # Measure five gpu-bars runs (one Pair tap each) and write bench/baseline.json from them; merge it by PR.
     [switch]$UpdateBaseline,
     # Rerun the newest first failure (bench\hil\raw\*\failing.json) once, on the same commit.
@@ -131,6 +138,37 @@ function Wait-BuildSlot {
         Start-Sleep -Seconds 60
     }
     Stop-Run 3 'Memoria ancora bassa dopo 30 minuti: chiudi qualche programma e rilancia.'
+}
+
+# A run with -Load is NOISY whatever the PC looked like at the two checks, so it can never gate.
+function Save-Guard($Guard, [string]$Path) {
+    if ($Load) {
+        $Guard.Value.policy.bench_ok = $false
+        $Guard.Text = $Guard.Value | ConvertTo-Json -Depth 4
+    }
+    $Guard.Text | Out-File -Encoding utf8 $Path
+}
+
+# EngineWatch.cs: the busy loops and the engine's thread and GPU times.
+function Import-Watch { Add-Type -Path (Join-Path $PSScriptRoot 'EngineWatch.cs') -ReferencedAssemblies System, System.Core }
+
+# The watch as Markdown for the summary; README, "A busy PC", says how to read it.
+function Format-Watch($W) {
+    $f = { param($v, $d = 2) ([double]$v).ToString("F$d", [cultureinfo]::InvariantCulture) }
+    $gpu = { param($t, $d) if ($t.Count) { @($t.GetEnumerator() | Sort-Object Value -Descending | ForEach-Object { "$($_.Key) $(& $f $_.Value $d)" }) -join ', ' } else { 'none' } }
+    "### Where the engine's time goes (all times in ms per frame)"
+    ''
+    "- $($W.Frames) frames in $(& $f $W.Seconds 1) s = $(& $f $W.Fps 1) fps; encode, mean: **$(& $f $W.EncodeMsPerFrame)**"
+    "- GPU busy for the engine: **$(& $gpu $W.GpuBusyMsPerFrame 2)**; for other programs, in % of the time: $(& $gpu $W.OtherProgramsGpuPercent 1)"
+    "- CPU clock: $(& $f $W.CpuPerformancePercent 0) % of nominal; $($W.Samples) samples of the thread states"
+    if ($W.Problem) { "- **Incomplete:** $($W.Problem)" }
+    ''
+    '| Thread | Started in | Priority (base / highest) | On a CPU | Waiting for a CPU |'
+    '|---|---|---|---|---|'
+    foreach ($t in @($W.Threads | Where-Object { $_.CpuMsPerFrame -ge 0.005 -or $_.ReadyMsPerFrame -ge 0.005 })) {
+        "| $($t.Name) | $($t.Module) | $($t.BasePriority) / $($t.MaxPriority) | $(& $f $t.CpuMsPerFrame 3) | $(& $f $t.ReadyMsPerFrame 3) |"
+    }
+    ''
 }
 
 # ---- Toolchain and USB tethering (pure functions; -SelfTest checks them) -------------------
@@ -392,6 +430,34 @@ function Invoke-SelfTest {
     & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Repo 'tools\idle-guard.ps1') -SelfTest | Out-Null
     Ok 'idle-guard.ps1 -SelfTest passes (policy and CPU averaging)' ($LASTEXITCODE -eq 0)
 
+    # -Load and -Watch (#180).
+    $bad = Join-Path ([IO.Path]::GetTempPath()) "vetro-hil-guard-$PID.json"
+    try {
+        foreach ($Load in 0, 1) {
+            $text = '{ "idle_minutes": 20, "policy": { "mode": "idle", "bench_ok": true } }'
+            Save-Guard ([pscustomobject]@{ Text = $text; Value = ($text | ConvertFrom-Json) }) $bad
+            $saved = [IO.File]::ReadAllText($bad) | ConvertFrom-Json
+            Ok "with -Load $Load a good check is saved as bench_ok $(-not $Load)" ($saved.policy.bench_ok -eq (-not $Load) -and $saved.idle_minutes -eq 20)
+        }
+        Import-Watch
+        [Vetro.BusyLoad]::Start(2, 60)
+        Ok 'the load runs' ([Vetro.BusyLoad]::Running -eq 2)
+        [IO.File]::WriteAllText($bad, '')
+        $w = New-Object Vetro.EngineWatch $PID, $bad
+        [IO.File]::WriteAllText($bad, '{"type":"host_frame","session":0,"encode_start_us":1000,"encode_end_us":7000,"send_us":7100}' + "`n" + '{"type":"client_frame","session":0}' + "`n")
+        Start-Sleep -Seconds 1
+        $w.Finish()
+        [Vetro.BusyLoad]::Stop()
+        Ok 'the load ends when told' ([Vetro.BusyLoad]::Running -eq 0)
+        [Vetro.BusyLoad]::Start(1, 0.1); Start-Sleep -Seconds 1
+        Ok 'the load ends by itself' ([Vetro.BusyLoad]::Running -eq 0)
+        $md = @(Format-Watch $w)
+        $md | Write-Host
+        Ok 'the watch counts the host frames and their encode time' ($w.Frames -eq 1 -and $w.EncodeMsPerFrame -eq 6)
+        Ok 'the watch sees the CPU time of a busy thread' ($w.Samples -gt 5 -and $w.Threads[0].CpuMsPerFrame -gt 100 -and $w.Threads[0].BasePriority -eq (Get-Process -Id $PID).BasePriority)
+        Ok 'the watch prints one line per thread that did anything' (@($md | Where-Object { $_ -match '^\| .* \d+ / \d+ \|' }).Count -ge 2)
+    } finally { Remove-Item -Force $bad -ErrorAction SilentlyContinue }
+
     # This PC, read only: what a run would pick now. Informational, never fails.
     try {
         $tc = if ($env:RUSTUP_TOOLCHAIN) { $env:RUSTUP_TOOLCHAIN } else { Get-MsvcToolchain $toml }
@@ -409,6 +475,7 @@ if ($SelfTest) { Invoke-SelfTest; exit 0 }
 
 # ---- 1. Checks that need no build ---------------------------------------------------------
 if ($UpdateBaseline -and $Pattern -cne 'gpu-bars') { Stop-Run 2 'La base di confronto (-UpdateBaseline) si misura solo con -Pattern gpu-bars: togli uno dei due.' }
+if ($Load -and ($UpdateBaseline -or $Confirm)) { Stop-Run 2 'Con -Load la prova non vale mai per il controllo: togli -UpdateBaseline o -Confirm.' }
 if ($UpdateBaseline -and $Confirm) { Stop-Run 2 '-UpdateBaseline e -Confirm non vanno insieme: togli uno dei due.' }
 $commit = (& git rev-parse --short HEAD | Out-String).Trim()
 if (Test-Dirty) { $commit += '-dirty' }
@@ -490,6 +557,7 @@ if (-not $SkipBuild) {
 # process's class, so every run measures at the same, normal priority.
 [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass = 'Normal'
 $Apk = $BuiltApk
+if ($Load -or $Watch) { Import-Watch }
 foreach ($f in @($EngineExe, $HilExe, $HostBench, $TabletBench, $Apk)) {
     if (-not (Test-Path $f)) { Stop-Run 3 "Manca $(Split-Path -Leaf $f): rilancia senza -SkipBuild." }
 }
@@ -526,8 +594,7 @@ while ($true) {
     }
     Start-Sleep -Seconds 60
 }
-$guardStart = Join-Path $runDir 'guard-start.json'
-$g.Text | Out-File -Encoding utf8 $guardStart
+Save-Guard $g (Join-Path $runDir 'guard-start.json')
 
 # ---- 5. ADR-0006: QUIC vs raw UDP on each device (a baseline's first run only) ------------
 if ($attempt -eq 1) {
@@ -603,26 +670,48 @@ if (-not $hit -or $hit -eq 'ENGINE EXITED') {
     Stop-Run 3 "Il tablet non si e' collegato entro 5 minuti. Controlla che $link e rilancia."
 }
 Say "Collegato. Misuro per $Seconds secondi."
-$ended = Read-Engine ($Seconds + $WarmupSec) '(ended|EXITED)'
-Stop-Engine
+$watching = $null
+try {
+    if ($Load) { Say "Tengo occupati $Load processori durante la misura."; [Vetro.BusyLoad]::Start($Load, $Seconds + 60) }
+    $ended = Read-Engine $WarmupSec '(ended|EXITED)'
+    if (-not $ended) {
+        if ($Watch) { $watching = New-Object Vetro.EngineWatch $engine.Id, $tele }
+        $ended = Read-Engine $Seconds '(ended|EXITED)'
+        if ($watching -and -not $ended) { $watching.Finish() }
+    }
+} finally {
+    # Also on Ctrl+C or an error: neither the load nor the engine may stay.
+    if ($Load) { [Vetro.BusyLoad]::Stop() }
+    Stop-Engine
+}
 if ($ended) { Stop-Run 3 'La sessione si e'' chiusa durante la misura: guarda engine.log e scrivi a Claude.' }
 
 # Stop-Engine waited for the engine to exit; settle 5 s so its teardown (one reading of 57 % in
 # run 31) falls outside the 5 s mean that follows (#115).
 Start-Sleep -Seconds 5
-$guardEnd = Join-Path $runDir 'guard-end.json'
-(Get-Guard $GuardCpuSec).Text | Out-File -Encoding utf8 $guardEnd
+Save-Guard (Get-Guard $GuardCpuSec) (Join-Path $runDir 'guard-end.json')
 
 # ---- 7. Record, analyse and post ----------------------------------------------------------
 [ordered]@{
     date = (Get-Date -Format 'yyyy-MM-dd HH:mm'); commit = $commit; transport = $Transport
-    pattern = $Pattern; device = $model; setup = (Get-Setup)
+    pattern = $Pattern; device = $model; setup = (Get-Setup); load = $Load
+    # The engine's experimental switches (VETRO_KEEP_AWAKE and the like): they tell the sides of an A/B apart.
+    switches = @(Get-ChildItem Env:VETRO_* | Where-Object { $_.Value -eq '1' } | ForEach-Object { $_.Name })
 } | ConvertTo-Json -Depth 4 | Out-File -Encoding utf8 (Join-Path $runDir 'run.json')
 $summary = Join-Path $runDir 'summary.md'
 $hilArgs = @('--run', $runDir, '--baseline', 'bench\baseline.json', '--warmup-ms', ($WarmupSec * 1000))
 if ($ConfirmFile) { $hilArgs += @('--confirm', $ConfirmFile) }
 & $HilExe @hilArgs
 $gate = $LASTEXITCODE
+if ($Load -or $watching) {
+    $extra = @("Busy loops at normal priority during the session: $Load. Switches on: $(@(Get-ChildItem Env:VETRO_* | Where-Object { $_.Value -eq '1' } | ForEach-Object { $_.Name }) -join ', ')", '')
+    if ($watching) {
+        $watching | ConvertTo-Json -Depth 4 | Out-File -Encoding utf8 (Join-Path $runDir 'watch.json')
+        $extra += Format-Watch $watching
+    }
+    $extra | Write-Host
+    if (Test-Path $summary) { [IO.File]::AppendAllText($summary, "`n" + ($extra -join "`n") + "`n") }
+}
 if ($gate -eq 2) { Stop-Run 3 "L'analisi non e'' riuscita: scrivi a Claude il messaggio qui sopra." }
 
 if (-not $NoPost) {

@@ -2,7 +2,7 @@
 //! 4), clock alignment, the extra measurements M1-11 owes, the performance gate and the
 //! five-run baseline (ADR-0012, amended by ADR-0018).
 
-use crate::parse::{Bench, ClockSample, Guard, HostFrame, Setup, Telemetry};
+use crate::parse::{Bench, ClockSample, Guard, HostFrame, Motion, Setup, Telemetry};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
@@ -500,6 +500,17 @@ pub fn script_moving(elapsed_us: u64) -> bool {
     (elapsed_us / SCRIPT_PHASE_US).is_multiple_of(2)
 }
 
+/// The engine repeats the last picture of a real desktop once, this long after it
+/// (`vetro_engine::source::TRAIL_US`; a test checks the copy).
+pub const TRAIL_US: u64 = 100_000;
+
+/// The still phases that began in a run of `motion`: the engine's repeat of the last moving
+/// picture falls in each of them, so a healthy run has this many frames while still.
+pub fn expected_repeats(motion: &Motion) -> u64 {
+    let last_us = ((motion.seconds * 1e6) as u64).saturating_sub(1);
+    last_us.saturating_add(SCRIPT_PHASE_US) / (2 * SCRIPT_PHASE_US)
+}
+
 /// A cut this soon after a still→moving transition reads as a false overuse at motion start.
 pub const MOTION_START_US: u64 = 1_000_000;
 
@@ -507,6 +518,8 @@ pub const MOTION_START_US: u64 = 1_000_000;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Phase {
     pub seconds: f64,
+    /// Host frames, with or without a client record.
+    pub frames: usize,
     /// In [`STAGES`] order, ms.
     pub stages: Vec<(&'static str, Option<Pct>)>,
     pub keyframes: usize,
@@ -538,7 +551,12 @@ pub struct Scripted {
 /// first frame (the engine's zero too). Frames are filed by `capture_us`; the engine ends each
 /// moving phase up to 40 ms early (`SCRIPT_STOP_EARLY`), so no frame lands in a still phase and
 /// moving time is over-counted by at most 0.4 %.
-pub fn scripted(t: &Telemetry, warmup_us: u64) -> Scripted {
+///
+/// With `motion` (`run-hil.ps1 -MoveWindow`) the schedule is that of the harness's window instead:
+/// from its first moving frame, for as long as it ran, in its session only. The window starts after
+/// the warm-up, so nothing more is left out. It ends each moving phase 40 ms early and starts all
+/// but the first 40 ms late: moving time is over-counted by at most 0.8 %.
+pub fn scripted(t: &Telemetry, warmup_us: u64, motion: Option<&Motion>) -> Scripted {
     let mut secs = [0.0f64; 2];
     let mut host: [Vec<HostFrame>; 2] = Default::default();
     let (mut keyframes, mut changes) = ([0; 2], [0; 2]);
@@ -546,11 +564,23 @@ pub fn scripted(t: &Telemetry, warmup_us: u64) -> Scripted {
     const CYCLE: u64 = 2 * SCRIPT_PHASE_US;
     // Moving time in [0, e) of a session's schedule.
     let moving_us = |e: u64| e / CYCLE * SCRIPT_PHASE_US + (e % CYCLE).min(SCRIPT_PHASE_US);
-    for frames in sessions(t).values() {
-        let first = frames[0].capture_us;
-        // Measured span, in time since the first frame.
-        let from = warmup_us;
-        let to = frames[frames.len() - 1].capture_us - first;
+    for (session, frames) in &sessions(t) {
+        // The schedule's zero, then the measured span in time since it.
+        let (first, from, to) = match motion {
+            None => {
+                let first = frames[0].capture_us;
+                (
+                    first,
+                    warmup_us,
+                    frames[frames.len() - 1].capture_us - first,
+                )
+            }
+            // `to` is the last µs inside: a run that ends with a still phase has no motion start there.
+            Some(m) if m.session == *session => {
+                (m.start_us, 0, ((m.seconds * 1e6) as u64).saturating_sub(1))
+            }
+            Some(_) => continue,
+        };
         if to > from {
             let moving = moving_us(to) - moving_us(from);
             secs[0] += moving as f64 / 1e6;
@@ -559,8 +589,10 @@ pub fn scripted(t: &Telemetry, warmup_us: u64) -> Scripted {
             motion_starts += to / CYCLE - from.saturating_sub(1) / CYCLE;
         }
         for (i, h) in frames.iter().enumerate() {
-            let elapsed = h.capture_us - first;
-            if elapsed < from {
+            let Some(elapsed) = h.capture_us.checked_sub(first) else {
+                continue;
+            };
+            if elapsed < from || elapsed > to {
                 continue;
             }
             let p = usize::from(!script_moving(elapsed));
@@ -585,6 +617,7 @@ pub fn scripted(t: &Telemetry, warmup_us: u64) -> Scripted {
         };
         Phase {
             seconds: secs[p],
+            frames: only.host.len(),
             // The warm-up is already out.
             stages: analyze(&only, 0).stages,
             keyframes: keyframes[p],
@@ -1573,7 +1606,7 @@ pub(crate) mod tests {
 
     #[test]
     fn scripted_run_is_split_by_phase() {
-        let s = scripted(&scripted_run(), 2_000_000);
+        let s = scripted(&scripted_run(), 2_000_000, None);
         // Measured 2 s to 44.99 s: moving 8 + 10 + 4.99 s, still 20 s.
         assert!((s.moving.seconds - 22.99).abs() < 1e-9, "{s:?}");
         assert!((s.still.seconds - 20.0).abs() < 1e-9, "{s:?}");
@@ -1593,10 +1626,64 @@ pub(crate) mod tests {
         assert_eq!(n(&s.still, "total"), Some(1));
 
         // A warm-up past the first transition leaves it uncounted, and its cut with it.
-        let late = scripted(&scripted_run(), 20_600_000);
+        let late = scripted(&scripted_run(), 20_600_000, None);
         assert_eq!((late.motion_starts, late.motion_start_cuts), (1, 0));
         // Phase time with no measured span is zero, never a panic.
-        assert_eq!(scripted(&Telemetry::default(), 0).moving.seconds, 0.0);
+        assert_eq!(scripted(&Telemetry::default(), 0, None).moving.seconds, 0.0);
+    }
+
+    /// A real desktop with the harness's window (#103): frames before the window moves, then its
+    /// 40 s schedule from 7 s on, the engine's repeat of the last picture in each still phase, a
+    /// clock tick in one of them, and a frame when it closes.
+    #[test]
+    fn automatic_motion_is_split_by_the_windows_own_schedule() {
+        let zero = BEHIND + 7_000_000;
+        let motion = Motion {
+            session: 1,
+            start_us: zero,
+            seconds: 40.0,
+            refresh_hz: 100,
+            cpu_percent: 0.5,
+        };
+        let mut t = Telemetry::default();
+        let mut push = |session, at: u64| {
+            let id = t.host.len() as u32;
+            t.host.push(host(session, id, at));
+        };
+        push(0, zero + 1_000_000); // another session
+        push(1, zero - 5_000_000); // the desktop's first picture
+        push(1, zero - 500_000); // the window appears
+        for i in 0..4000u64 {
+            let into = i * 10_000 % (2 * SCRIPT_PHASE_US);
+            let late = if i < 2000 { 0 } else { 40_000 };
+            if (late..SCRIPT_PHASE_US - 40_000).contains(&into) {
+                push(1, zero + i * 10_000);
+            }
+        }
+        push(1, zero + 9_950_000 + TRAIL_US);
+        push(1, zero + 29_950_000 + TRAIL_US);
+        push(1, zero + 15_000_000);
+        push(1, zero + 40_000_500);
+        let s = scripted(&t, 2_000_000, Some(&motion));
+        assert_eq!((s.moving.frames, s.still.frames), (996 + 992, 3), "{s:?}");
+        assert!((s.moving.seconds - 20.0).abs() < 1e-5, "{s:?}");
+        assert!((s.still.seconds - 20.0).abs() < 1e-5, "{s:?}");
+        assert_eq!(s.motion_starts, 1);
+        assert_eq!(expected_repeats(&motion), 2);
+        for (seconds, n) in [(0.0, 0), (10.0, 0), (15.0, 1), (30.0, 1), (120.0, 6)] {
+            let m = Motion {
+                seconds,
+                ..motion.clone()
+            };
+            assert_eq!(expected_repeats(&m), n, "{seconds} s");
+        }
+    }
+
+    /// `DeskMover.cs` moves the window on the same schedule.
+    #[test]
+    fn the_window_has_the_same_phases() {
+        let cs = include_str!("../DeskMover.cs");
+        assert!(cs.contains(&format!("long PhaseUs = {SCRIPT_PHASE_US};")));
     }
 
     #[test]
@@ -1730,6 +1817,7 @@ pub(crate) mod tests {
                 keys: BTreeMap::from([("android_version".into(), "16".into())]),
                 info: BTreeMap::from([("gpu_driver".into(), "31.0.101.5592".into())]),
             },
+            motion: None,
         }
     }
 
@@ -2179,6 +2267,8 @@ pub(crate) mod tests {
             frames in prop::collection::vec((0u32..3, 0u32..50, any::<u64>(), any::<u64>(), any::<bool>()), 0..60),
             samples in prop::collection::vec((0u32..3, any::<u64>(), any::<i64>(), any::<u64>()), 0..30),
             reports in prop::collection::vec((0u32..3, any::<u64>()), 0..20),
+            start_us in any::<u64>(),
+            seconds in any::<f64>(),
         ) {
             let mut t = Telemetry::default();
             for (session, frame_id, a, b, keyframe) in frames {
@@ -2196,7 +2286,10 @@ pub(crate) mod tests {
             }
             let a = analyze(&t, 1_000);
             prop_assert_eq!(a.host_frames, t.host.len());
-            let _ = scripted(&t, 1_000);
+            let _ = scripted(&t, 1_000, None);
+            let motion = Motion { session: 1, start_us, seconds, refresh_hz: 120, cpu_percent: 0.0 };
+            let s = scripted(&t, 1_000, Some(&motion));
+            prop_assert!(s.moving.frames + s.still.frames <= t.host.iter().filter(|h| h.session == 1).count());
         }
     }
 }

@@ -62,8 +62,7 @@ pub fn label_at_least_medium(sddl: &str) -> bool {
     };
     let ace = sddl[start + 1..].split(')').next().unwrap_or("");
     let fields: Vec<&str> = ace.split(';').collect();
-    // REVERT #176: the ACE flags are ignored.
-    if fields.len() != 6 {
+    if fields.len() != 6 || !fields[1].is_empty() {
         return false;
     }
     match fields[5] {

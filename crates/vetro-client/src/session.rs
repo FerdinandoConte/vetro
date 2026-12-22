@@ -124,7 +124,8 @@ fn retry(e: &Error, configured: bool, before: Option<Cause>) -> Option<Cause> {
         {
             Some(Cause::NetworkLost)
         }
-        // REVERT #176: a version mismatch is retried like a failing host.
+        // An answer, not a failing host: the same app would get it again.
+        Error::Transport(e) if e.is_version_mismatch() => None,
         // The host is still failing: the engine restarts, or an older one closes with code 1
         // when its encoder does not open. A rejected handshake (the device was unpaired, or the
         // pin no longer matches) will not heal by retrying.

@@ -10,11 +10,11 @@
 //! shard `i` at `m + i`, where `m` is the parity count rounded up to a power of two. Any `m` erased
 //! positions can be rebuilt from the others.
 
+use reed_solomon_simd::Error;
 use reed_solomon_simd::engine::{
     DefaultEngine, Engine, GF_MODULUS, GF_ORDER, GfElement, ShardsRefMut, tables, utils,
 };
 use reed_solomon_simd::rate::{DefaultRateDecoder, RateDecoder};
-use reed_solomon_simd::{Error, ReedSolomonEncoder};
 
 /// Up to this many missing shards are summed straight from the received ones; above it, encoding what
 /// arrived and solving for the missing ones is faster (measured, docs/performance/attempts.md).
@@ -22,7 +22,7 @@ const DIRECT_MAX_MISSING: usize = 2;
 
 /// Solving costs `missing²` shard operations and the transform a few per position, so the first is
 /// used up to this ratio of the two (measured, same page).
-const SYNDROME_MAX_PER_POSITION: usize = 3;
+const SYNDROME_MAX_PER_POSITION: usize = 5;
 
 /// Positions one frame can use: 256 (parity, rounded up) + `MAX_FRAGMENTS`, to a power of two.
 const MAX_POSITIONS: usize = 16_384;
@@ -165,55 +165,6 @@ impl Streamed {
         let mut shards = ShardsRefMut::new(m, blocks, acc);
         self.engine.fft(&mut shards, 0, m, parity, 0);
         self.work[..parity * blocks].chunks_exact(blocks)
-    }
-}
-
-/// Computes the parity of a frame. Keep one per session: its work space grows to the largest frame
-/// once and is reused.
-#[derive(Default)]
-pub struct FecEncoder {
-    streamed: Streamed,
-    /// For the shapes [`Streamed`] does not cover.
-    library: Option<ReedSolomonEncoder>,
-}
-
-impl FecEncoder {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Writes the parity shards of `data` to `parity`: as many as the latter has. All shards are
-    /// `shard_bytes` long (even).
-    pub fn encode<'a, 'b>(
-        &mut self,
-        data: impl ExactSizeIterator<Item = &'a [u8]>,
-        parity: impl ExactSizeIterator<Item = &'b mut [u8]>,
-        shard_bytes: usize,
-    ) -> Result<(), Error> {
-        let (d, p) = (data.len(), parity.len());
-        if high_rate(d, p) {
-            let m = p.next_power_of_two();
-            let made = self.streamed.encode(data.map(Some), m, p, shard_bytes);
-            made.zip(parity).for_each(|(a, out)| write_shard(a, out));
-            return Ok(());
-        }
-        let enc = match &mut self.library {
-            Some(e) => {
-                e.reset(d, p, shard_bytes)?;
-                e
-            }
-            None => self
-                .library
-                .insert(ReedSolomonEncoder::new(d, p, shard_bytes)?),
-        };
-        for s in data {
-            enc.add_original_shard(s)?;
-        }
-        let made = enc.encode()?;
-        made.recovery_iter()
-            .zip(parity)
-            .for_each(|(a, out)| out.copy_from_slice(a));
-        Ok(())
     }
 }
 
@@ -470,20 +421,22 @@ mod tests {
         for p in reed_solomon_simd::encode(data, parity, all.chunks_exact(bytes)).unwrap() {
             all.extend(p);
         }
-        let mut ours = vec![0xEE; parity * bytes];
-        let (d, p) = (
-            all.chunks_exact(bytes).take(data),
-            ours.chunks_exact_mut(bytes),
-        );
-        FecEncoder::new().encode(d, p, bytes).unwrap();
-        assert!(
-            ours == all[data * bytes..],
-            "{data} + {parity} shards, {bytes} B: parity"
-        );
+        if high_rate(data, parity) {
+            let mut ours = vec![0xEE; parity * bytes];
+            let d = all.chunks_exact(bytes).take(data).map(Some);
+            let mut streamed = Streamed::default();
+            let made = streamed.encode(d, parity.next_power_of_two(), parity, bytes);
+            made.zip(ours.chunks_exact_mut(bytes))
+                .for_each(|(a, s)| write_shard(a, s));
+            assert!(
+                ours == all[data * bytes..],
+                "{data} + {parity} shards, {bytes} B: parity"
+            );
+        }
         all
     }
 
-    /// Our encoder gives the library's parity, and every method rebuilds the shards not in `have`.
+    /// Every method rebuilds the shards not in `have`.
     fn check(dec: &mut FecDecoder, all: &[u8], have: &[bool], data: usize, bytes: usize) {
         let enough = have.iter().filter(|h| **h).count() >= data;
         // The library takes milliseconds per decode in a debug build: over the 15 000 patterns of 9 and

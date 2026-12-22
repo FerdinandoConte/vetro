@@ -19,8 +19,11 @@ fn ipc1_label_check_every_rid_and_alias() {
         for b in b'A'..=b'Z' {
             let alias = String::from_utf8(vec![a, b]).unwrap();
             let want = matches!(alias.as_str(), "ME" | "MP" | "HI" | "SI");
-            let sddl = format!("S:AI(ML;OICI;NW;;;{alias})");
+            let sddl = format!("S:AI(ML;;NW;;;{alias})");
             assert_eq!(label_at_least_medium(&sddl), want, "{sddl}");
+            // As ACE flags, known or not: refused.
+            let sddl = format!("S:AI(ML;{alias};NW;;;ME)");
+            assert!(!label_at_least_medium(&sddl), "{sddl}");
         }
     }
 }

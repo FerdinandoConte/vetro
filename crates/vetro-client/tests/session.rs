@@ -614,6 +614,24 @@ async fn a_code_5_close_ends_at_once_without_a_retry() {
 #[tokio::test]
 async fn a_code_5_close_during_the_retries_ends_them() {
     // Code 4, then the retry finds the driver gone: no more attempts.
+    let r = closed_at_the_first_retry(close_code::HOST_SETUP).await;
+    assert!(matches!(r, Err(Error::HostSetup)), "{r:?}");
+}
+
+#[tokio::test]
+async fn another_version_during_the_retries_ends_them() {
+    // Code 4, then the engine is replaced by one of another version (#176): not 5 retries and a
+    // host error, but the failed connection it is.
+    let r = closed_at_the_first_retry(close_code::VERSION_MISMATCH).await;
+    assert!(
+        matches!(&r, Err(Error::Transport(e)) if e.is_version_mismatch()),
+        "{r:?}"
+    );
+}
+
+/// The host closes a running session with code 4 and the first retry with `code`; then it
+/// accepts nothing more. The client's result.
+async fn closed_at_the_first_retry(code: u32) -> Result<End, Error> {
     let rig = Rig::new(true);
     let run = spawn(&rig, rig.config(None), vec![], None, true);
     let h = configured(&rig, &run).await;
@@ -625,9 +643,8 @@ async fn a_code_5_close_during_the_retries_ends_them() {
         within(h.control_rx.recv()).await.unwrap(),
         Some(ControlMessage::Capabilities(_))
     ));
-    h.close(close_code::HOST_SETUP);
-    let r = within(run.task).await.unwrap();
-    assert!(matches!(r, Err(Error::HostSetup)), "{r:?}");
+    h.close(code);
+    within(run.task).await.unwrap()
 }
 
 #[tokio::test]

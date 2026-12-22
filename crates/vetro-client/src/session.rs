@@ -124,6 +124,8 @@ fn retry(e: &Error, configured: bool, before: Option<Cause>) -> Option<Cause> {
         {
             Some(Cause::NetworkLost)
         }
+        // An answer, not a failing host: the same app would get it again.
+        Error::Transport(e) if e.is_version_mismatch() => None,
         // The host is still failing: the engine restarts, or an older one closes with code 1
         // when its encoder does not open. A rejected handshake (the device was unpaired, or the
         // pin no longer matches) will not heal by retrying.
@@ -183,8 +185,9 @@ impl Reconnect {
 /// [`run`], reconnecting after [`Error::HostError`] and after a lost network as [`Reconnect`]
 /// allows; `stop` is honoured while waiting too. Once retrying a host error, an attempt that
 /// ends before `Configure` with a connection error counts as one more failure; a rejected TLS
-/// handshake (unpaired) does not, and ends it with that error. [`Error::HostSetup`] (code 5)
-/// ends it at once, also during the retries: the PC needs fixing first. Gives
+/// handshake (unpaired) or another protocol version (close code 3 too) does not, and ends it
+/// with that error. [`Error::HostSetup`] (code 5) ends it at once, also during the retries: the
+/// PC needs fixing first. Gives
 /// [`Error::HostError`] once it gives up; a lost network is retried until it is back. While
 /// waiting and until the next `Configure`, `stats` reads as reconnecting.
 pub async fn run_reconnecting<D: Decoder>(
@@ -779,8 +782,17 @@ mod tests {
     #[test]
     fn only_a_host_error_or_a_lost_network_is_retried() {
         use Cause::{HostError, NetworkLost};
+        use vetro_protocol::version::{PROTOCOL_VERSION, VersionMismatch};
         use vetro_transport::Error as T;
+        use vetro_transport::close_code;
         let every = [None, Some(HostError), Some(NetworkLost)];
+        let closed_with = |code: u32| {
+            let close = quinn::ApplicationClose {
+                error_code: code.into(),
+                reason: Default::default(),
+            };
+            Error::from(T::from(quinn::ConnectionError::ApplicationClosed(close)))
+        };
         let lost = || Error::Transport(T::Timeout);
         for before in every {
             for configured in [false, true] {
@@ -792,6 +804,11 @@ mod tests {
                 for e in [
                     Error::HostSetup,
                     Error::NotPaired,
+                    Error::Transport(T::VersionMismatch(VersionMismatch {
+                        local: PROTOCOL_VERSION,
+                        remote: PROTOCOL_VERSION,
+                    })),
+                    closed_with(close_code::VERSION_MISMATCH),
                     Error::Protocol("test"),
                     Error::Decoder(DecoderError {
                         what: "test",
@@ -814,6 +831,10 @@ mod tests {
         assert_eq!(retry(&answer, true, Some(NetworkLost)), None);
         assert_eq!(retry(&answer, false, Some(NetworkLost)), None);
         assert_eq!(retry(&answer, false, Some(HostError)), Some(HostError));
+        // An older engine whose encoder does not open closes with code 1: still failing.
+        let older = closed_with(close_code::PROTOCOL_ERROR);
+        assert_eq!(retry(&older, false, Some(HostError)), Some(HostError));
+        assert_eq!(retry(&older, true, Some(HostError)), None);
     }
 
     #[test]

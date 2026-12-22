@@ -5,7 +5,7 @@
 mod common;
 
 use common::{field, scratch, unhex};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::BufRead;
 use std::net::{SocketAddr, UdpSocket};
 use std::path::Path;
@@ -136,15 +136,38 @@ async fn receive(c: &mut ClientSession, fresh: bool) -> Vec<(u32, usize, bool)> 
     let mut got: Vec<(u32, usize, bool)> = Vec::new();
     let mut asked_at = None;
     let mut keyframe_after_ask = false;
+    let (mut last_dgram, mut longest_gap) = (Instant::now(), Duration::ZERO);
+    // Fragments of each keyframe that arrived after the request, of how many.
+    let mut key_fragments: BTreeMap<u32, (u16, u16)> = BTreeMap::new();
     let deadline = Instant::now() + WAIT;
     while got.len() < FRAMES || !keyframe_after_ask {
-        let dgram = tokio::time::timeout_at(deadline.into(), c.read_datagram())
-            .await
-            .expect("frames keep coming")
-            .unwrap();
+        let Ok(dgram) = tokio::time::timeout_at(deadline.into(), c.read_datagram()).await else {
+            panic!(
+                "no {FRAMES} frames and requested keyframe in {WAIT:?}: {} frames, last {:?}, \
+                 keyframe asked at frame {asked_at:?}, fragments of later keyframes \
+                 {key_fragments:?}, {} frames lost (last {:?}), longest gap between datagrams \
+                 {longest_gap:?}, last datagram {:?} ago",
+                got.len(),
+                got.last(),
+                reassembler.lost_frames(),
+                reassembler.last_lost_frame(),
+                last_dgram.elapsed(),
+            );
+        };
+        let dgram = dgram.unwrap();
+        longest_gap = longest_gap.max(last_dgram.elapsed());
+        last_dgram = Instant::now();
         let Ok(Datagram::Video { header, payload }) = decode_datagram(&dgram) else {
             panic!("expected a video fragment");
         };
+        if header.flags.contains(FrameFlags::KEYFRAME)
+            && asked_at.is_some_and(|id| header.frame_id > id)
+        {
+            let k = key_fragments
+                .entry(header.frame_id)
+                .or_insert((0, header.frag_count));
+            k.0 += 1;
+        }
         let PushOutcome::Complete(f) = reassembler.push(0, &header, payload).unwrap() else {
             continue;
         };

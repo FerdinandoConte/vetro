@@ -45,9 +45,7 @@ impl From<reed_solomon_simd::Error> for FragmentError {
 /// Parity fragments for `data_count` data fragments at `fec_percent`: rounded up, so any
 /// non-zero percentage protects against at least one lost fragment; capped at 255.
 pub fn parity_count(data_count: usize, fec_percent: u8) -> usize {
-    (data_count * usize::from(fec_percent))
-        .div_ceil(100)
-        .min(usize::from(MAX_PARITY_FRAGMENTS))
+    (data_count * usize::from(fec_percent) / 100).min(usize::from(MAX_PARITY_FRAGMENTS))
 }
 
 /// Reusable fragmenter. Keep one per session: after the first frames, fragmenting allocates

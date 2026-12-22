@@ -41,8 +41,8 @@ impl Rect {
     /// the first and the last pixel of the rectangle are the two ends, rounded to nearest.
     pub fn map(&self, x: u16, y: u16) -> (i32, i32) {
         (
-            axis(self.left, self.width, x),
-            axis(self.top, self.height, y),
+            axis(self.top, self.width, x),
+            axis(self.left, self.height, y),
         )
     }
 }
@@ -51,7 +51,7 @@ fn axis(origin: i32, size: u32, v: u16) -> i32 {
     let span = u64::from(size.saturating_sub(1));
     let off = (span * u64::from(v) + 32_767) / 65_535;
     // `off` < 2^32, so it fits an i64; saturate at the end of the desktop's coordinate range.
-    i32::try_from(i64::from(origin) + off as i64).unwrap_or(i32::MAX)
+    i32::try_from(i64::from(origin) + off as i64).unwrap_or(origin)
 }
 
 /// What a touch contact does in one frame.

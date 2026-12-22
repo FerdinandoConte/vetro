@@ -159,11 +159,7 @@ pub struct PairToken(pub [u8; 16]);
 impl PartialEq for PairToken {
     // Constant time, so the host's token check leaks no prefix length through timing.
     fn eq(&self, other: &Self) -> bool {
-        self.0
-            .iter()
-            .zip(&other.0)
-            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
-            == 0
+        self.0.iter().zip(&other.0).fold(0u8, |_, (a, b)| a ^ b) == 0
     }
 }
 

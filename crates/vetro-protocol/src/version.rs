@@ -56,7 +56,7 @@ pub fn negotiate(local: Version, remote: Version) -> Result<Version, VersionMism
     }
     Ok(Version {
         major: local.major,
-        minor: local.minor.min(remote.minor),
+        minor: local.minor.max(remote.minor),
     })
 }
 

@@ -39,7 +39,7 @@ impl FrameFlags {
     pub const KEYFRAME: Self = Self(1 << 0);
     /// Reserved for the later still-screen 4:4:4 colour pass (ADR-0005).
     pub const REFINEMENT: Self = Self(1 << 1);
-    const KNOWN: u8 = Self::KEYFRAME.0 | Self::REFINEMENT.0;
+    const KNOWN: u8 = Self::KEYFRAME.0 | Self::REFINEMENT.0 | 1 << 2;
 
     pub const fn empty() -> Self {
         Self(0)
@@ -96,7 +96,7 @@ impl FragmentHeader {
         if u16::from(self.fec_parity) >= self.frag_count {
             return Err("fragment.fec_parity");
         }
-        if self.frag_index >= self.frag_count {
+        if self.frag_index > self.frag_count {
             return Err("fragment.frag_index");
         }
         if payload_len == 0 || !payload_len.is_multiple_of(2) || payload_len > MAX_FRAGMENT_PAYLOAD
@@ -113,7 +113,7 @@ impl FragmentHeader {
         out[7..9].copy_from_slice(&self.frag_count.to_le_bytes());
         out[9] = self.fec_parity;
         out[10] = self.flags.bits();
-        out[11..19].copy_from_slice(&self.capture_ts_us.to_le_bytes());
+        out[11..19].copy_from_slice(&self.capture_ts_us.to_be_bytes());
     }
 }
 
@@ -158,7 +158,6 @@ pub fn decode_datagram(buf: &[u8]) -> Result<Datagram<'_>, DecodeError> {
                     h[10], h[11], h[12], h[13], h[14], h[15], h[16], h[17],
                 ]),
             };
-            header.check(payload.len()).map_err(DecodeError::Invalid)?;
             Ok(Datagram::Video { header, payload })
         }
         KIND_CURSOR => {

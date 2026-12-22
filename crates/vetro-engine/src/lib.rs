@@ -110,36 +110,64 @@ struct Stream {
     overlay: Option<Arc<Overlay>>,
     /// Sequence number of the last cursor position sent.
     cursor_seq: u32,
-    /// Keeps the PC's Wi-Fi from scanning while the stream runs (#154).
+    /// Media streaming mode is requested while this is held (#154).
     #[cfg(windows)]
-    _wlan: Option<vetro_wlan::Streaming>,
+    _wlan: Option<std::sync::mpsc::Sender<()>>,
     /// Last, so the source has stopped when the monitor's grace period starts.
     _monitor: Option<Lease>,
 }
 
-/// Media streaming mode on the Wi-Fi adapter that carries the session, if it is switched on. An
-/// error is logged and the stream runs without it. Blocks on the WLAN service.
+/// Asks for media streaming mode on the Wi-Fi adapter that carries the session, if `switch` is `1`,
+/// until the result is dropped. An error is logged and the stream runs without it. Every WLAN call
+/// is on a detached thread: a service that hangs delays neither the start nor the end of a stream.
 #[cfg(windows)]
-fn wlan_streaming(local: Option<std::net::IpAddr>) -> Option<vetro_wlan::Streaming> {
-    if std::env::var_os("VETRO_WLAN_STREAMING").is_none_or(|v| v != "1") {
+fn wlan_streaming(
+    switch: Option<&std::ffi::OsStr>,
+    local: Option<std::net::IpAddr>,
+) -> Option<std::sync::mpsc::Sender<()>> {
+    if switch.is_none_or(|v| v != "1") {
         return None;
     }
-    let Some(adapter) = local.and_then(discovery::wifi_adapter) else {
+    let (held, ended) = std::sync::mpsc::channel();
+    let run = move || {
+        let Some(adapter) = local.and_then(discovery::wifi_adapter) else {
+            log(format_args!(
+                "Wi-Fi media streaming mode: the session is not on Wi-Fi"
+            ));
+            return;
+        };
+        let request = match vetro_wlan::Streaming::start(&adapter) {
+            Ok(r) => r,
+            Err(e) => {
+                log(format_args!("Wi-Fi media streaming mode: {e}"));
+                return;
+            }
+        };
+        // Read back, so that a log proves the mode at both ends of the stream.
+        let state = || match request.is_on() {
+            Ok(true) => "on".into(),
+            Ok(false) => "off".into(),
+            Err(e) => format!("unknown ({e})"),
+        };
         log(format_args!(
-            "media streaming mode: the session is not on Wi-Fi"
+            "Wi-Fi media streaming mode requested, reads back: {}",
+            state()
         ));
-        return None;
+        // Nothing is ever sent: this returns when the stream drops its end.
+        let _ = ended.recv();
+        log(format_args!(
+            "Wi-Fi media streaming mode at the end of the stream: {}",
+            state()
+        ));
     };
-    match vetro_wlan::Streaming::start(&adapter) {
-        Ok(s) => {
-            log(format_args!("Wi-Fi media streaming mode on"));
-            Some(s)
-        }
-        Err(e) => {
-            log(format_args!("Wi-Fi media streaming mode: {e}"));
-            None
-        }
+    if let Err(e) = std::thread::Builder::new()
+        .name("vetro-wlan".into())
+        .spawn(run)
+    {
+        log(format_args!("Wi-Fi media streaming mode: {e}"));
+        return None;
     }
+    Some(held)
 }
 
 impl Stream {
@@ -740,10 +768,10 @@ impl Engine {
         send_control(s, &ControlMessage::Configure(configure)).await?;
         let overlay = source.overlay();
         #[cfg(windows)]
-        let wlan = {
-            let local = s.local_ip();
-            tokio::task::spawn_blocking(move || wlan_streaming(local)).await
-        };
+        let wlan = wlan_streaming(
+            std::env::var_os("VETRO_WLAN_STREAMING").as_deref(),
+            s.local_ip(),
+        );
         Ok(Stream {
             pump: Pump::start(source, self.clock)?,
             rate: RateController::new(kbps, live_retarget),
@@ -752,7 +780,7 @@ impl Engine {
             overlay,
             cursor_seq: 0,
             #[cfg(windows)]
-            _wlan: wlan.unwrap_or_default(),
+            _wlan: wlan,
             _monitor: lease,
         })
     }
@@ -1248,6 +1276,20 @@ mod tests {
     use vetro_transport::Client;
 
     const WAIT: Duration = Duration::from_secs(10);
+
+    /// The address is not a Wi-Fi one, so no case here changes the PC's Wi-Fi.
+    #[cfg(windows)]
+    #[test]
+    fn media_streaming_mode_is_off_by_default() {
+        let local = Some(std::net::Ipv4Addr::LOCALHOST.into());
+        for switch in [None, Some(""), Some("0"), Some("true")] {
+            assert!(
+                wlan_streaming(switch.map(AsRef::as_ref), local).is_none(),
+                "{switch:?}"
+            );
+        }
+        assert!(wlan_streaming(Some("1".as_ref()), local).is_some());
+    }
 
     fn report(delay_gradient_us: i32) -> TelemetryMessage {
         TelemetryMessage::LinkFeedback(LinkFeedback {

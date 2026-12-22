@@ -8,7 +8,8 @@
 //! it can only be set while connected, and it ends when the adapter disconnects
 //! (<https://learn.microsoft.com/en-us/windows/win32/api/wlanapi/ne-wlanapi-wlan_intf_opcode>).
 //! [`Streaming`] takes its request back when dropped. What a client's death does to its request is
-//! not documented; `examples/wlan_probe.rs revert` checks it.
+//! not documented; `examples/wlan_probe.rs revert` checks it, and on the reference PC the mode
+//! ended (2026-12-22).
 //!
 //! No profile, driver, service or registry setting is touched, and automatic configuration and
 //! background scan stay as they are. Nothing here returns or logs a network's name or address.
@@ -101,16 +102,17 @@ impl Drop for Wlan {
 /// Media streaming mode, requested until this is dropped.
 pub struct Streaming(Wlan);
 
-// SAFETY: nothing can be called through a shared `Streaming`: it has no `&self` method, and its
-// field is private.
-unsafe impl Sync for Streaming {}
-
 impl Streaming {
     /// Fails when the adapter is not connected or Windows refuses.
     pub fn start(adapter: &str) -> Result<Self> {
         let wlan = Wlan::open(adapter)?;
         wlan.request_streaming(true)?;
         Ok(Self(wlan))
+    }
+
+    /// [`Wlan::streaming`]: false once the adapter has disconnected.
+    pub fn is_on(&self) -> Result<bool> {
+        self.0.streaming()
     }
 }
 

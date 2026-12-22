@@ -123,24 +123,47 @@ mod tests {
 /// `cargo kani -p vetro-input` (see `docs/quality/invariants.md`).
 #[cfg(kani)]
 mod proofs {
-    use crate::Rect;
+    use crate::{Rect, axis};
 
-    #[kani::proof]
-    fn i1_any_position_maps_inside_any_rectangle() {
-        let r = Rect {
+    fn any_rect() -> Rect {
+        Rect {
             left: kani::any(),
             top: kani::any(),
             width: kani::any(),
             height: kani::any(),
-        };
-        let (vx, vy): (u16, u16) = (kani::any(), kani::any());
-        let (x, y) = r.map(vx, vy);
-        let last =
-            |o: i32, s: u32| (i64::from(o) + i64::from(s.saturating_sub(1))).min(i32::MAX.into());
-        assert!(i64::from(x) >= i64::from(r.left) && i64::from(x) <= last(r.left, r.width));
-        assert!(i64::from(y) >= i64::from(r.top) && i64::from(y) <= last(r.top, r.height));
-        if vx < u16::MAX {
-            assert!(r.map(vx + 1, vy).0 >= x);
         }
+    }
+
+    fn inside(origin: i32, size: u32, at: i32) -> bool {
+        let last = i64::from(origin) + i64::from(size.saturating_sub(1));
+        at >= origin && i64::from(at) <= last.min(i32::MAX.into())
+    }
+
+    // One harness per side: the solver needs minutes for each of these divisions.
+    #[kani::proof]
+    fn i1_any_x_maps_inside_any_rectangle() {
+        let r = any_rect();
+        assert!(inside(r.left, r.width, r.map(kani::any(), kani::any()).0));
+    }
+
+    #[kani::proof]
+    fn i1_any_y_maps_inside_any_rectangle() {
+        let r = any_rect();
+        assert!(inside(r.top, r.height, r.map(kani::any(), kani::any()).1));
+    }
+
+    #[kani::proof]
+    fn i1_positions_never_go_backwards() {
+        let (origin, size, v): (i32, u32, u16) = (kani::any(), kani::any(), kani::any());
+        kani::assume(v < u16::MAX);
+        // True for every input (nothing here reaches 2^64), so it excludes none: without it the
+        // solver spends its time on multiplying out and does not finish.
+        let span = u64::from(size.saturating_sub(1));
+        kani::assume(span * u64::from(v + 1) == span * u64::from(v) + span);
+        kani::cover!(
+            size == u32::MAX && v > 60_000,
+            "the assumption leaves the extremes in"
+        );
+        assert!(axis(origin, size, v + 1) >= axis(origin, size, v));
     }
 }

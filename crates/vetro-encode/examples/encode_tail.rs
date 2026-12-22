@@ -307,8 +307,6 @@ fn main() {
         refresh_mhz: hz * 1000,
         bitrate_kbps: 50_000,
     };
-    // SAFETY: the only thread of this example so far.
-    unsafe { std::env::set_var("VETRO_NO_AWAKE", "1") };
     let clock = Clock::open(&dev);
     let meter = Meter::open();
     let mut enc = FfmpegEncoder::open(&dev, &settings).expect("encoder");
@@ -411,7 +409,7 @@ fn main() {
                 // SAFETY: no other thread of this example runs now.
                 unsafe {
                     if *name == "awake" {
-                        std::env::remove_var("VETRO_NO_AWAKE");
+                        std::env::set_var("VETRO_KEEP_AWAKE", "1");
                     } else {
                         std::env::set_var("VETRO_QSV_OPT", name);
                     }
@@ -530,7 +528,7 @@ fn main() {
                 // SAFETY: as above.
                 unsafe {
                     std::env::remove_var("VETRO_QSV_OPT");
-                    std::env::set_var("VETRO_NO_AWAKE", "1");
+                    std::env::remove_var("VETRO_KEEP_AWAKE");
                 }
                 enc = FfmpegEncoder::open(&dev, &settings).expect("encoder");
             }

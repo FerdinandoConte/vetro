@@ -347,15 +347,12 @@ impl FfmpegEncoder {
 
     fn open_backend(device: &Device, backend: Backend, settings: &Settings) -> Result<Self, Error> {
         let live = Session::open_backend(device, backend, settings)?;
-        let awake = (backend == Backend::Qsv && std::env::var_os("VETRO_NO_AWAKE").is_none())
-            .then(Awake::start);
         Ok(Self {
             live,
             target_kbps: settings.bitrate_kbps,
             replacement: None,
             retry: Retry::default(),
-            // Without it the encoder only has a longer tail.
-            awake: awake.and_then(|a| a.inspect_err(|e| eprintln!("vetro-encode: {e}")).ok()),
+            awake: (backend == Backend::Qsv).then(Awake::start).flatten(),
         })
     }
 

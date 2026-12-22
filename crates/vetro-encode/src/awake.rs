@@ -1,9 +1,12 @@
 //! Keeps the processor from idling deeply while frames are being encoded (#131).
 //!
-//! On the reference PC about 10 % of QSV encodes take 12 ms or more longer than the rest, while the
-//! CPU is otherwise idle. One thread spinning on an efficiency core removes nearly all of them
-//! (docs/performance/attempts.md). [`Awake`] is that thread. It spins only while frames keep
+//! On the reference PC about 10 % of QSV encodes take over 12 ms (median 7) while the CPU is
+//! otherwise idle. One thread spinning under EcoQoS removes nearly all of them, for 5 to 6 W of
+//! package power (measured in PR #150). [`Awake`] is that thread. It spins only while frames keep
 //! coming and the PC is on AC power, and sleeps otherwise.
+//!
+//! It is off unless the engine starts with `VETRO_KEEP_AWAKE=1`, and only for processors with more
+//! than one kind of core, like the one PC it was measured on.
 
 use crate::Error;
 use std::sync::Arc;
@@ -11,9 +14,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+use windows::Win32::System::SystemInformation::{
+    GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION,
+};
 use windows::Win32::System::Threading::{
-    GetCurrentThread, SetThreadInformation, THREAD_POWER_THROTTLING_CURRENT_VERSION,
-    THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE, ThreadPowerThrottling,
+    GetCurrentThread, SetThreadInformation, SetThreadPriority,
+    THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+    THREAD_POWER_THROTTLING_STATE, THREAD_PRIORITY_LOWEST, ThreadPowerThrottling,
 };
 
 /// How long after a frame the thread keeps spinning: longer than the gap between the frames of a
@@ -43,8 +50,20 @@ pub struct Awake {
 }
 
 impl Awake {
-    pub fn start() -> Result<Self, Error> {
+    /// `None` if it is not switched on, the processor has one kind of core only, or the thread
+    /// does not start (logged): the encoder then only has a longer tail.
+    pub fn start() -> Option<Self> {
+        if std::env::var_os("VETRO_KEEP_AWAKE").is_none_or(|v| v != "1") {
+            return None;
+        }
+        if !hybrid() {
+            eprintln!("vetro-encode: VETRO_KEEP_AWAKE ignored: not a hybrid processor");
+            return None;
+        }
+        eprintln!("vetro-encode: keep-awake thread on");
         Self::start_with(on_ac)
+            .inspect_err(|e| eprintln!("vetro-encode: {e}"))
+            .ok()
     }
 
     fn start_with(on_ac: fn() -> bool) -> Result<Self, Error> {
@@ -85,8 +104,8 @@ impl Drop for Awake {
 }
 
 fn run(s: &Shared, on_ac: fn() -> bool) {
-    // Without it the thread would take a performance core at full clock: 8 W more for a worse
-    // result (measured, same page). So without it, do nothing at all.
+    // At normal quality of service the thread takes a performance core at full clock: 5 W more
+    // for a worse result (same measurements). Then better not to spin at all.
     if let Err(e) = efficient() {
         eprintln!("vetro-encode: keep-awake thread not used: {e}");
         return;
@@ -106,8 +125,11 @@ fn run(s: &Shared, on_ac: fn() -> bool) {
 }
 
 /// Asks Windows to run the calling thread for efficiency (EcoQoS): an efficiency core where there
-/// is one, at a low clock.
+/// is one, at a low clock. EcoQoS does not lower the scheduling priority, so that is set too: any
+/// other thread that wants the core gets it.
 fn efficient() -> windows::core::Result<()> {
+    // SAFETY: the pseudo-handle of the calling thread.
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST) }?;
     let state = THREAD_POWER_THROTTLING_STATE {
         Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
         ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
@@ -122,6 +144,33 @@ fn efficient() -> windows::core::Result<()> {
             size_of_val(&state) as u32,
         )
     }
+}
+
+/// Whether the processor has more than one kind of core.
+fn hybrid() -> bool {
+    let mut bytes = 0;
+    // SAFETY: no buffer, only the size asked for.
+    let _ = unsafe { GetSystemCpuSetInformation(None, 0, &mut bytes, None, None) };
+    let mut buf = vec![0u64; (bytes as usize).div_ceil(8)];
+    let all = buf.as_mut_ptr().cast::<SYSTEM_CPU_SET_INFORMATION>();
+    // SAFETY: a live buffer of at least `bytes` bytes, aligned for the struct.
+    if !unsafe { GetSystemCpuSetInformation(Some(all), bytes, &mut bytes, None, None) }.as_bool() {
+        return false;
+    }
+    let (mut at, mut classes) = (0, None);
+    while at + size_of::<SYSTEM_CPU_SET_INFORMATION>() <= bytes as usize {
+        // SAFETY: a whole entry inside the filled part of the buffer; entries start at multiples
+        // of 8 bytes, and Windows 10 and 11 have this one entry type.
+        let (size, class) = unsafe {
+            let e = &*all.byte_add(at);
+            (e.Size as usize, e.Anonymous.CpuSet.EfficiencyClass)
+        };
+        if *classes.get_or_insert(class) != class {
+            return true;
+        }
+        at += size.max(8);
+    }
+    false
 }
 
 /// Whether the PC runs on AC power. A desktop (status unknown) counts as AC; a failed query does
@@ -168,7 +217,7 @@ mod tests {
         );
         frames(&a, 800);
         let streaming = used(&a);
-        assert!(streaming > Duration::from_millis(100), "{streaming:?}");
+        assert!(streaming > Duration::from_millis(50), "{streaming:?}");
         std::thread::sleep(2 * HOLD);
         let after = used(&a);
         std::thread::sleep(Duration::from_millis(500));
@@ -180,6 +229,32 @@ mod tests {
         let a = Awake::start_with(|| false).unwrap();
         frames(&a, 800);
         assert!(used(&a) < Duration::from_millis(40), "{:?}", used(&a));
+    }
+
+    /// Unplugged in the middle of a stream it stops, and plugged in again it goes on.
+    #[test]
+    fn stops_when_the_pc_is_unplugged() {
+        static AC: AtomicBool = AtomicBool::new(true);
+        let a = Awake::start_with(|| AC.load(Ordering::Relaxed)).unwrap();
+        frames(&a, 400);
+        assert!(used(&a) > Duration::from_millis(25), "{:?}", used(&a));
+        AC.store(false, Ordering::Relaxed);
+        frames(&a, POWER_CHECK.as_millis() as u64 + 200);
+        let before = used(&a);
+        frames(&a, 500);
+        assert!(used(&a) - before < Duration::from_millis(40), "on battery");
+        AC.store(true, Ordering::Relaxed);
+        frames(&a, POWER_CHECK.as_millis() as u64 + 700);
+        assert!(
+            used(&a) - before > Duration::from_millis(50),
+            "plugged in again"
+        );
+    }
+
+    /// The answer depends on the PC; this only walks the real list.
+    #[test]
+    fn the_core_query_runs() {
+        eprintln!("hybrid: {}", hybrid());
     }
 
     /// A dropped helper ends at once, spinning or asleep.

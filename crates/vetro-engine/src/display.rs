@@ -203,7 +203,8 @@ impl State {
             let mut before = Snapshot::new(marker.before, "");
             // Without a layout to compare with, the owner may have moved a monitor since.
             if noted == Some(true) {
-                before.places = marker.places;
+                // REVERT #162: the next engine does not know the places.
+                before.places = Vec::new();
             }
             self.before = Some(before);
         } else {

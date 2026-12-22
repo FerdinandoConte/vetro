@@ -55,8 +55,8 @@ impl Decoder for NullDecoder {
 /// 250 ms of queue, like a congested Wi-Fi hop.
 ///
 /// Its threads stand in for the network, which a busy PC does not slow down, so on Windows they
-/// run above normal-priority programs. Otherwise they wake every 70-110 ms under load and, with
-/// 10 ms of burst, carry a tenth of the capacity: the bitrate rightly went to the floor (#173).
+/// run above normal-priority programs. Otherwise they pause for 70 ms and more under load
+/// and, with 10 ms of burst, carry a tenth of the capacity: the bitrate rightly went to the floor (#173).
 struct Relay {
     addr: SocketAddr,
     kbps: Arc<AtomicU32>,

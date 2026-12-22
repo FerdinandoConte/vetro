@@ -111,9 +111,11 @@ mod probe {
         let mut line = String::new();
         let out = child.stdout.take().unwrap();
         BufReader::new(out).read_line(&mut line).unwrap();
-        let on_there = show("requested by another process")?;
+        let on_there = show("requested by another process");
+        // Before looking at the result, so an error leaves no process with the request.
         child.kill().unwrap();
         child.wait().unwrap();
+        let on_there = on_there?;
         sleep(Duration::from_millis(500));
         let killed = !show("that process killed")?;
 

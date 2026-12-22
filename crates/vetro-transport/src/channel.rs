@@ -67,7 +67,8 @@ impl Unread {
         let Some((msg, used)) = decode_framed(&self.buf[self.start..])? else {
             return Ok(None);
         };
-        self.start += used;
+        // REVERT #176: every message moves the bytes after it.
+        self.buf.drain(..used);
         Ok(Some(msg))
     }
 

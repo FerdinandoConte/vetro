@@ -190,10 +190,14 @@ means in ms per frame. Compare two runs, with and without `-Load`:
 | What grows by about as much as `encode` | Then |
 |---|---|
 | "Waiting for a CPU", in one or more threads | The threads are ready but other programs run: a matter of priority. |
-| "GPU busy for the engine" | The encoder itself takes longer (lower clock, or memory shared with the CPU). Priority cannot help. |
+| "GPU busy for the engine" | The encoder itself takes longer (lower clock, or memory shared with the CPU). Priority probably does not help, but late frames can also lower the GPU clock: let the `VETRO_ABOVE_NORMAL=1` run decide. |
 | "On a CPU" | The same work takes longer: a slower core or a lower CPU clock. |
 | None of them | The time is lost in a wake-up or a hand-over between threads, driver and GPU: look further. |
 
+- With `VETRO_KEEP_AWAKE=1`, leave the thread `vetro-awake` out: it fills both CPU columns by design.
+- No gain from `VETRO_ABOVE_NORMAL=1` does not exclude a wait outside the engine (the desktop window
+  manager, the driver).
+- The watch samples at high priority: compare only runs with `-Watch`, and check it against one run without.
 - "Waiting for a CPU" comes from about 25 samples a second. Two threads can wait at the same time, so
   the columns do not add up to `encode`.
 - "On a CPU" counts cycles of the processor's constant clock, so it is time, not work.

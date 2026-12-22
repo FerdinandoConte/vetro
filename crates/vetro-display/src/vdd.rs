@@ -1052,6 +1052,19 @@ mod tests {
     const PANEL: (u32, u32, i32, i32, u32, u32) = (1, 0, 0, 0, 1920, 1080);
 
     #[test]
+    fn windows_texts_end_at_the_first_nul_and_presets_have_their_flag() {
+        let mut name = [0u16; 32];
+        for (to, from) in name.iter_mut().zip(r"\\.\DISPLAY3".encode_utf16()) {
+            *to = from;
+        }
+        assert_eq!(text(&name), r"\\.\DISPLAY3");
+        assert_eq!(text(&[86, 68]), "VD", "no NUL at all");
+        // SDC_TOPOLOGY_INTERNAL, _CLONE and _EXTEND.
+        let flags = [Preset::PanelOnly, Preset::Duplicate, Preset::Extend].map(|p| p.flag().0);
+        assert_eq!(flags, [1, 2, 4]);
+    }
+
+    #[test]
     fn the_removal_is_tried_three_ways_without_the_virtual_monitor() {
         let mut ext = layout(&[PANEL, (VDD, 4, 1920, 0, 2960, 1848)]);
         let hz = DISPLAYCONFIG_RATIONAL {

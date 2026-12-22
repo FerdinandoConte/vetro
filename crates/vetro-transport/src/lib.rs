@@ -246,6 +246,28 @@ mod tests {
         assert!(!Error::from(alert).is_lost(), "a refused handshake");
     }
 
+    /// A stream call sees a dead link as the same loss the connection reports, so the client
+    /// reconnects (#128); a stream the peer ended is not a loss, and says who ended it.
+    #[test]
+    fn a_stream_error_keeps_its_cause() {
+        use quinn::{ConnectionError::TimedOut, ReadError, VarInt, WriteError};
+        assert!(Error::from(WriteError::ConnectionLost(TimedOut)).is_lost());
+        assert!(Error::from(ReadError::ConnectionLost(TimedOut)).is_lost());
+        for (e, says) in [
+            (
+                Error::from(WriteError::Stopped(VarInt::from_u32(0))),
+                "stopped by the peer",
+            ),
+            (
+                Error::from(ReadError::Reset(VarInt::from_u32(0))),
+                "reset by the peer",
+            ),
+        ] {
+            assert!(!e.is_lost());
+            assert!(e.to_string().contains(says), "{e}");
+        }
+    }
+
     fn closed_with(code: u64) -> Error {
         quinn::ConnectionError::ApplicationClosed(quinn::ApplicationClose {
             error_code: quinn::VarInt::from_u64(code).unwrap(),

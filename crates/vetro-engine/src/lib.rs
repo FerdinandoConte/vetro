@@ -406,7 +406,9 @@ impl Engine {
     /// convenience (the tablet can always dial an address, section 6.2), so a failure is
     /// logged and the engine serves anyway.
     fn advertise(&self) -> Option<discovery::Advertiser> {
-        for line in discovery::tether_report() {
+        for line in
+            discovery::tether_report(&discovery::interfaces(), discovery::default_route_ip())
+        {
             log(format_args!("{line}"));
         }
         let bound = self.local_addr().ok()?;
@@ -848,7 +850,9 @@ impl Shared {
             )));
         }
         // The owner is at the PC now: the moment to say the cable steals the route (R3).
-        for line in discovery::tether_report() {
+        for line in
+            discovery::tether_report(&discovery::interfaces(), discovery::default_route_ip())
+        {
             log(format_args!("{line}"));
         }
         let ip = ips.join(",");
@@ -1268,17 +1272,7 @@ mod tests {
             ..Config::default()
         };
         let engine = Engine::bind(&cfg, &Identity::generate().unwrap()).unwrap();
-        const CAP: u32 = 20_000;
-        let mut stream = Some(Stream {
-            pump: Pump::start(Box::new(MovingBars::new(60_000, CAP)), engine.clock).unwrap(),
-            rate: RateController::new(CAP, true),
-            usb_peer: None,
-            sent: Sent::new(engine.clock.now_us()),
-            monitor: None,
-            overlay: None,
-            cursor_seq: 0,
-            _monitor: None,
-        });
+        let mut stream = Some(moving_bars_stream(engine.clock));
         let (_keep, mut c, mut rx) = telemetry_pair().await;
         // The first report, then the stall: a second report waits in the stream past the timeout.
         let st = stream.as_mut().unwrap();
@@ -1292,7 +1286,71 @@ mod tests {
         ))
         .await;
         engine.before_frame(0, &mut rx, &mut stream).unwrap();
-        assert_eq!(stream.unwrap().rate.bitrate_kbps(), CAP, "no silence cut");
+        let rate = |s: &Option<Stream>| s.as_ref().unwrap().rate.bitrate_kbps();
+        assert_eq!(rate(&stream), CAP, "no silence cut");
+        // Real silence: the same call cuts.
+        tokio::time::sleep(Duration::from_micros(
+            vetro_encode::rate::FEEDBACK_TIMEOUT_US + 100_000,
+        ))
+        .await;
+        engine.before_frame(0, &mut rx, &mut stream).unwrap();
+        assert!(rate(&stream) < CAP, "a silent client gets less");
+    }
+
+    const CAP: u32 = 20_000;
+
+    fn moving_bars_stream(clock: Clock) -> Stream {
+        Stream {
+            pump: Pump::start(Box::new(MovingBars::new(60_000, CAP)), clock).unwrap(),
+            rate: RateController::new(CAP, true),
+            usb_peer: None,
+            sent: Sent::new(clock.now_us()),
+            monitor: None,
+            overlay: None,
+            cursor_seq: 0,
+            _monitor: None,
+        }
+    }
+
+    /// What the overlay reports reaches the client: the position as a datagram, the shape and
+    /// the capture state on the control stream.
+    #[tokio::test]
+    async fn pointer_and_capture_changes_reach_the_client() {
+        use vetro_protocol::datagram::{Datagram, decode_datagram};
+        let ((_host, _client, mut h), mut c, _rx) = telemetry_pair().await;
+        let mut st = moving_bars_stream(Clock::new());
+        let shape = vetro_protocol::messages::CursorShape {
+            width: 1,
+            height: 1,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            rgba: vec![1, 2, 3, 4],
+        };
+        let state = vetro_protocol::messages::CaptureState::SecureDesktop;
+        let changes = Changes {
+            position: Some((-3, 7, true)),
+            shape: Some(shape.clone()),
+            state: Some(state),
+        };
+        send_changes(&mut h, &mut st, changes).await.unwrap();
+        for want in [
+            ControlMessage::CursorShape(shape),
+            ControlMessage::CaptureState(state),
+        ] {
+            let got = tokio::time::timeout(WAIT, c.control_rx.recv()).await;
+            assert_eq!(got.unwrap().unwrap(), Some(want));
+        }
+        let dgram = tokio::time::timeout(WAIT, c.read_datagram()).await;
+        let dgram = dgram.unwrap().unwrap();
+        assert_eq!(
+            decode_datagram(&dgram).unwrap(),
+            Datagram::Cursor(CursorPosition {
+                seq: 1,
+                x: -3,
+                y: 7,
+                visible: true
+            })
+        );
     }
 
     /// #114, over a real connection: no parity on the cable, rate control's share on Wi-Fi and
@@ -1312,16 +1370,7 @@ mod tests {
         let ((_host, _client, mut h), c, _rx) = telemetry_pair().await;
         let peer = h.peer_ip();
         assert!(peer.is_loopback());
-        let mut stream = Some(Stream {
-            pump: Pump::start(Box::new(MovingBars::new(60_000, 20_000)), engine.clock).unwrap(),
-            rate: RateController::new(20_000, true),
-            usb_peer: None,
-            sent: Sent::new(engine.clock.now_us()),
-            monitor: None,
-            overlay: None,
-            cursor_seq: 0,
-            _monitor: None,
-        });
+        let mut stream = Some(moving_bars_stream(engine.clock));
         let mut fragmenter = Fragmenter::new();
         let mut reassembler = Reassembler::new(ReassemblerConfig {
             frame_timeout_us: 10_000_000,

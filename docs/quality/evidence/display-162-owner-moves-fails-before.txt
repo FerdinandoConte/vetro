@@ -1,0 +1,21 @@
+# revert: docs/quality/reverts/162-owner-moves.patch
+# cargo test --workspace --no-fail-fast, CI run 51117912780 on commit 25fde1f (a temporary state of PR #181)
+# rust (windows-latest); every other test passed. The same three fail on Linux.
+
+test display::tests::a_monitor_the_owner_moved_stays_there_after_a_kill ... FAILED
+thread 'display::tests::a_monitor_the_owner_moved_stays_there_after_a_kill' (9200) panicked at crates\vetro-engine\src\display.rs:666:13:
+assertion `left == right` failed: PanelOnly
+  left: [(1, 0, 0), (2, -1920, -900)]
+ right: [(1, 0, 0), (2, 0, -1080)]
+
+test display::tests::a_monitor_the_owner_moved_stays_there_at_a_normal_stop ... FAILED
+thread 'display::tests::a_monitor_the_owner_moved_stays_there_at_a_normal_stop' (5308) panicked at crates\vetro-engine\src\display.rs:666:13:
+assertion `left == right` failed: PanelOnly
+  left: [(1, 0, 0), (2, -1920, -900)]
+ right: [(1, 0, 0), (2, 0, -1080)]
+
+test display::tests::places_around_a_primary_virtual_monitor_are_not_kept ... FAILED
+thread 'display::tests::places_around_a_primary_virtual_monitor_are_not_kept' (4744) panicked at crates\vetro-engine\src\display.rs:690:9:
+assertion failed: Marker::load(&marker).unwrap().unwrap().places.is_empty()
+
+test result: FAILED. 88 passed; 3 failed; 1 ignored; 0 measured; 0 filtered out; finished in 7.37s

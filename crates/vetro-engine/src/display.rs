@@ -228,9 +228,7 @@ impl State {
             return Ok(());
         };
         let now = self.vdd.state()?;
-        // REVERT #162 review: the owner's moves are not noticed.
-        const REVERT: bool = true;
-        if REVERT || now.only || self.placed.as_ref() == Some(&now.places) {
+        if now.only || self.placed.as_ref() == Some(&now.places) {
             return Ok(());
         }
         log(format_args!(

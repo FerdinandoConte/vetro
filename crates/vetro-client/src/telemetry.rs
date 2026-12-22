@@ -15,6 +15,7 @@ pub struct Stats {
     /// When the first frame since the decoder last put one out was complete; 0: none since.
     waiting_since_us: AtomicU64,
     reconnecting: AtomicBool,
+    network_lost: AtomicBool,
     frames_complete: AtomicU64,
     frames_decoded: AtomicU64,
     frames_lost: AtomicU64,
@@ -36,9 +37,11 @@ pub struct StatsSnapshot {
     /// The host sent `Configure`: the session is set up and, on a first connection, the
     /// pairing is confirmed (the host redeems the token before it sends anything else).
     pub streaming: bool,
-    /// The host failed and the client is reconnecting (`session::run_reconnecting`), until the
-    /// next `Configure`.
+    /// The host failed or the network was lost, and the client is reconnecting
+    /// (`session::run_reconnecting`), until the next `Configure`.
     pub reconnecting: bool,
+    /// The last reason to reconnect was a lost network, not a host error.
+    pub network_lost: bool,
     /// Session clock at the last sign of life of the session thread (every 100 ms once it is
     /// connected); 0 before the first.
     pub alive_us: u64,
@@ -80,6 +83,7 @@ impl Stats {
         StatsSnapshot {
             streaming: self.streaming.load(Relaxed),
             reconnecting: self.reconnecting.load(Relaxed),
+            network_lost: self.network_lost.load(Relaxed),
             alive_us: self.alive_us.load(Relaxed),
             waiting_since_us: self.waiting_since_us.load(Relaxed),
             frames_complete: self.frames_complete.load(Relaxed),
@@ -110,7 +114,8 @@ impl Stats {
         self.overlay.set_secure(false);
     }
 
-    pub(crate) fn set_reconnecting(&self) {
+    pub(crate) fn set_reconnecting(&self, network_lost: bool) {
+        self.network_lost.store(network_lost, Relaxed);
         self.reconnecting.store(true, Relaxed);
     }
 

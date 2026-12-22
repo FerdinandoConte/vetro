@@ -399,6 +399,10 @@ function Invoke-SelfTest {
     } catch { Write-Host "this PC: toolchain not checked: $_" }
     try { Write-Host "this PC: -Transport usb would bind $(Resolve-UsbBind '' (Select-Tether (Get-Nics)) (Get-EngineRules $EngineExe) $EngineExe)" }
     catch { Write-Host "this PC: -Transport usb would stop: $_" }
+    # LastIndexOf: this test's own text comes first.
+    $src = [IO.File]::ReadAllText($PSCommandPath)
+    $loop, $stop, $start = @('for ($attempt = 1;', 'am force-stop dev.vetro.app', '$engine = [System.Diagnostics.Process]::Start($psi)') | ForEach-Object { $src.LastIndexOf($_) }
+    Ok 'every pass closes the app before it starts the engine (#128)' (0 -lt $loop -and $loop -lt $stop -and $stop -lt $start)
     Write-Host "SelfTest passed ($script:n cases)."
 }
 if ($SelfTest) { Invoke-SelfTest; exit 0 }
@@ -545,6 +549,9 @@ $psi.CreateNoWindow = $true
 $psi.RedirectStandardOutput = $true
 $psi.RedirectStandardError = $true
 $psi.EnvironmentVariables['FFMPEG_DIR'] = $ffmpeg
+# An app still streaming from the last run reconnects by itself (#128): it would join this engine
+# before the Pair tap, and the tap would then end that session.
+Invoke-Quiet { Invoke-Adb shell am force-stop dev.vetro.app } | Out-Null; Assert-Native "La chiusura di Vetro sul tablet"
 $engineLog = [System.IO.StreamWriter]::new((Join-Path $runDir 'engine.log'))
 $engine = [System.Diagnostics.Process]::Start($psi)
 $script:errLine = $engine.StandardError.ReadLineAsync()

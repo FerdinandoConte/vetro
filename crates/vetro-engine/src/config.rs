@@ -13,8 +13,8 @@ pub const DEFAULT_BIND: &str = "0.0.0.0:47800";
 
 /// The stream's starting bitrate and the cap of delay-based rate control (`LinkFeedback`,
 /// `vetro_encode::rate`).
-/// shortcut: one fixed cap; a per-transport cap (USB vs Wi-Fi) is a follow-up of M1-14, which
-/// needs the session's link (ARCHITECTURE section 9).
+/// shortcut: one cap for Wi-Fi and USB. The USB runs only show that the cable carries about
+/// 50 Mbit/s (ARCHITECTURE section 9); set a USB cap once a run fills the cable (#114).
 pub const DEFAULT_BITRATE_KBPS: u32 = 50_000;
 
 /// How long the virtual monitor outlives its session (ARCHITECTURE section 5.1).

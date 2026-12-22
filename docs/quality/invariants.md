@@ -93,7 +93,7 @@ Note on IPC-1: the RID is parsed with `u32::parse`, which also takes `+8192` or 
 | Id | Invariant | Where | Check | Status |
 |---|---|---|---|---|
 | E-1 | Any DDA pointer buffer is converted safely, and an accepted shape is one the protocol sends. | `cursor.rs:38` | existing `any_input_is_safe_and_accepted_shapes_are_valid` | tested |
-| E-2 | The rate controller keeps the bitrate within `[cap / 20, cap]` and FEC within 5–25 %. | `rate.rs` | existing `any_trace_stays_bounded` | tested |
+| E-2 | The rate controller keeps the bitrate within `[cap / 20, cap]` and FEC within 5–25 % (on USB tethering the engine sends none, #114). | `rate.rs` | existing `any_trace_stays_bounded` | tested |
 
 ## Android app (pure Kotlin)
 

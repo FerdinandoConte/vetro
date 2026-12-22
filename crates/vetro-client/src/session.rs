@@ -678,7 +678,9 @@ mod tests {
         queue_tel(&tel, m(), &drops);
         assert_eq!(drops.load(Relaxed), 1);
     }
-    use std::cell::RefCell;
+    use proptest::prelude::*;
+    use std::cell::{Cell, RefCell};
+    use vetro_protocol::Fragmenter;
 
     /// A `request` that records what it was asked and answers `queued`.
     fn recorder(queued: bool, log: &RefCell<Vec<u32>>) -> impl Fn(u32) -> bool + '_ {
@@ -740,6 +742,68 @@ mod tests {
         let mut k = Keys::new(1_000);
         k.completed(&info(7, false));
         assert_eq!(k.want, Some(6));
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 512, ..ProptestConfig::default() })]
+
+        /// C-8 (#174): whatever is lost or refused by the decoder, and however wrong the RTT
+        /// estimate is, once the losses stop the decoder has a keyframe newer than all of them.
+        /// Two requests are never closer than max(RTT estimate, one frame interval).
+        #[test]
+        fn c8_every_loss_ends_in_a_keyframe(
+            // Per frame: 0 and 1 lost, 2 refused by the decoder; the RTT estimate in intervals.
+            fates in proptest::collection::vec((0u8..8, 0u64..60), 1..120),
+            delay in 0u64..6, // one way, in intervals
+        ) {
+            const T: u64 = 1_000; // one frame interval at 1000 Hz
+            let calm = (7, fates.last().unwrap().1);
+            // The longest wait for a request, then its keyframe's way back.
+            let frames = fates.into_iter().chain(std::iter::repeat_n(calm, 90));
+            let (now, sent) = (Cell::new((0, 0)), RefCell::new(Vec::new()));
+            let request = |_: u32| {
+                sent.borrow_mut().push(now.get());
+                true
+            };
+            let mut keys = Keys::new(T);
+            let mut reassembler = Reassembler::new(ReassemblerConfig::for_refresh(1_000_000));
+            let (mut fragmenter, stats) = (Fragmenter::new(), Stats::default());
+            let (mut answered, mut decodable) = (0, false);
+            for (id, (fate, rtt)) in (0u32..).zip(frames) {
+                let at = u64::from(id) * T;
+                now.set((at, rtt * T));
+                // The host makes one keyframe for all requests that reached it since the last.
+                let reached = sent.borrow().iter().filter(|s| s.0 + 2 * delay * T < at).count();
+                let key = id == 0 || reached > answered;
+                answered = reached;
+                if fate > 1 {
+                    let info = info(id, key);
+                    let d = fragmenter.fragment(info, &[7], 1200, 0).unwrap().next().unwrap();
+                    let Ok(Datagram::Video { header, payload }) = decode_datagram(d) else {
+                        panic!("a video fragment");
+                    };
+                    let whole = reassembler.push(at, &header, payload).unwrap();
+                    prop_assert!(matches!(whole, PushOutcome::Complete(_)));
+                    if fate == 2 {
+                        keys.want(id);
+                    }
+                    keys.observe(&reassembler, &stats);
+                    keys.completed(&info);
+                    keys.flush(at, rtt * T, &request);
+                }
+                decodable = fate > 2 && (decodable || key);
+                // The expire tick, between two frames.
+                let tick = at + T / 2;
+                now.set((tick, rtt * T));
+                reassembler.expire(tick);
+                keys.observe(&reassembler, &stats);
+                keys.flush(tick, rtt * T, &request);
+            }
+            prop_assert!(decodable, "requests (µs, RTT): {:?}", sent.borrow());
+            for w in sent.borrow().windows(2) {
+                prop_assert!(w[1].0 - w[0].0 >= w[1].1.max(T), "{w:?}");
+            }
+        }
     }
 
     #[test]

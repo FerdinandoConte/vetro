@@ -31,6 +31,8 @@ pub mod input;
 #[cfg(test)]
 mod invariants;
 pub mod overlay;
+#[cfg(test)]
+mod regressions;
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 mod release;
 pub mod session;

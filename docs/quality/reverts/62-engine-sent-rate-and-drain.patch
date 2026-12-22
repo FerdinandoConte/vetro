@@ -1,0 +1,33 @@
+diff --git a/crates/vetro-engine/src/lib.rs b/crates/vetro-engine/src/lib.rs
+index b2ee1f7..894aeab 100644
+--- a/crates/vetro-engine/src/lib.rs
++++ b/crates/vetro-engine/src/lib.rs
+@@ -146,7 +146,8 @@ impl Sent {
+     /// would read 0, as if the stream were idle (app-limited).
+     fn kbps(&mut self, now_us: u64) -> u32 {
+         let dt = now_us.saturating_sub(self.since_us);
+-        if dt >= u64::from(LINK_FEEDBACK_INTERVAL_US / 2) {
++        if dt > 0 || true {
++            // REVERT #62: every report measures its own window, however short.
+             self.kbps = u32::try_from(self.bytes * 8_000 / dt).unwrap_or(u32::MAX);
+             (self.bytes, self.since_us) = (0, now_us);
+         }
+@@ -559,14 +560,15 @@ impl Engine {
+         telemetry: &mut Option<MsgReceiver<TelemetryMessage>>,
+         stream: &mut Option<Stream>,
+     ) -> Result<(), Error> {
+-        while let Some(m) = ready_msg(telemetry) {
+-            self.on_telemetry(session, stream, m?);
+-        }
++        // REVERT #62: the silence check runs before the telemetry that already arrived.
+         if let Some(st) = stream
+             && let Some(kbps) = st.rate.on_silence(self.clock.now_us())
+         {
+             st.pump.set_bitrate(kbps);
+         }
++        while let Some(m) = ready_msg(telemetry) {
++            self.on_telemetry(session, stream, m?);
++        }
+         Ok(())
+     }
+ 

@@ -1,0 +1,16 @@
+diff --git a/crates/vetro-engine/src/lib.rs b/crates/vetro-engine/src/lib.rs
+index 6f0d277..ae0a54c 100644
+--- a/crates/vetro-engine/src/lib.rs
++++ b/crates/vetro-engine/src/lib.rs
+@@ -803,9 +803,8 @@ impl Shared {
+             .pairing_lock
+             .lock()
+             .unwrap_or_else(PoisonError::into_inner);
+-        if !self.host.pairing_open() {
+-            self.close_pairing();
+-        }
++        // REVERT #26: the save closes whatever window is open, in the status only.
++        self.close_pairing();
+     }
+ 
+     /// The window closed (stopped, or its token used): only the status changes. Call with

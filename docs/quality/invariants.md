@@ -2,7 +2,8 @@
 
 These are the properties the code relies on but does not state where it relies on them. Each one has the place it lives, the check, and a status:
 
-- **proved (domain)**: an exhaustive check over the whole domain named, so a proof for that domain. Where a `cargo kani` harness exists, it covers all inputs once it is run (see *Kani* below).
+- **proved (domain)**: an exhaustive check over the whole domain named, so a proof for that domain.
+- **proved (Kani)**: also proved by the `cargo kani` harnesses named, within the bounds in *Kani* below, which links the green run.
 - **tested (N)**: a property test with N cases per CI run, kept modest so CI stays fast; `PROPTEST_CASES=100000 cargo test invariants` deepens every new property test (each reads `PROPTEST_CASES` when it is set). Or an example test where it says so.
 - **counterexample #N**: the invariant was false. The issue has a minimal reproducer; the regression test fails on the old code.
 - **not checked**: listed so it is not forgotten, with the reason.
@@ -13,10 +14,10 @@ The new tests live in `invariants` modules: `crates/vetro-*/src/invariants.rs`, 
 
 | Id | Invariant | Where | Check | Status |
 |---|---|---|---|---|
-| P-1 | A frame-flags byte is accepted exactly when it has no unknown bit, and keeps its bits. | `datagram.rs:51` | `p1_flags_every_byte`; Kani `p1_flags` | proved (all 256 bytes) |
-| P-2 | An accepted fragment header has `1 ≤ frag_count ≤ 8192`, `fec_parity < frag_count` (so at least one data fragment, and `data + parity == count`, what reassembly indexes by), `frag_index < frag_count`, and an even payload of 2..=65 534 bytes. | `datagram.rs:87`, `:92` | `p2_header_check_every_count_and_parity`; Kani `p2_header_check` | proved (every count 0..=8193 × every parity, index at its edges; every payload length 0..=65 536) |
-| P-3 | Decoding never reads past the datagram: anything shorter than the 19-byte overhead is `Truncated`, and the payload is exactly the bytes after the header. | `datagram.rs:144` | `p3_short_video_datagrams_are_truncated`; Kani `p3_decode_video_datagram`; fuzz target `protocol` | proved for the `Truncated` half (every length below the header); the payload half is tested (existing `video_header_roundtrips`, the fuzz target), and proved by Kani for datagrams up to 23 bytes once Kani runs |
-| P-4 | Parity count: at most 255, at least 1 for any non-zero percentage, rounded up, never smaller for more data. | `fragment.rs:47` | `p4_parity_every_data_count_and_percent`; Kani `p4_parity` | proved (every data count 1..=8192 × every percentage 0..=255) |
+| P-1 | A frame-flags byte is accepted exactly when it has no unknown bit, and keeps its bits. | `datagram.rs:51` | `p1_flags_every_byte`; Kani `p1_flags` | proved (Kani): all bytes |
+| P-2 | An accepted fragment header has `1 ≤ frag_count ≤ 8192`, `fec_parity < frag_count` (so at least one data fragment, and `data + parity == count`, what reassembly indexes by), `frag_index < frag_count`, and an even payload of 2..=65 534 bytes. | `datagram.rs:87`, `:92` | `p2_header_check_every_count_and_parity`; Kani `p2_header_check` | proved (Kani): every header × every payload length a `usize` can hold |
+| P-3 | Decoding never reads past the datagram: anything shorter than the 19-byte overhead is `Truncated`, and the payload is exactly the bytes after the header. | `datagram.rs:144` | `p3_short_video_datagrams_are_truncated`; Kani `p3_decode_video_datagram`, `p3_header_roundtrip`; fuzz target `protocol` | proved (Kani): every video datagram of 1..=2048 bytes, and every valid header survives `write` and decode; longer datagrams tested (existing `video_header_roundtrips`, the fuzz target) |
+| P-4 | Parity count: at most 255, at least 1 for any non-zero percentage, rounded up, never smaller for more data. | `fragment.rs:47` | `p4_parity_every_data_count_and_percent`; Kani `p4_parity` | proved (Kani): every data count 1..=8192 × every percentage |
 | P-5 | Fragment layout: all datagrams of a frame have one size, within the path's datagram size; shards are even and hold the 4-byte length prefix and the frame; padding is under two bytes per shard; count and bytes stay within the frame limits. | `fragment.rs:78`–`98` | `p5_fragment_layout_on_a_grid`, `p6_…` | proved (every frame length 0..=1024 × every datagram size 20..=64 and 5 real MTUs, no parity); tested (256) with parity |
 | P-6 | What the fragmenter sends, the reassembler accepts: the two sides' limits agree (`count × shard ≤ MAX_FRAME_BYTES`). | `fragment.rs:96`, `reassembly.rs:290` | `p6_every_fragmented_frame_reassembles` | tested (256; frames up to 200 KB, any MTU, 0–100 % FEC) |
 | P-7 | With a host that numbers frames +1 (ADR-0019) and a lossy, locally reordering, duplicating link: delivered frames come out with strictly increasing ids and their exact bytes, no restart is detected, and every id up to the newest finished one is delivered or counted lost **exactly once**. | `reassembly.rs:283`, `:381` | `p7_every_frame_is_delivered_or_lost_exactly_once` | tested (64; each case up to 48 frames) |
@@ -24,7 +25,7 @@ The new tests live in `invariants` modules: `crates/vetro-*/src/invariants.rs`, 
 | P-9 | Framing never waits for more than `4 + MAX_BYTES` bytes and never reads past `4 + len`. | `messages.rs:74` | `p9_framing_every_length_prefix` | proved (every length prefix 0..=16 385 on the input stream, body short by one, complete, and followed by more bytes) |
 | P-10 | The TXT `v` has one spelling per value: every u16 written by `to_txt` parses back, and only canonical decimal parses. | `discovery.rs:80` | `p10_txt_major_every_spelling` | proved (all u16, all 111 110 strings of 1–5 digits) |
 | P-11 | The TXT `fp` is exactly 64 lowercase hex digits. | `discovery.rs:90` | `p11_txt_fingerprint_every_first_pair`; existing `roundtrip` | proved (every byte pair in one position, every length 0..=130); tested for the rest |
-| P-12 | Version negotiation is symmetric, never above either minor, and refused exactly on a major mismatch. | `version.rs:53` | `p12_negotiation_small_domain`; existing `negotiation_is_symmetric_…`; Kani `p12_negotiation` | proved (minors 0..=64 × five major pairs) |
+| P-12 | Version negotiation is symmetric, never above either minor, and refused exactly on a major mismatch. | `version.rs:53` | `p12_negotiation_small_domain`; existing `negotiation_is_symmetric_…`; Kani `p12_negotiation` | proved (Kani): every two versions |
 | P-13 | Every message that encodes decodes to itself, and decoding validates like encoding. | `messages.rs` | existing `control_roundtrips`, `input_roundtrips`, `telemetry_roundtrips` | tested (256 each) |
 | P-14 | Reassembly memory stays within `max_in_flight × (frame limit + 8192)` against any fragments. | `reassembly.rs:224` | existing `hostile_fragments_stay_bounded` | tested |
 | P-15 | FEC rebuilds any frame with at most `parity` lost fragments, and more losses never yield a frame. | `reassembly.rs` | existing `fec_recovers_up_to_parity_losses`, `too_many_losses_never_yield_a_frame` | tested |
@@ -32,6 +33,7 @@ The new tests live in `invariants` modules: `crates/vetro-*/src/invariants.rs`, 
 | P-17 | A late fragment of the old numbering after a numbering restart never causes a second restart and a false loss of ~1000 frames. | `reassembly.rs:283` | PR #82 (ADR-0019 drops restart detection) | **counterexample #80** (fix in draft PR #82) |
 | P-18 | `is_newer` is antisymmetric but not total: two ids 2³¹ apart are neither newer than the other, so such a fragment is ignored. | `reassembly.rs:160` | none: private, and the file belongs to PR #82 | not checked (only a hostile peer can send it; the effect is an ignored fragment) |
 | P-19 | The host numbers frames +1 per produced frame for the whole connection, also across encoder swaps (ADR-0019). | `vetro-engine/src/pump.rs:177` | existing `pump_numbers_frames_and_stops` (checks "increasing" only); the only increment, by inspection | tested (weaker form) |
+| P-20 | The constant-time comparison of pairing tokens is plain equality. | `messages.rs:161` | Kani `p20_pair_token_eq` | proved (Kani): every two 16-byte tokens |
 
 ## Transport (`crates/vetro-transport`)
 
@@ -60,7 +62,7 @@ Precondition of C-4, kept by the hardware and Android: one tool per pointer id, 
 
 | Id | Invariant | Where | Check | Status |
 |---|---|---|---|---|
-| I-1 | Every protocol position maps inside the monitor rectangle: 0 to its first pixel, 65 535 to its last, never backwards; a rectangle past the `i32` edge saturates instead of wrapping. | `lib.rs:50` | `i1_every_position_maps_inside_the_rectangle`; Kani `i1_any_position_maps_inside_any_rectangle` | proved (all 65 536 positions × 144 rectangles, from empty to `u32::MAX` wide, at the `i32` edges) |
+| I-1 | Every protocol position maps inside the monitor rectangle: 0 to its first pixel, 65 535 to its last, never backwards; a rectangle past the `i32` edge saturates instead of wrapping. | `lib.rs:50` | `i1_every_position_maps_inside_the_rectangle`; Kani `i1_any_x_maps_inside_any_rectangle`, `i1_any_y_…`, `i1_positions_never_go_backwards` | proved (Kani): every position × every rectangle. The two exact ends (0 to the first pixel, 65 535 to the last) by the exhaustive test: all positions × 144 rectangles |
 | I-2 | Pen pressure maps into `0..=1024`, 0 to 0 and 65 535 to 1024, never backwards; a pen not in contact reports 0. | `track.rs:337` | `i2_every_pressure_maps_into_the_windows_range` | proved (all 65 536 pressures) |
 | I-3 | No contact stays down: every frame lists every live contact, a refused injection cancels what Windows has, and `cancel_all` leaves nothing. | `track.rs:178`, `:236` | existing `nothing_stays_down_and_every_frame_is_valid` | tested |
 | I-4 | Client time going back is refused. | `track.rs:137` | existing `a_client_time_that_goes_back_is_refused` | tested (example) |
@@ -103,8 +105,21 @@ Note on IPC-1: the RID is parsed with `u32::parse`, which also takes `+8192` or 
 
 ## Counts
 
-48 invariants: 16 proved on their domain (5 of them also have a Kani harness; P-3 has the sixth), 28 tested by property or example tests (13 new, 15 existing), 3 counterexamples (#80, #136, #137; #136 and #137 fixed in the PR that added this file), 1 not checked.
+49 invariants: 18 proved (7 of them by Kani, 11 by an exhaustive check on their domain), 27 tested by property or example tests, 3 counterexamples (#80, #136, #137; #136 and #137 fixed in the PR that added this file), 1 not checked.
 
 ## Kani
 
-The `proofs` modules (`#[cfg(kani)]`, ignored by normal builds) prove P-1–P-4, P-12 and I-1 for **all** inputs (P-3 and its payload half included). Kani is not installed on the development laptop; once it is, run `cargo kani -p vetro-protocol` and `cargo kani -p vetro-input`, and change the status of those rows to "proved (Kani)".
+The `proofs` modules (`#[cfg(kani)]`, ignored by normal builds) are model-checked by [`.github/workflows/kani.yml`](../../.github/workflows/kani.yml) on a Linux runner with a pinned Kani 0.68.0, on every PR that changes `vetro-protocol` or `vetro-input`. Kani has no native Windows support, so there is nothing to install or run on a Windows PC. Green run: GREENRUN. Kani found no counterexample.
+
+A harness covers every value of its inputs, with these bounds and assumptions:
+
+| Harness | Bound or assumption |
+|---|---|
+| `p1_flags`, `p2_header_check`, `p12_negotiation`, `i1_any_x_…`, `i1_any_y_…` | none |
+| `p3_decode_video_datagram` | datagrams of 1..=2048 bytes with the video kind byte (larger than any datagram on a 1500-byte network). At the largest valid size (65 553 bytes) the solver runs out of the runner's memory |
+| `p3_header_roundtrip` | the payload is 2 bytes (the smallest valid one); P-2 covers the other lengths |
+| `p4_parity` | data counts 1..=8192, the most a frame can have. Given: `(data + 1) × pct = data × pct + pct` |
+| `p20_pair_token_eq` | none (tokens are always 16 bytes) |
+| `i1_positions_never_go_backwards` | given: `span × (v + 1) = span × v + span` |
+
+The two "given" lines are the distributive law on numbers far below 2⁶⁴: they hold for every input, so they exclude none. `kani::cover!` checks in the harnesses with a bound or an assumption show in the run's log that extreme inputs still reach the assertions. Without the second one the solver did not finish in 10 minutes. No harness for P-9 (framing): with the message decoders behind it, the solver needs more memory than a runner has.

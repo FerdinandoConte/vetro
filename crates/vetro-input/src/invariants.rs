@@ -160,6 +160,10 @@ mod proofs {
         // solver spends its time on multiplying out and does not finish.
         let span = u64::from(size.saturating_sub(1));
         kani::assume(span * u64::from(v + 1) == span * u64::from(v) + span);
+        kani::cover!(
+            size == u32::MAX && v > 60_000,
+            "the assumption leaves the extremes in"
+        );
         assert!(axis(origin, size, v + 1) >= axis(origin, size, v));
     }
 }

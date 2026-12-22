@@ -595,6 +595,7 @@ mod proofs {
             let Datagram::Video { header, payload } = d else {
                 panic!("a video datagram decoded as something else");
             };
+            kani::cover!(payload.len() > 1024, "a large datagram is accepted");
             assert!(header.check(payload.len()).is_ok());
             assert_eq!(payload.len(), len - VIDEO_DATAGRAM_OVERHEAD);
             assert_eq!(payload.as_ptr(), buf[VIDEO_DATAGRAM_OVERHEAD..].as_ptr());
@@ -635,6 +636,7 @@ mod proofs {
         // multiplying out.
         kani::assume((data + 1) * usize::from(pct) == data * usize::from(pct) + usize::from(pct));
         let p = parity_count(data, pct);
+        kani::cover!(p == 255 && pct < 100, "the cap is reached");
         assert!(p <= 255);
         assert!(pct == 0 || p >= 1);
         assert!(p == 255 || p * 100 >= data * usize::from(pct));

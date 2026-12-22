@@ -1142,7 +1142,7 @@ pub fn baseline_from(runs: &[BaselineRun]) -> Result<Option<TransportBaseline>, 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::parse::{ClientFrame, LinkReport, Policy, RunInfo};
     use proptest::prelude::*;
@@ -1602,7 +1602,7 @@ mod tests {
         })
     }
 
-    fn base(p99: f64, p99_spread: f64) -> BaseStage {
+    pub(crate) fn base(p99: f64, p99_spread: f64) -> BaseStage {
         BaseStage {
             n: 14_000,
             p50: p99,

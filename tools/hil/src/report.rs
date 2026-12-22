@@ -483,6 +483,7 @@ mod tests {
     use crate::analyze::{
         BaseRun, BaseStage, CapRow, Drops, GateRow, Keyframes, Phase, Silence, quic_overhead,
     };
+    use crate::analyze::tests::base;
     use crate::parse::Policy;
 
     fn analysis() -> Analysis {
@@ -540,14 +541,6 @@ mod tests {
         }
     }
 
-    fn base(p99: f64, p99_spread: f64) -> BaseStage {
-        BaseStage {
-            n: 14_000,
-            p50: p99,
-            p95: p99,
-            p99,
-            p99_spread,
-        }
     }
 
     fn gate(verdict: Verdict) -> Gate {

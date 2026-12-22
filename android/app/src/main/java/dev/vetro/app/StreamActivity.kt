@@ -31,7 +31,7 @@ import kotlin.math.roundToInt
 
 /**
  * Full-screen stream: an immersive SurfaceView the Rust client decodes into, held at the panel's
- * highest refresh rate, screen kept on, with a small HUD (state and the vsync rate this window
+ * highest refresh rate, screen kept on (#144: not through minutes without a stream, [ScreenGate]), with a small HUD (state and the vsync rate this window
  * really gets; per-stage latency arrives with the telemetry JNI of M1-11). Touch and pen on the
  * picture go to the PC ([InputMapper], unbuffered: every sample as the panel reports it); a
  * three-finger tap also shows or hides the HUD (ARCHITECTURE section 6.1). The PC's pointer is drawn
@@ -68,6 +68,7 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
     private lateinit var cursor: ImageView
     private lateinit var blank: View // black cover over the SurfaceView: hiding the SurfaceView itself would destroy its Surface and stop the session
     private var showPicture = true
+    private var streamedAt = 0L // elapsedRealtime of the session start or of the last poll that saw it streaming
     private lateinit var banner: TextView
     private var askedToLeaveAt: Long? = null
     private var leaveHint: Toast? = null
@@ -120,7 +121,6 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
         store = HostStore(this)
 
         val mode = display?.let { bestMode(it) }
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.attributes = window.attributes.also {
             it.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
             mode?.let { m -> it.preferredDisplayModeId = m.modeId }
@@ -159,6 +159,7 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
         }
         root = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
+            keepScreenOn = true // the window's FLAG_KEEP_SCREEN_ON while this is set
             addView(surfaceView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER))
             // Draws nothing, but keeps the whole window composited: Android cuts the pointer out of the SurfaceView's
             // transparent region only at a layout, so a pointer moved between two layouts was clipped away (#127).
@@ -296,6 +297,8 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
         input.reset() // the new session's host has no pointers
         showPicture = true
         blank.visibility = View.GONE
+        streamedAt = SystemClock.elapsedRealtime()
+        root.keepScreenOn = handle != 0L // no handle, no poll to clear it later
         message = if (handle == 0L) "Invalid connection settings." else "Connecting to ${host.address}:${host.port}..."
         if (handle != 0L) ui.post(poll)
         showHud()
@@ -345,6 +348,9 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
             VetroCore.STATE_HOST_SETUP -> "The PC is not ready for this tablet: its virtual monitor is missing or does not offer this screen mode. Look at Vetro on the PC to fix it, then connect again."
             else -> "Connection failed. Check the Wi-Fi, the address and that the PC engine is running."
         }
+        val now = SystemClock.elapsedRealtime()
+        if (state == VetroCore.STATE_STREAMING) streamedAt = now
+        root.keepScreenOn = ScreenGate.keepOn(state, now - streamedAt)
         showHud()
     }
 

@@ -903,7 +903,11 @@ async fn a_host_that_did_not_take_the_token_is_never_paired() {
     ] {
         let rig = Rig::new(false);
         let live = rig.host.start_pairing().unwrap();
-        let token = if right_token { live } else { PairToken([7; 16]) };
+        let token = if right_token {
+            live
+        } else {
+            PairToken([7; 16])
+        };
         let run = spawn(&rig, rig.config(Some(token)), vec![], None, true);
         let h = within(async { rig.host.accept().await.unwrap().establish().await }).await;
         if let Some(code) = code {

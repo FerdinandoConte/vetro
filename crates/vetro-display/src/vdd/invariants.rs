@@ -1,6 +1,8 @@
 //! Checks of the display-layout invariants (`docs/quality/invariants.md`, ids `D-*`).
 
-use super::tests::{M60, VDD, layout, monitors, vdd};
+use super::tests::{M60, VDD, fake, layout, monitors, vdd};
+use super::{attach, remove_on};
+use crate::{Preset, Snapshot};
 use proptest::prelude::*;
 
 /// `n` cases, or `PROPTEST_CASES` when set (a deep run: `PROPTEST_CASES=100000`).
@@ -89,6 +91,53 @@ proptest! {
         prop_assert_eq!((v.2, v.3), kept.map_or(right, |(x, y, _, _)| (x, y)));
         let back = out.keep(|p| !vdd(p));
         prop_assert_eq!(monitors(&back), mons);
+    }
+
+    /// D-5: wherever Windows put the owner's monitors, their places from before bring back exactly
+    /// the earlier layout (#162), but not with a gap in it.
+    #[test]
+    fn d5_places_bring_back_any_arrangement(mut mons in owners(1), other in owners(4)) {
+        // Side by side along a shared edge, as Windows keeps them.
+        mons.sort_unstable_by_key(|m| m.2);
+        for i in 1..mons.len() {
+            let (left, m) = (mons[i - 1], &mut mons[i]);
+            m.2 = left.2 + left.4 as i32;
+            m.3 = m.3.clamp(left.3 - m.5 as i32 + 1, left.3 + left.5 as i32 - 1);
+        }
+        if mons.len() > 1 {
+            let mut gap = mons.clone();
+            gap.last_mut().expect("two").2 += 1;
+            prop_assert!(layout(&mons).moved_to(&layout(&gap).places(vdd)).is_none());
+        }
+        // The same monitors in the same modes, arranged differently, maybe on top of each other.
+        let mut moved = mons.clone();
+        for (m, o) in moved.iter_mut().zip(&other) {
+            (m.2, m.3) = (o.2, o.3);
+        }
+        let back = layout(&moved).moved_to(&layout(&mons).places(vdd));
+        prop_assert_eq!(back.is_none(), moved == mons);
+        prop_assert_eq!(back.map_or(moved, |l| monitors(&l)), mons);
+    }
+
+    /// D-7: a session on any arrangement of the owner's monitors, some of them copies of others,
+    /// leaves each one exactly as it was, while it runs and after it (#202).
+    #[test]
+    fn d7_a_session_never_changes_the_owners_monitors(mut mons in owners(1), copy in 0u32..8) {
+        let of = mons[copy as usize % mons.len()];
+        if copy < 4 {
+            mons.push((9, of.1, of.2, of.3, of.4, of.5));
+        }
+        let before = layout(&mons);
+        let mut d = fake(&before);
+        d.extended = before.clone();
+        d.paths.paths[0].sourceInfo.id = 50;
+        attach(&mut d, &before, M60, vdd).expect("a free source");
+        let on = monitors(&d.now);
+        prop_assert_eq!(&on[..mons.len()], &mons[..]);
+        prop_assert_eq!(on.len(), mons.len() + 1);
+        let off = Snapshot::new(Preset::PanelOnly, "");
+        remove_on(&mut d, &off, vdd).expect("taken off");
+        prop_assert_eq!(monitors(&d.now), mons);
     }
 
     /// D-3: removing any one monitor keeps the others' arrangement (a pure translation) and

@@ -2,7 +2,7 @@
 
 **Your Android tablet as a real extended monitor for your Windows PC — native resolution, up to 120 Hz, touch and pen, over Wi-Fi or USB tethering, with measured latency.**
 
-> Status: **pre-release, milestone M1** (the first usable version). It works end to end on the reference hardware, but there is **no signed installer yet** (see [Install](#install-and-run-m1-the-development-flow)). USB tethering is in review.
+> Status: **pre-release, milestone M1** (the first usable version). It works end to end on the reference hardware, but there is **no signed installer yet** (see [Install](#install-and-run-m1-the-development-flow)).
 
 ## What it is
 Vetro makes Windows see your tablet as a second monitor. The PC creates a virtual monitor in the tablet's native mode (2960×1848 at 120 Hz on the reference tablet), captures only what changes, encodes it with the PC's GPU and sends it to the tablet, which decodes it in hardware. Touch (up to 10 fingers) and pen (pressure, tilt, hover, barrel button, eraser) go back and drive the PC. A still desktop sends no frames at all.
@@ -74,7 +74,7 @@ Also measured live on the real desktop (2026-12-20, [#23](https://github.com/Fer
 - **Password, PIN and UAC screens are not shown:** Windows does not allow copying the secure desktop, so the tablet keeps the last picture and shows a banner until you close the prompt. While the PC is locked (Win+L) the tablet is black: Windows shows the lock screen only on the primary display.
 - **No glass-to-glass number yet:** see above.
 - **USB tethering** ([#28](https://github.com/FerdinandoConte/vetro/issues/28)) is merged and measured over the cable, but it has not yet been checked that Vetro picks the cable while the PC's Wi-Fi is also on. It needs one-time administrator steps: a setting so Windows does not send your Internet traffic through the tablet, and a firewall rule for the cable ([ADR-0023](docs/adr/0023-tethering-firewall-rule.md)).
-- **The virtual monitor after a PC restart** with a tablet connected is not measured ([ADR-0021](docs/adr/0021-vdd-control-through-windows.md)). If a monitor nobody sees stays on, press **Win+P** and choose **PC screen only**.
+- **The virtual monitor after a PC restart** with a tablet connected is not measured ([ADR-0021](docs/adr/0021-vdd-control-through-windows.md)). If a monitor nobody sees stays on, in **Settings**, **System**, **Display**, select the virtual monitor and choose **Disconnect this display**.
 - **Unsigned for now:** the installer and the APK are not signed; releases wait for the owner's signing setup ([#29](https://github.com/FerdinandoConte/vetro/issues/29)).
 - **Open M1 issues** that can affect you: [#86](https://github.com/FerdinandoConte/vetro/issues/86) (picture shape in unusual windows, device check pending), [#99](https://github.com/FerdinandoConte/vetro/issues/99) (picture after a session ends, device check pending), [#103](https://github.com/FerdinandoConte/vetro/issues/103) (thread priority), [#114](https://github.com/FerdinandoConte/vetro/issues/114) (USB bitrate), and the milestone's tracking issue [#14](https://github.com/FerdinandoConte/vetro/issues/14).
 - **Not planned, ever:** using the tablet's RAM or CPU for the PC, audio mixing in both directions, USB plus Wi-Fi bonding, an X11 host. See [ADR-0013](docs/adr/0013-out-of-scope.md).
@@ -85,6 +85,33 @@ Also measured live on the real desktop (2026-12-20, [#23](https://github.com/Fer
 ## Docs
 - [Architecture](ARCHITECTURE.md) · [Decisions (ADRs)](docs/adr/README.md) · [Roadmap](ROADMAP.md) · [Milestones](docs/milestones/) · [Manual tests](docs/manual-tests/m1.md)
 - Contributors working with AI agents: [CLAUDE.md](CLAUDE.md)
+
+## Code signing policy
+**Releases are not signed today.** The project intends to apply to the SignPath Foundation code signing program for open source. Until an application is accepted, every Windows installer built from this repository is unsigned and every APK is debug-signed.
+
+- **What would be signed:** only the programs that GitHub Actions builds from the source in this repository. Third-party files (the FFmpeg libraries, the Virtual Display Driver) ship as they are and are not signed in Vetro's name.
+- **Team and roles:** one maintainer, the repository owner, is author, reviewer and approver ([contributors](../../graphs/contributors)). Every change goes through a pull request with required CI checks, and a change from anyone else is merged only after the maintainer's review. Each signing request will need the maintainer's manual approval.
+- **Accounts:** everyone with write access must use multi-factor authentication on GitHub, and on SignPath once there is an account.
+
+### Privacy
+Vetro has no user accounts, no usage reporting, no update check and no server of its own: its code sends nothing to the project or to any third party. What goes over the network:
+- **Discovery:** while the engine runs, it announces itself on the local network (mDNS) with the PC's name, its IP addresses, the port, the protocol version and the fingerprint of its certificate. The tablet app listens for these announcements.
+- **Between your PC and your paired tablet**, encrypted, with both sides checking each other's certificate (QUIC with TLS):
+  - PC to tablet: the picture of the virtual monitor, the pointer's shape and position, the stream settings, whether Windows is showing a protected screen, and per-frame timing figures;
+  - tablet to PC: its screen size, refresh rate and pixel density, the video formats it can decode, the one-time pairing code (first connection only), your touch and pen input, requests to resend a lost picture, clock-sync figures, and timing and link statistics (when each frame was received, decoded and shown; delay, loss and bandwidth).
+
+What is written to disk:
+- on the PC, in `%LOCALAPPDATA%\Vetro`: the PC's private key and certificate (`identity.bin`), the fingerprints of the paired tablets (`paired.json`), and, while the virtual monitor is on, a note of how your screens were arranged (`virtual-monitor-on`), so that it can be restored;
+- on the PC, in `%LOCALAPPDATA%\dev.vetro.tray`: the browser data that WebView2 keeps for the tray window;
+- on the tablet, in the app's private storage: its key and, for each paired PC, its certificate fingerprint, address and port;
+- a timing log, only if you start the engine yourself with `--telemetry-out`.
+
+The camera is used only to read the pairing QR code, on the tablet; no picture is saved.
+
+Third-party components: the tray window is drawn by Microsoft Edge WebView2, which follows [Microsoft's privacy statement](https://privacy.microsoft.com/privacystatement), and the video is encoded by your GPU vendor's driver.
+
+### What installing changes, and how to remove it
+The installer installs for your user only, **adds Vetro to Windows startup** (turn it off in Settings, Apps, Startup) and downloads WebView2 from Microsoft if the PC does not have it. It does not install the virtual monitor driver: that is a separate step that needs administrator rights. While a tablet is connected, Vetro adds a second monitor and puts your screen layout back afterwards. To remove Vetro: Settings, Apps, Installed apps, **Vetro**, Uninstall. The PC's key and the pairings **stay** unless you tick the box that deletes the application data. To remove the driver, run `tools\vdd-admin.ps1 -RemoveDriver` as administrator; that script is in this repository, not in the installer.
 
 ## License
 Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. "Vetro" and "Vetro Display" names and logo are not licensed for forks. Copyright Vetro contributors.

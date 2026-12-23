@@ -1,6 +1,7 @@
 //! The Tauri shell (Windows): the tray icon and menu, the one window, and the commands the
 //! window's script calls. All behaviour lives in `core` and `conn`; this only connects them.
 
+use std::process::Command;
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::image::Image;
@@ -10,7 +11,7 @@ use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 use tokio::sync::{mpsc, oneshot};
 use vetro_tray::conn::{self, Cmd};
 use vetro_tray::core::{Core, Mode, UserAction, View};
-use vetro_tray::engine_start;
+use vetro_tray::engine_start::{self, Running};
 use vetro_tray::icon;
 
 struct Ui {
@@ -73,28 +74,18 @@ fn quit(app: &AppHandle) {
     });
 }
 
-/// Starts the headless engine next to this exe when the pipe does not exist (the decision is
-/// `engine_start::should_start_engine`). A second engine would be harmless: the pipe's first-instance
-/// flag makes it exit (ARCHITECTURE section 5.6).
-async fn start_engine_if_absent() {
-    use std::os::windows::process::CommandExt;
-    use std::process::Stdio;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let pipe_error = vetro_ipc::pipe::connect(vetro_ipc::PIPE_NAME)
-        .await
-        .err()
-        .map(|e| e.kind());
-    let Ok(exe) = std::env::current_exe().map(|p| p.with_file_name("vetro-engine.exe")) else {
-        return;
-    };
-    if engine_start::should_start_engine(!cfg!(debug_assertions), pipe_error, exe.exists()) {
-        let _ = std::process::Command::new(exe)
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+/// Starts the headless engine next to this exe (`engine_start::Supervisor` says when). A debug
+/// build starts none: the developer starts one with the flags needed.
+fn start_engine() -> Option<Running> {
+    let exe = std::env::current_exe()
+        .ok()?
+        .with_file_name("vetro-engine.exe");
+    if cfg!(debug_assertions) || !exe.exists() {
+        return None;
     }
+    let mut engine = Command::new(exe);
+    engine.arg(vetro_ipc::ERRORS_FLAG);
+    Some(engine_start::spawn(engine))
 }
 
 fn icon_for(mode: Mode) -> Image<'static> {
@@ -170,9 +161,9 @@ pub fn run() {
                 }
             };
             tauri::async_runtime::spawn(async move {
-                start_engine_if_absent().await;
                 conn::run(
                     || vetro_ipc::pipe::connect(vetro_ipc::PIPE_NAME),
+                    start_engine,
                     cmd_rx,
                     publish,
                 )

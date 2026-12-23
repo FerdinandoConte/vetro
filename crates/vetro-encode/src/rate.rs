@@ -655,6 +655,91 @@ mod tests {
         }
     }
 
+    /// With a 2 ms rise per report as the rule, a link 1 % too slow was never cut (#184): its
+    /// queue grew by 1 ms per report, to 200 ms in 20 s. The rises add up now.
+    #[test]
+    fn a_link_just_under_the_bitrate_is_cut_too() {
+        for (kbps, bound_s) in [(48_000.0, 0.017), (49_000.0, 0.011), (49_500.0, 0.009)] {
+            let (.., peak) = simulate(false, 200_000, |_| kbps, 20, 0);
+            eprintln!("{kbps} kbit/s link: {:.1} ms of queue", peak * 1e3);
+            assert!(peak <= bound_s, "{kbps} kbit/s: {peak:.4} s");
+        }
+    }
+
+    /// Two clocks 500 ppm apart (Android slewing its clock) are not a queue.
+    #[test]
+    fn clock_drift_never_cuts() {
+        let mut rc = RateController::new(MAX, true);
+        assert!(run(&mut rc, &mut 0, 6_000, &fb(50, 0, MAX)).is_empty());
+    }
+
+    /// `(delay gradient in µs, sent, received kbit/s)` of one report.
+    type Recorded = (i32, u32, u32);
+
+    /// Feeds recorded reports to a controller whose cap is the bitrate of that moment; returns
+    /// the first report that cut.
+    fn first_cut(bitrate: u32, reports: &[Recorded]) -> Option<usize> {
+        let mut rc = RateController::new(bitrate, false);
+        reports
+            .iter()
+            .zip(1u64..)
+            .position(|(&(g, sent, received), i)| {
+                rc.on_feedback(&fb(g, 0, received), i * u64::from(TICK), sent)
+                    .bitrate_kbps
+                    .is_some()
+            })
+    }
+
+    /// #184: the reports around the 13 cuts without a queue, of the 17 in two tablet runs with a
+    /// moving window (2026-12-23, Wi-Fi, no loss). The fourth report cut in each: a rise of
+    /// 2.0–3.6 ms that the next report took back.
+    #[test]
+    fn recorded_delay_noise_does_not_cut() {
+        #[rustfmt::skip]
+        let cuts: [(u32, [Recorded; 5]); 13] = [
+            (50000, [(0, 2240, 210), (-44382, 30364, 30929), (1896, 29616, 26791), (2817, 25053, 25342), (-940, 23688, 22581)]),
+            (25000, [(665, 19024, 22117), (-140, 24229, 20672), (-463, 22126, 22392), (2078, 18654, 21049), (-806, 17490, 18617)]),
+            (27501, [(969, 26032, 26017), (-1308, 24452, 26437), (-834, 24712, 22930), (2036, 20509, 20773), (-989, 22142, 21661)]),
+            (47408, [(-928, 35512, 33748), (-60, 30396, 31566), (177, 44141, 42756), (2077, 32544, 33378), (-1885, 39526, 37724)]),
+            (31709, [(123, 28944, 30991), (-806, 20978, 22115), (-556, 24482, 23664), (2498, 22933, 22415), (-1502, 25456, 23536)]),
+            (19052, [(140, 14446, 14239), (-22, 13875, 13624), (-632, 15926, 15412), (3578, 14401, 15123), (-3430, 14334, 12824)]),
+            (12854, [(3, 9954, 10119), (270, 12216, 13116), (-476, 13081, 12780), (2111, 12447, 11679), (-1860, 10213, 11349)]),
+            (9927, [(22, 9178, 9400), (-188, 7672, 7511), (244, 7876, 7689), (2358, 7271, 7493), (-2793, 9395, 8606)]),
+            (6369, [(1166, 4945, 4606), (-2190, 5595, 5555), (-361, 5322, 5240), (2208, 5596, 5417), (-1408, 6632, 6301)]),
+            (50000, [(1617, 37196, 38868), (-559, 41202, 38990), (-381, 33162, 36146), (2708, 29707, 32485), (-1426, 36468, 32897)]),
+            (32846, [(-1133, 21925, 20774), (581, 24789, 26568), (-435, 24773, 25244), (2803, 26422, 24455), (-2441, 27539, 27558)]),
+            (23232, [(-378, 19818, 18221), (-269, 19084, 20024), (288, 18300, 17200), (2945, 16301, 18363), (-3288, 17464, 15803)]),
+            (23621, [(53, 21097, 20961), (589, 22058, 22589), (-1959, 21448, 21117), (2389, 17629, 18219), (-134, 22733, 23712)]),
+        ];
+        for (bitrate, reports) in &cuts {
+            assert_eq!(
+                first_cut(*bitrate, reports),
+                None,
+                "{bitrate} kbit/s: {reports:?}"
+            );
+        }
+    }
+
+    /// The other 4 cuts of those runs: frames queued for 23–41 ms. Each is cut at the first
+    /// report of the rise, the same one as with the 2 ms rule before #184.
+    #[test]
+    fn a_recorded_queue_is_cut_at_the_first_report() {
+        #[rustfmt::skip]
+        let cuts: [(u32, [Recorded; 5], usize); 4] = [
+            (27612, [(944, 26697, 22722), (8373, 20152, 17232), (-2856, 21309, 28099), (6182, 29309, 20498), (2681, 25466, 25909)], 1),
+            (17423, [(7070, 15694, 11787), (-7797, 12830, 18697), (-1350, 15925, 12495), (6660, 17290, 19318), (-3084, 17879, 17207)], 0),
+            (17444, [(905, 15563, 18585), (-1504, 11650, 12441), (655, 15914, 6999), (16554, 16594, 21059), (-9840, 16771, 17359)], 3),
+            (14827, [(1472, 14881, 11298), (-990, 11976, 15760), (8437, 15824, 9976), (11837, 11941, 14463), (1736, 11546, 3414)], 2),
+        ];
+        for (bitrate, reports, at) in &cuts {
+            assert_eq!(
+                first_cut(*bitrate, reports),
+                Some(*at),
+                "{bitrate} kbit/s: {reports:?}"
+            );
+        }
+    }
+
     #[test]
     fn recovery_after_the_link_widens_is_bounded() {
         // 10 Mbit/s for 10 s, then 40 Mbit/s: back near the new capacity within 45 s.

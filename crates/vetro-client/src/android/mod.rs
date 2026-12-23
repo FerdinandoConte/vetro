@@ -1,5 +1,5 @@
 //! The JNI surface the Kotlin app calls (M1-6 owns the Kotlin side): starting and stopping a
-//! stream, and its touch and pen (`nativeInput`, M1-10); HUD statistics add their own later.
+//! stream, its touch and pen (`nativeInput`, M1-10), and the HUD's latency lines (`nativeHud`).
 //! The mDNS browse (`nativeBrowse*`) is in [`browse`].
 //!
 //! ```kotlin
@@ -47,6 +47,10 @@
 //!      *  ARGB colours row by row; null before the first. Call it when the word's shape
 //!      *  generation changes. */
 //!     @JvmStatic external fun nativeCursorShape(handle: Long): IntArray?
+//!
+//!     /** Frame rate, lost frames and per-stage latency of the last 5 s, two lines (`hud`).
+//!      *  Computed on the calling thread: call it only while the HUD shows. Null for handle 0. */
+//!     @JvmStatic external fun nativeHud(handle: Long): String?
 //! }
 //! ```
 //!
@@ -405,6 +409,25 @@ pub unsafe extern "system" fn Java_dev_vetro_app_VetroCore_nativeCursorShape(
         unsafe { set(env, array, 0, len, ints.as_ptr()) };
     }
     array
+}
+
+/// # Safety
+/// Called by the JVM: `env` is valid for this thread; `handle` is 0 or a value from
+/// `nativeStart` not yet passed to `nativeStop`.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_dev_vetro_app_VetroCore_nativeHud(
+    env: *mut JNIEnv,
+    _class: jclass,
+    handle: jlong,
+) -> jstring {
+    if handle == 0 {
+        return null_mut();
+    }
+    // SAFETY: guaranteed by the caller: a live `Handle` from `nativeStart`.
+    let h = unsafe { &*(handle as *const Handle) };
+    let text = h.stats.hud.text(h.clock.now_us(), &h.stats.snapshot());
+    // SAFETY: `env` is valid for this thread.
+    unsafe { browse::new_string(env, &text) }
 }
 
 fn session_thread(

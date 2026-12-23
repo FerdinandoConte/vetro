@@ -9,6 +9,7 @@
 use crate::clock::{CLOCK_SYNC_INTERVAL, Clock, ClockSync};
 use crate::decoder::{Decoder, DecoderError, DecoderEvent, DecoderEvents};
 use crate::feedback::{self, LinkMeter};
+use crate::hud::Record;
 use crate::telemetry::{FrameTimes, Stats};
 use std::future::Future;
 use std::net::SocketAddr;
@@ -299,7 +300,7 @@ async fn run_session<D: Decoder>(
         tokio::join!(
             forward(control_tx, ctl_rx),
             forward(telemetry_tx, tel_rx),
-            drain_host_telemetry(&link),
+            host_telemetry(&link, stats),
             async {
                 match &cfg.input {
                     Some(rx) => crate::input::forward(rx, input_tx).await,
@@ -403,7 +404,7 @@ async fn run_session<D: Decoder>(
                                         completed = Some(info);
                                         let decode_in_us = clock.now_us();
                                         if decoder.decode(&info, frame.data).map_err(Error::Decoder)? {
-                                            times.queued(info.frame_id, received_us, decode_in_us, frame.fec_recovered);
+                                            times.queued(&info, received_us, decode_in_us, frame.fec_recovered);
                                         } else {
                                             stats.decoder_drop();
                                             v.keys.want(info.frame_id);
@@ -542,7 +543,9 @@ fn on_event(
         DecoderEvent::Rendered { frame_id, at_us } => times.rendered(frame_id, at_us),
         DecoderEvent::Error(e) => return Err(Error::Decoder(e)),
     };
-    if let Some(t) = done {
+    if let Some((capture_us, t)) = done {
+        let times = t.clone();
+        stats.hud.record(Record::Client { capture_us, times });
         queue_tel(tel, TelemetryMessage::ClientFrame(t), drops);
     }
     Ok(())
@@ -673,11 +676,16 @@ async fn forward<M: StreamMessage>(mut tx: MsgSender<M>, mut rx: mpsc::Receiver<
     }
 }
 
-/// Reads and discards the host's per-frame telemetry (the HUD and HIL use it later, M1-6 and
-/// M1-11). It must be read: an unread stream holds connection flow-control credit.
-async fn drain_host_telemetry(link: &ClientLink) {
+/// Reads the host's per-frame times for the HUD. An engine that sends none (#168) leaves the
+/// host's stages unknown. It must be read in any case: an unread stream holds connection
+/// flow-control credit.
+async fn host_telemetry(link: &ClientLink, stats: &Stats) {
     if let Ok(mut rx) = link.accept_telemetry().await {
-        while let Ok(Some(_)) = rx.recv().await {}
+        while let Ok(Some(m)) = rx.recv().await {
+            if let TelemetryMessage::HostFrame(h) = m {
+                stats.hud.record(Record::Host(h));
+            }
+        }
     }
 }
 

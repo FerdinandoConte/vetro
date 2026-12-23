@@ -148,6 +148,12 @@ mod spike {
         let _lock = lock()?;
         status()?;
         print_validate(&Layout::active()?);
+        for (what, r) in Vdd::detect()?.validate(mode(120))? {
+            println!(
+                "  {what}: {}",
+                r.map_or_else(|e| e.to_string(), |()| "yes".into())
+            );
+        }
         Ok(())
     }
 
@@ -369,6 +375,13 @@ mod spike {
         println!("layout text 5 s later:              {}", later.layout);
         let on = Layout::active()?;
         print("with the virtual monitor", &on);
+        // A monitor that was copied gets its own mode back (ADR-0025), so only without a copy.
+        let kept = if start.preset() == Preset::Duplicate || on.same_others(start) {
+            println!("the other monitors, with the virtual one: as before");
+            Ok(())
+        } else {
+            Err("THE OTHER MONITORS CHANGED when the virtual one came, see above")
+        };
         // What the removal below will ask for, while there is something to remove.
         print_validate(&on);
         report_saved("create", &saved)?;
@@ -380,6 +393,7 @@ mod spike {
         report_saved("remove", &saved)?;
         back_to(start)?;
         report_saved("restore", &saved)?;
+        kept?;
         Ok(checks?)
     }
 

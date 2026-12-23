@@ -56,6 +56,8 @@
 [CmdletBinding(DefaultParameterSetName = 'Run')]
 param(
     [Parameter(ParameterSetName = 'Run', Mandatory)][ValidateSet('usb', 'wifi')][string]$Transport,
+    # The tablet's model. Other Android devices may stay attached: only this model is ever used.
+    [ValidateNotNullOrEmpty()][string]$Device = 'SM-X906B',
     # The milestone's tracking issue (M1: 14). Required unless -NoPost.
     [int]$Issue = 0,
     [switch]$NoPost,
@@ -65,7 +67,8 @@ param(
     [ValidateRange(0, 1200)][int]$TransportProbe = 0,
     # Engine test pattern: gpu-bars (always moving) or scripted (moving 10 s / still 10 s, per-phase summary);
     # desktop: no pattern, the virtual monitor's real desktop (M1-9; frames only while something on it moves; not gated).
-    [ValidateSet('gpu-bars', 'scripted', 'desktop', IgnoreCase = $false)][string]$Pattern = 'gpu-bars',
+    # gpu-noise: like gpu-bars, but it fills the bitrate, so rate control has something to act on (#184; not gated).
+    [ValidateSet('gpu-bars', 'gpu-noise', 'scripted', 'desktop', IgnoreCase = $false)][string]$Pattern = 'gpu-bars',
     # With -Pattern desktop: the harness moves a window of its own on the virtual monitor (10 s moving, 10 s still;
     # DeskMover.cs, #103), so nobody has to drag one. It never touches other windows, the mouse or the focus.
     [switch]$MoveWindow,
@@ -248,6 +251,40 @@ function Assert-NoTether($Tethers) {
     if ($all) { throw "Con -Transport wifi il Tethering USB deve essere spento (ora e' acceso: $($all -join ', ')), se no il tablet usa il cavo. Sul tablet apri Impostazioni, cerca `"Tethering USB`", spegnilo e rilancia." }
 }
 
+# The device a run uses, from the lines of "adb devices -l": the one of model $Model, never another, also when
+# it is the only one attached. ANDROID_SERIAL ($Serial) only tells apart two of that model. Throws the owner's
+# Italian message otherwise; it names models, never serial numbers.
+function Select-Device([string[]]$Lines, [string]$Model, [string]$Serial) {
+    $all = @(foreach ($l in @($Lines)) {
+            if ($l -cmatch '^([^\s*].*?)\s+([a-z]+)\s.*\btransport_id:(\d+)\s*$') {
+                $d = [pscustomobject]@{ Serial = $Matches[1]; State = $Matches[2]; Id = $Matches[3]; Model = '' }
+                if ($l -match '\smodel:(\S+)') { $d.Model = $Matches[1] }
+                $d
+            }
+        })
+    if (-not $all) { throw 'Nessun tablet collegato: collega il tablet con il cavo USB (debug USB attivo, GUIDA sezione 14) e rilancia.' }
+    $shown = @($all | ForEach-Object {
+            if ($_.State -eq 'unauthorized') { 'uno non autorizzato' } elseif ($_.State -ne 'device') { 'uno non pronto' } elseif ($_.Model) { $_.Model } else { 'uno senza modello' }
+        }) -join ', '
+    # adb writes every character of a model that is no letter or digit as "_", and no model before the PC is authorized.
+    $hits = @($all | Where-Object { $_.Model -eq ($Model -replace '[^A-Za-z0-9]', '_') })
+    if (-not $hits) { throw "Il tablet non c'e' tra i dispositivi collegati (collegati: $shown) e gli altri non li tocco. Collega il tablet, sbloccalo, premi Consenti se chiede il debug USB e rilancia. Se il tablet e' di un altro modello, aggiungi -Device e il suo modello." }
+    if ($Serial) {
+        $hits = @($hits | Where-Object { $_.Serial -ceq $Serial })
+        if (-not $hits) { throw "La variabile ANDROID_SERIAL indica un dispositivo che non e' il tablet o non e' collegato (collegati: $shown): togli la variabile (in questa finestra: Remove-Item Env:ANDROID_SERIAL) e rilancia." }
+    }
+    if ($hits.Count -gt 1) { throw "Ci sono almeno due dispositivi del modello del tablet (o il tablet due volte, con il cavo e senza fili; collegati: $shown): lasciane collegato uno solo di quel modello e rilancia." }
+    if ($hits[0].State -ne 'device') { throw 'Il tablet e'' collegato ma non risponde: stacca e riattacca il suo cavo, sbloccalo, premi Consenti se chiede il debug USB e rilancia.' }
+    $hits[0]
+}
+
+# Every adb call but the list of devices goes through here: always to the chosen device, and with its
+# serial number, which adb writes in its errors, taken out of the output (it reaches files and the summary).
+function Invoke-Adb {
+    $ErrorActionPreference = 'Continue'
+    & $adb -s $serial @args 2>&1 | ForEach-Object { "$_".Replace($serial, '(device)') }
+}
+
 # The tablet's Wi-Fi band from "adb shell cmd wifi status": the first "Frequency: <n>MHz" (the
 # primary link). Only the number is kept: the same output holds the network name and addresses,
 # which never leave this function (bench/baseline.json is public, ADR-0018).
@@ -316,10 +353,12 @@ function Get-Nics {
 
 function Invoke-SelfTest {
     $script:n = 0
+    $script:said = @()   # every refusal so far
     function Ok($What, $Cond) { if (-not $Cond) { throw "SelfTest FAILED: $What" }; Write-Host "ok   $What"; $script:n++ }
     function Throws($What, [scriptblock]$Do, $Like) {
         $msg = ''
         try { & $Do | Out-Null } catch { $msg = "$_" }
+        $script:said += $msg
         Ok "$What ($msg)" ($msg -and $msg -like $Like)
     }
     $toml = [IO.File]::ReadAllText((Join-Path $Repo 'rust-toolchain.toml'))
@@ -385,6 +424,38 @@ function Invoke-SelfTest {
     Ok 'a Wi-Fi run goes on with tethering off' ($null -eq (Assert-NoTether (Select-Tether @($wifi, $apipa, $down))))
     Throws 'a Wi-Fi run stops with tethering on' { Assert-NoTether (Select-Tether @($wifi, $rndis)) } '*spento*192.168.42.10*'
     Throws 'a Public tethering network stops with -Bind too' { Resolve-UsbBind '10.0.0.5:47800' (Select-Tether @($ncmPublic)) @() $exe } "*-InterfaceAlias 'Ethernet 22'*"
+
+    # Which device a run uses, when others are attached too (#25). The lines are those of "adb devices -l".
+    $tab = 'SERIALTAB              device product:gts8uxx model:SM_X906B device:gts8u transport_id:3'
+    $phone = 'SERIALPHONE            device usb:1-2 product:shiba model:Pixel_8 device:shiba transport_id:4'
+    $tabWifi = 'adb-SERIALTAB-a1 (2)._adb-tls-connect._tcp device product:gts8uxx model:SM_X906B device:gts8u transport_id:5'
+    $locked = 'SERIALTAB              unauthorized usb:1-1 transport_id:6'
+    $offline = 'SERIALTAB              offline usb:1-1 product:gts8uxx model:SM_X906B device:gts8u transport_id:7'
+    $head = @('* daemon not running; starting now at tcp:5037', '* daemon started successfully', 'List of devices attached')
+    # No model given: this script's own default for -Device.
+    function Pick($Lines, $Model = $Device, $Serial) { (Select-Device ($head + $Lines + '') $Model $Serial).Serial }
+    Ok 'only the tablet attached: the tablet' ((Pick @($tab)) -eq 'SERIALTAB' -and (Select-Device @($tab) $Device).Id -eq '3')
+    Ok 'tablet and phone attached, no parameter: the tablet, in any order' ((Pick @($tab, $phone)) -eq 'SERIALTAB' -and (Pick @($phone, $tab)) -eq 'SERIALTAB')
+    Ok '-Device picks another model, with - or _ and in any case' ((Pick @($tab, $phone) 'PIXEL-8') -eq 'SERIALPHONE' -and (Pick @($phone, $tab) 'sm_x906b') -eq 'SERIALTAB')
+    Ok 'an unauthorized phone does not stop the tablet' ((Pick @('SERIALPHONE unauthorized transport_id:8', $tab)) -eq 'SERIALTAB')
+    Ok 'ANDROID_SERIAL tells apart two of the model' ((Pick @($tab, $tabWifi, $phone) -Serial 'SERIALTAB') -eq 'SERIALTAB' -and (Pick @($tab, $tabWifi) -Serial 'adb-SERIALTAB-a1 (2)._adb-tls-connect._tcp') -like 'adb-*')
+    Throws 'only the phone attached: refused' { Pick @($phone) } '*Il tablet non c''e''*collegati: Pixel_8*'
+    Throws 'only the phone attached and named by ANDROID_SERIAL: refused' { Pick @($phone) -Serial 'SERIALPHONE' } '*Il tablet non c''e''*collegati: Pixel_8*'
+    Throws 'ANDROID_SERIAL naming the phone next to the tablet: refused' { Pick @($tab, $phone) -Serial 'SERIALPHONE' } '*ANDROID_SERIAL*collegati: SM_X906B, Pixel_8*'
+    Throws 'ANDROID_SERIAL of an absent device: refused' { Pick @($tab) -Serial 'SERIALOTHER' } '*ANDROID_SERIAL*collegati: SM_X906B*'
+    Throws 'no device' { Pick @() } '*Nessun tablet collegato*'
+    Throws 'the tablet not authorized (adb gives no model yet), alone' { Pick @($locked) } '*uno non autorizzato*Consenti*'
+    Throws 'the tablet not authorized and a phone ready: the phone is not taken' { Pick @($phone, $locked) } '*Pixel_8, uno non autorizzato*Consenti*'
+    Throws 'the tablet offline and a phone ready: the phone is not taken' { Pick @($phone, $offline) } '*non risponde*'
+    Throws 'part of a model name is no match' { Pick @($tab) 'SM-X906' } '*Il tablet non c''e''*collegati: SM_X906B*'
+    Throws 'two devices of the model' { Pick @($tab, $phone, $tabWifi) } '*almeno due*'
+    Ok 'no refusal holds a serial number' ($script:said.Count -gt 10 -and -not ($script:said -match 'SERIAL(TAB|PHONE|OTHER)'))
+    # A stand-in for adb that answers with its arguments, as adb's own errors do.
+    $adb = { "error: device '$($args[1])' not found, after $($args[0]) $($args[2..9])"; Write-Error "device '$($args[1])' offline" }
+    $serial = 'SERIALTAB'
+    $said = @(Invoke-Quiet { Invoke-Adb shell getprop x })
+    Ok "every adb call names the device and hides its serial number ($said)" ($said.Count -eq 2 -and $said[0] -eq "error: device '(device)' not found, after -s shell getprop x" -and -not ($said -match $serial))
+    Ok 'no adb call escapes the chosen device: only the list goes without -s' (-not [regex]::IsMatch([IO.File]::ReadAllText($PSCommandPath), '&\s*\$adb\s+(?!-s \$serial |devices -l)'))
 
     $status = @('Wifi is enabled', '==== Primary ClientModeManager instance ====', 'Wifi is connected to "x"',
         'WifiInfo: SSID: "x", BSSID: 00:00:00:00:00:00, Wi-Fi standard: 11ax, Link speed: 1200Mbps, Frequency: 5180MHz, Net ID: 0')
@@ -536,16 +607,8 @@ $adb = (Get-Command adb -ErrorAction SilentlyContinue).Source
 if (-not $adb -and $env:ANDROID_HOME) { $adb = Join-Path $env:ANDROID_HOME 'platform-tools\adb.exe' }
 if (-not $adb -or -not (Test-Path $adb)) { Stop-Run 3 'adb non trovato. Serve Android Studio (platform-tools): vedi GUIDA sezione 14.' }
 
-# "<serial><TAB><state>" lines only; skips the header and "* daemon started" notes.
-$devLines = @(Invoke-Quiet { & $adb devices } | Where-Object { $_ -match '^[^\s*]+\t\S+' })
-$ready = @($devLines | Where-Object { $_ -match '\tdevice$' })
-if ($devLines | Where-Object { $_ -match 'unauthorized' }) {
-    Stop-Run 3 'Il tablet non ha ancora autorizzato questo PC: sbloccalo e premi Consenti sulla richiesta di debug USB, poi rilancia.'
-}
-if ($ready.Count -eq 0) { Stop-Run 3 'Nessun tablet collegato: collega il tablet con il cavo USB (debug USB attivo, GUIDA sezione 14) e rilancia.' }
-if ($ready.Count -gt 1) { Stop-Run 3 'Ci sono piu'' dispositivi Android collegati: lascia collegato solo il tablet e rilancia.' }
-$serial = ($ready[0] -split '\s+')[0]   # used for adb -s only; never printed or posted
-function Invoke-Adb { & $adb -s $serial @args }
+try { $chosen = Select-Device @(Invoke-Quiet { & $adb devices -l }) $Device $env:ANDROID_SERIAL } catch { Stop-Run 3 $_.Exception.Message }
+$serial = $chosen.Serial   # used for adb -s only; never printed or posted
 
 if (-not $NoPost) {
     Invoke-Quiet { & gh auth status } | Out-Null
@@ -602,7 +665,8 @@ foreach ($f in @($EngineExe, $HilExe, $HostBench, $TabletBench, $Apk)) {
 Say "Installo l'app sul tablet."
 $out = Invoke-Quiet { Invoke-Adb install -r $Apk } | Out-String
 if ($out -match 'INSTALL_FAILED_UPDATE_INCOMPATIBLE') {
-    Stop-Run 3 'Sul tablet c''e'' una Vetro firmata in un altro modo. Una volta sola: "adb uninstall dev.vetro.app" (cancella gli abbinamenti salvati nel tablet), poi rilancia.'
+    # -t: adb's number for this attachment, so the command cannot reach another device.
+    Stop-Run 3 "Sul tablet c'e' una Vetro firmata in un altro modo. Una volta sola, senza staccare il cavo: `"adb -t $($chosen.Id) uninstall dev.vetro.app`" (cancella gli abbinamenti salvati nel tablet), poi rilancia."
 }
 if ($out -notmatch 'Success') { Stop-Run 3 "Installazione dell'app non riuscita. Sblocca il tablet e accetta eventuali richieste, poi rilancia." }
 Invoke-Quiet { Invoke-Adb push $TabletBench $DeviceBench } | Out-Null; Assert-Native 'La copia del banco di prova sul tablet'

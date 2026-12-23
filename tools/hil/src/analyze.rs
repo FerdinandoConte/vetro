@@ -188,6 +188,68 @@ pub struct Rate {
     pub received_max_kbps: Option<u32>,
     pub mean_loss_permille: Option<f64>,
     pub frames_lost: u64,
+    /// Every cut, in order; `cuts` is their number.
+    pub cut_list: Vec<Cut>,
+    /// Encoder bitrate averaged over time, and its lowest value.
+    pub mean_kbps: f64,
+    pub lowest_kbps: u32,
+    /// Time at less than half of the cap, and the time all of this covers.
+    pub under_half_s: f64,
+    pub seconds: f64,
+    /// Encoded video sent, averaged over time.
+    pub sent_kbps: f64,
+    /// Client reports, and those rate control could act on (not [`app_limited`]).
+    pub reports: usize,
+    pub busy_reports: usize,
+}
+
+/// A fall of the encoder's bitrate, at the first frame that has it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Cut {
+    pub session: u32,
+    /// From the session's first frame.
+    pub at_s: f64,
+    pub from_kbps: u32,
+    pub to_kbps: u32,
+}
+
+/// Rate control holds on a report whose interval sent less than half the bitrate, whatever the
+/// link does (`vetro_encode::rate`; a test checks the copy).
+pub fn app_limited(sent_kbps: u64, bitrate_kbps: u32) -> bool {
+    sent_kbps.saturating_mul(2) < u64::from(bitrate_kbps)
+}
+
+/// Reports closer together than this share one measurement of the sent rate (the engine's
+/// `Sent`: half a report interval).
+const SENT_WINDOW_US: u64 = 50_000;
+
+/// Reports of one session, and those that were not app-limited: the engine's rule replayed from
+/// its own frame records (bytes sent since the last report, against the last frame's bitrate).
+/// For up to about 200 ms after a change the engine already compares with the new bitrate.
+fn busy_reports(t: &Telemetry, session: u32, frames: &[&HostFrame]) -> (usize, usize) {
+    let mut at: Vec<u64> = t
+        .link
+        .iter()
+        .filter(|l| l.session == session)
+        .map(|l| l.host_us)
+        .collect();
+    at.sort_unstable();
+    let (mut since, mut bytes, mut kbps, mut next, mut busy) =
+        (frames[0].capture_us, 0u64, 0u64, 0, 0);
+    for &now in &at {
+        while next < frames.len() && frames[next].send_us <= now {
+            bytes += u64::from(frames[next].encoded_bytes);
+            next += 1;
+        }
+        let dt = now.saturating_sub(since);
+        if dt >= SENT_WINDOW_US {
+            kbps = bytes * 8_000 / dt;
+            (bytes, since) = (0, now);
+        }
+        let bitrate = frames[next.saturating_sub(1)].bitrate_kbps;
+        busy += usize::from(!app_limited(kbps, bitrate));
+    }
+    (at.len(), busy)
 }
 
 /// A frame is slow above this transport time.
@@ -654,15 +716,47 @@ fn rate(t: &Telemetry, sessions: &BTreeMap<u32, Vec<&HostFrame>>) -> Option<Rate
         .iter()
         .map(|h| f64::from(h.bitrate_kbps))
         .collect();
-    let cuts = all
-        .windows(2)
-        .filter(|w| w[0].session == w[1].session && w[1].bitrate_kbps < w[0].bitrate_kbps)
-        .count();
+    let mut cut_list = Vec::new();
+    let (mut seconds, mut under_half_s, mut kbit, mut sent_kbit) = (0.0, 0.0, 0.0, 0.0);
+    let (mut reports, mut busy) = (0, 0);
+    for (session, frames) in sessions {
+        for w in frames.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            // A frame's bitrate holds until the next frame.
+            let s = (b.capture_us - a.capture_us) as f64 / 1e6;
+            seconds += s;
+            kbit += f64::from(a.bitrate_kbps) * s;
+            sent_kbit += f64::from(a.encoded_bytes) * 8.0 / 1000.0;
+            if u64::from(a.bitrate_kbps) * 2 < u64::from(cap_kbps) {
+                under_half_s += s;
+            }
+            if b.bitrate_kbps < a.bitrate_kbps {
+                cut_list.push(Cut {
+                    session: *session,
+                    at_s: (b.capture_us - frames[0].capture_us) as f64 / 1e6,
+                    from_kbps: a.bitrate_kbps,
+                    to_kbps: b.bitrate_kbps,
+                });
+            }
+        }
+        let (n, b) = busy_reports(t, *session, frames);
+        reports += n;
+        busy += b;
+    }
+    let per_second = |x: f64| if seconds > 0.0 { x / seconds } else { 0.0 };
     let n = t.link.len();
     Some(Rate {
         cap_kbps,
         settled_kbps: median(&mut late)?,
-        cuts,
+        cuts: cut_list.len(),
+        cut_list,
+        mean_kbps: per_second(kbit),
+        lowest_kbps: all.iter().map(|h| h.bitrate_kbps).min()?,
+        under_half_s,
+        seconds,
+        sent_kbps: per_second(sent_kbit),
+        reports,
+        busy_reports: busy,
         received_max_kbps: t.link.iter().map(|l| l.received_kbps).max(),
         mean_loss_permille: (n > 0).then(|| {
             t.link
@@ -1541,6 +1635,75 @@ pub(crate) mod tests {
         }
     }
 
+    /// A stream that fills its 50 Mbit/s, is cut twice, recovers in part, and then has little to
+    /// send: which reports rate control could act on, each cut, and the bitrate over time.
+    #[test]
+    fn a_run_with_cuts_shows_its_bitrate_over_time() {
+        let mut t = run();
+        let first = t.host[0].capture_us;
+        // 100 frames a second: 62,500 B a frame is 50 Mbit/s.
+        for (i, h) in t.host.iter_mut().enumerate() {
+            (h.bitrate_kbps, h.encoded_bytes) = match i {
+                0..400 => (50_000, 62_500),
+                400..500 => (25_000, 31_250), // 4 s: exactly half is not under half
+                500..600 => (20_000, 25_000), // 5 s
+                600..800 => (40_000, 50_000),
+                _ => (40_000, 20_000), // 16 Mbit/s of 40: app-limited
+            };
+        }
+        // Reports every 100 ms, each just after a frame was sent, and a late one 1 ms after another.
+        t.link = (1..100)
+            .map(|i| link(first + i * 100_000 + 5_000))
+            .collect();
+        t.link.push(link(first + 1_006_000));
+        let r = analyze(&t, 0).rate.unwrap();
+        let cut = |at_s, from_kbps, to_kbps| Cut {
+            session: 0,
+            at_s,
+            from_kbps,
+            to_kbps,
+        };
+        assert_eq!(
+            r.cut_list,
+            [cut(4.0, 50_000, 25_000), cut(5.0, 25_000, 20_000)]
+        );
+        assert_eq!((r.cuts, r.lowest_kbps), (2, 20_000));
+        assert!((r.seconds - 9.99).abs() < 1e-9);
+        assert!((r.under_half_s - 1.0).abs() < 1e-9, "{r:?}");
+        // 4 s at 50, 1 at 25, 1 at 20, 3.99 at 40 Mbit/s.
+        assert!((r.mean_kbps - 404_600.0 / 9.99).abs() < 1e-6, "{r:?}");
+        // The same, but 1.99 s at 16 Mbit/s.
+        assert!((r.sent_kbps - 356_840.0 / 9.99).abs() < 1e-6, "{r:?}");
+        // The reports at 8.105 s and later saw only small frames. The late one shares the rate of
+        // the one before it instead of reading 0.
+        assert_eq!((r.reports, r.busy_reports), (100, 81));
+
+        // Bars: 14 of 50 Mbit/s. Rate control acts on none of the reports.
+        for h in &mut t.host {
+            (h.bitrate_kbps, h.encoded_bytes) = (50_000, 17_500);
+        }
+        let r = analyze(&t, 0).rate.unwrap();
+        assert_eq!((r.reports, r.busy_reports, r.cuts), (100, 0, 0));
+        // A second session: its cut has its own zero, and the step between sessions is no cut.
+        let mut second: Vec<_> = (0..200)
+            .map(|i| host(1, i, first + 60_000_000 + u64::from(i) * 10_000))
+            .collect();
+        for h in &mut second {
+            h.bitrate_kbps = 40_000;
+        }
+        second[150].bitrate_kbps = 30_000;
+        t.host.extend(second);
+        let r = analyze(&t, 0).rate.unwrap();
+        assert_eq!(
+            r.cut_list,
+            [Cut {
+                session: 1,
+                ..cut(1.5, 40_000, 30_000)
+            }]
+        );
+        assert!((r.seconds - 9.99 - 1.99).abs() < 1e-9, "no time between");
+    }
+
     #[test]
     fn idrs_and_cuts_during_feedback_silence_are_counted() {
         let mut t = run();
@@ -2120,11 +2283,13 @@ pub(crate) mod tests {
             ..cx(&s, None, None)
         };
         assert_eq!(gate(&a, &noisy).verdict, Verdict::Noisy);
-        let scripted = Context {
-            pattern: "scripted",
-            ..cx(&s, None, None)
-        };
-        assert_eq!(gate(&a, &scripted).verdict, Verdict::OtherPattern);
+        for pattern in ["scripted", "gpu-noise"] {
+            let other = Context {
+                pattern,
+                ..cx(&s, None, None)
+            };
+            assert_eq!(gate(&a, &other).verdict, Verdict::OtherPattern);
+        }
     }
 
     #[test]
@@ -2200,10 +2365,11 @@ pub(crate) mod tests {
         let clean = info("abc1234");
         let other = info("def5678");
         let dirty = info("abc1234-dirty");
-        let scripted = RunInfo {
-            pattern: "scripted".into(),
+        let pattern = |p: &str| RunInfo {
+            pattern: p.into(),
             ..info("abc1234")
         };
+        let (scripted, noise) = (pattern("scripted"), pattern("gpu-noise"));
         let mut keyed = info("abc1234");
         keyed.setup.keys.insert("wifi_band".into(), "5 GHz".into());
         let run = |info, analysis, guards| BaselineRun {
@@ -2225,6 +2391,7 @@ pub(crate) mod tests {
         );
         assert!(refused(run(&dirty, &ok, &good)).contains("uncommitted changes"));
         assert!(refused(run(&scripted, &ok, &good)).contains("pattern scripted"));
+        assert!(refused(run(&noise, &ok, &good)).contains("pattern gpu-noise"));
         assert!(refused(run(&keyed, &ok, &good)).contains("setup keys differ"));
         let four: Vec<_> = (0..4).map(|_| run(&clean, &ok, &good)).collect();
         assert_eq!(

@@ -23,18 +23,20 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\hil\run-hil.ps1 -Trans
 | Parameter | Meaning |
 |---|---|
 | `-Transport usb\|wifi` | Which link the tablet uses; picks the baseline and the §4 budgets. Required. |
+| `-Device <model>` | The tablet's model (default `SM-X906B`). No other model is ever used (see "Other Android devices"). |
 | `-Issue <n>` | Tracking issue to comment on (M1: 14). Required unless `-NoPost`. |
 | `-NoPost` | Write the summary locally only. |
 | `-Seconds <n>` | Measured time after the tablet connects (default 120, ADR-0018; the first 2 s are warm-up). |
 | `-TransportProbe <n>` | Also run the cross-device probe of ADR-0006 for about n seconds, 0 to 1200 (default 0: not run; see "Cross-device transport probe"). |
 | `-Pattern gpu-bars\|scripted\|desktop` | Engine test pattern (default `gpu-bars`, always moving). `scripted`: moving 10 s, then still 10 s (no frames, as a still desktop), repeated from the session's first frame; adds the per-phase section. Use it with `-Seconds 120` (six motion starts). `desktop` (M1-9): no pattern, the engine creates the virtual monitor and streams its real desktop, so frames come only while something on it moves (add `-MoveWindow`, or play a video or drag a window there); never gated. |
+| `-Pattern gpu-noise` | Like `gpu-bars`, but so detailed that the encoder needs the whole bitrate (see "A stream that fills the bitrate"). Never gated, never a baseline. |
 | `-MoveWindow` | With `-Pattern desktop` only: the harness moves a window of its own on the virtual monitor, moving 10 s, then still 10 s, and the summary splits the run by phase (see "Automatic motion"). |
 | `-WaitIdleMinutes <n>` | How long to wait for `bench_ok` before measuring anyway as NOISY (default 30). |
 | `-Bind <ip:port>` | Engine address. Wi-Fi: optional. USB: must be the tethering adapter's IPv4; left out, the driver finds it and uses port 47800. |
 | `-SkipBuild` | Use the binaries already in `target/`. |
 | `-UpdateBaseline` | Measure five `gpu-bars` runs on this clean commit (one Pair tap each; a run that does not qualify is repeated, at most 8 sessions) and write `bench/baseline.json` from them; merge by PR. The benches run before the first session only. |
 | `-Confirm` | Rerun the newest first failure (`bench/hil/raw/*/failing.json`) once, on the same commit. |
-| `-SelfTest` | Check the toolchain and USB tethering logic, then print what a run would pick on this PC. No tablet, no build; CI runs it. |
+| `-SelfTest` | Check the toolchain, USB tethering and device choice logic, then print what a run would pick on this PC. No tablet, no build; CI runs it. |
 
 Exit code: 0 done (gate passed or flaky, noisy, not gated, or baseline written), 10 performance
 gate failed and confirmed by the rerun, 11 rerun needed (a first failure: run again with
@@ -54,7 +56,7 @@ One time (the driver checks each and prints the missing command; it never instal
    GPU encoder), if `third_party\ffmpeg` is missing.
 3. `gh auth login`, if `gh` is not signed in (only for posting).
 4. If the tablet has an APK from CI, a local build is signed with a different debug key and the
-   install fails once: `adb uninstall dev.vetro.app` (this forgets the tablet's pairings).
+   install fails once: `adb -s model:SM_X906B uninstall dev.vetro.app` (this forgets the tablet's pairings).
 
 Every run (physical steps):
 1. Tablet on the USB cable, USB debugging allowed for this PC (GUIDA section 14), screen on and
@@ -70,6 +72,17 @@ Every run (physical steps):
    `-UpdateBaseline` the PC beeps again for each of the five runs: one tap each.
 4. After exit 11 with "Prima prova fallita", run the same command again with `-Confirm` (one more
    tap): only the same stage or cap failing again blocks the PR.
+
+**Other Android devices** may stay attached; the run never touches them. It uses only the device whose
+model is `-Device` (default `SM-X906B`, the test tablet): the whole name as `adb devices -l` shows it,
+with `-` or `_`, in any case. If that model is not attached, the run stops (exit 3), also when another
+device is the only one there. Two of the model stop it too (the tablet both on the cable and on wireless
+debugging counts twice), unless the environment variable `ANDROID_SERIAL` names one of them; an
+`ANDROID_SERIAL` that names any other device stops the run. The messages list the models, never the
+serial numbers. Every adb command names the device (`-s`); the
+APK build ends with its own Gradle process (`--no-daemon`) and stops no shared daemon. The driver never
+stops the adb server, but adb itself replaces a running server of another version: use one
+platform-tools for all the work on the PC.
 
 Close any running `vetro-engine` (or the tray's engine) first: the run starts its own on port
 47800 and the tray pipe.
@@ -125,7 +138,13 @@ the error is constant within a session and differs between sessions. The summary
 - **keyframes** (after the warm-up, so not the opening IDR): per minute, bitrate changes per minute (each one an IDR on QSV), keyframe size,
   transport of keyframes versus other frames;
 - **rate control**: cap, settled bitrate (median of the second half) against the cap and against
-  the highest rate the client reported receiving, cuts, loss;
+  the highest rate the client reported receiving, cuts, loss; the share of the client's reports
+  that were **not app-limited** (the engine sent over half of the bitrate since the report before;
+  on the others rate control holds, whatever the link does), video sent against the bitrate, the
+  bitrate over time (mean, lowest, time under half of the cap) and each cut with its time. The
+  share is replayed from the engine's own frame records with the engine's rule; for up to about
+  200 ms after a bitrate change the engine already compares with the new bitrate, the replay not yet.
+  These lines cover the whole run, the warm-up included;
 - **feedback silence** (every pattern): windows with no `link_feedback` line for over 500 ms
   (from 500 ms after a report to the next one, or to the session's last frame; none before the
   first report), their total time, and the keyframes and bitrate cuts captured inside them: the
@@ -231,6 +250,41 @@ Per stage: p50, p95 and p99 are each the median of the five runs, n the smallest
 the spread S (max − min) of the five p99s; a stage missing in any run is `null` and never gates.
 Per transport: the median frame rate and R_base (the largest per-session min RTT of the runs).
 Times are ms.
+
+## A stream that fills the bitrate (`-Pattern gpu-noise`, #184)
+
+`gpu-bars` needs about 14 of the 50 Mbit/s cap, so every report is app-limited and a run cannot show
+what rate control does with a video or a game. `gpu-noise` draws the same way, at the same size and
+rate: eight pictures uploaded once, one GPU copy per frame. The copy costs the same; encoding,
+sending and decoding cost more, because there is more to encode. Each picture is noise of 16 grey levels around mid-grey, fixed by
+the frame number, so every run shows the same pictures and no picture helps to predict the next. On
+the tablet it looks like flickering grey.
+
+**First, without a tablet** (PC idle; it needs the hardware encoder, which CI does not have):
+
+```powershell
+$env:FFMPEG_DIR = "$PWD\third_party\ffmpeg"; $env:VETRO_BENCH_HZ = 120
+cargo +stable-x86_64-pc-windows-msvc test --release -p vetro-engine --test encoded -- --ignored --nocapture bench_host_stages
+```
+
+| `gpu-noise` row, last column | Meaning |
+|---|---|
+| About 40 to 60 Mbit/s | The pattern fills the cap. Go on to the tablet. |
+| Under 25 | Still app-limited: it needs more grey levels (`noise_luma`). |
+| Well over 60 | The encoder cannot get down to the target: it needs fewer. |
+
+**Then two tablet runs,** `-Pattern gpu-noise` with the PC idle and with it busy, on the same commit.
+Read the rate control section:
+
+| Not app-limited | Cuts, time under half of the cap | Meaning for #184 |
+|---|---|---|
+| Most reports, both runs | Many more in the busy run, and `transport` about the same | The fall is real: a busy PC lowers the bitrate with no queue on the link. |
+| Most reports, both runs | About the same | It does not happen on a live stream; the numbers close #184. |
+| Most reports, both runs | More, and `transport` grew too | Not decided: the link may have been congested. Repeat. |
+| Few in the busy run | – | Not decided: too few frames were sent (at half the frame rate, frames sized for the full rate fill only half of the bitrate), so rate control held. |
+
+`transport` starts when the whole frame is queued for sending, so the PC's delay before that is not in it. Cuts in
+the idle run are the link's own: compare the two runs, never the busy one alone.
 
 ## Automatic motion (`-Pattern desktop -MoveWindow`, #103)
 

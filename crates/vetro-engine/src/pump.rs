@@ -280,6 +280,28 @@ mod tests {
         drop(pump);
     }
 
+    /// A client that repeats its request does not get a burst: what was asked before the next
+    /// frame is made is answered by that one keyframe (#174).
+    #[tokio::test]
+    async fn requests_before_the_next_frame_make_one_keyframe() {
+        let pump = Pump::start(Box::new(MovingBars::new(1_000_000, 8_000)), Clock::new()).unwrap();
+        pump.mailbox.take().await.unwrap();
+        // Frame 1 is made and waits in the slot, so no frame is made during the requests.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        for _ in 0..10 {
+            pump.request_keyframe();
+        }
+        let mut keys = Vec::new();
+        for _ in 0..6 {
+            let f = pump.mailbox.take().await.unwrap();
+            if f.meta.keyframe {
+                keys.push(f.info.frame_id);
+            }
+        }
+        assert_eq!(keys, [2]);
+        drop(pump);
+    }
+
     #[test]
     fn pool_is_bounded() {
         let mb = Mailbox::new();

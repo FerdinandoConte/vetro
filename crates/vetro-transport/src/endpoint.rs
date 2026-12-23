@@ -463,7 +463,7 @@ impl Connecting {
             token_used,
             control_tx,
             control_rx,
-            telemetry_tx,
+            telemetry_tx: Some(telemetry_tx),
             conn,
             bufs: Mutex::default(),
         })
@@ -500,7 +500,8 @@ pub struct HostSession {
     pub token_used: bool,
     pub control_tx: MsgSender<ControlMessage>,
     pub control_rx: MsgReceiver<ControlMessage>,
-    pub telemetry_tx: MsgSender<TelemetryMessage>,
+    /// `Some` until taken, for a task of its own.
+    pub telemetry_tx: Option<MsgSender<TelemetryMessage>>,
     conn: Connection,
     bufs: Mutex<SendBufs>,
 }
@@ -843,7 +844,7 @@ mod swapped {
                 token_used: false,
                 control_tx: self.control_tx,
                 control_rx: self.control_rx,
-                telemetry_tx: self.telemetry_tx,
+                telemetry_tx: Some(self.telemetry_tx),
                 conn: self.link.conn,
                 bufs: Mutex::default(),
             })

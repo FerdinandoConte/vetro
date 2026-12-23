@@ -477,6 +477,8 @@ fn cross_device(m: &mut String, p: &Probe) {
                 "NOT DECIDED: the limit is inside the interval; repeat with a longer probe",
             probe::Check::Stalls =>
                 "NOT DECIDED: the median pair is within the limit, but the pairs over it are against QUIC more often than chance explains (sign test, 5 %): QUIC may stall on its own",
+            probe::Check::Short =>
+                "NOT DECIDED: within the limit so far, but fewer than 20 pairs cannot show stalls of QUIC alone; repeat with -TransportProbe 120",
             probe::Check::Incomplete =>
                 "INCOMPLETE: the probe failed, could not send everything, had a pair without frames, or was too short (six pairs at least)",
         }

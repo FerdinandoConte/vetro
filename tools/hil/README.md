@@ -273,7 +273,7 @@ measures that on the real link: the PC sends the frames of the loopback bench (5
 same fragments and datagram size) and the tablet notes when each is complete.
 
 - **Blocks:** 2 s of one transport, then 2 s of the other, in the order A B B A. The first pair is a
-  warm-up and does not count. 60 s give 12 pairs, 120 s give 26.
+  warm-up and does not count. 60 s give 12 pairs, 91 s give 20, 120 s give 26.
 - **Result:** per transport p50, p95, p99 and loss over all frames; and QUIC − UDP twice, over all
   frames together and as the median of the pairs' differences with an interval that holds the true
   median with at least 95 % confidence (sign test: no assumption on the distribution, pairs taken as
@@ -284,13 +284,17 @@ same fragments and datagram size) and the tablet notes when each is complete.
 - **Stalls of QUIC alone** can sit in pairs that the median ignores. So the pairs in which QUIC is
   more than 1 ms worse are counted against those in which raw UDP is; when chance would give QUIC
   that many with a probability of at most 5 % (one-sided exact sign test: 5 to 0, 7 to 1), PASS
-  becomes NOT DECIDED. Up to 4 to 0 it stays PASS, because one Wi-Fi episode can do that: read the
-  two counts, which the summary always gives.
+  becomes NOT DECIDED. Up to 4 to 0 it stays PASS, because that can be chance (6 %; one 2.3 s Wi-Fi
+  episode alone spoils at most two pairs): read the two counts, which the summary always gives.
+- **Short runs never PASS:** below 20 pairs this test cannot fire (with five bad pairs the interval
+  is already over the limit), so four stalls in few pairs would go unseen. Such a run can be OVER
+  LIMIT; otherwise it is NOT DECIDED. Use 91 s or more, better 120.
 - **Lost frames** count in their pair as frames that never arrive, slower than any other. A block
   that loses more than 1 % of its frames therefore has an infinite p99 (`inf`), and its pair is one
   bad pair like any other: one Wi-Fi episode neither decides nor blocks the verdict, whatever it
   loses, while loss in many pairs does count. When both blocks of a pair lose that much, the pair
-  is taken as the worst case at both ends of the interval. The per-transport lines and "all frames
+  is taken as the worst case at both ends of the interval, and in the stall test it counts against
+  the transport that lost more. The per-transport lines and "all frames
   together" cover complete frames only, with the loss beside them.
 - **INCOMPLETE**, whatever the numbers: the probe failed, a frame could not be sent (QUIC died), a
   planned pair has a block without a single frame, or there are fewer than six pairs.

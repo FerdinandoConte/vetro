@@ -10,6 +10,9 @@ use serde::Deserialize;
 /// PASS is withheld when chance alone would give QUIC this large a share of the bad pairs with at
 /// most this probability (one-sided exact sign test).
 pub const STALL_LEVEL: f64 = 0.05;
+/// Fewer pairs never pass: up to 19 pairs, the interval is over the limit before the five bad pairs
+/// that [`STALL_LEVEL`] needs, so four stalls of QUIC would pass unseen.
+pub const MIN_PASS_PAIRS: usize = 20;
 /// Bounds on what a file may claim.
 const MAX_PAIRS: usize = 1000;
 const MAX_BLOCK: usize = 100_000;
@@ -56,6 +59,8 @@ pub enum Check {
     /// The interval is within the limit, but the pairs over it are QUIC's more often than chance
     /// explains ([`STALL_LEVEL`]).
     Stalls,
+    /// The interval is within the limit, but fewer than [`MIN_PASS_PAIRS`] pairs cannot show stalls.
+    Short,
     /// No usable output, too few pairs for an interval, a pair without frames, or a send error.
     Incomplete,
 }
@@ -94,7 +99,8 @@ pub struct Probe {
     pub compared: usize,
     /// p50, p95 and p99.
     pub difference: [Option<Difference>; 3],
-    /// Pairs in which QUIC's p99 is more than the limit above UDP's, and the other way round.
+    /// Pairs in which QUIC's p99 is more than the limit above UDP's, and the other way round. When
+    /// both blocks lost the frames that decide it, the pair counts against the one that lost more.
     pub pairs_over: usize,
     pub pairs_under: usize,
     pub check: Check,
@@ -182,9 +188,18 @@ fn compare(pairs: &[[Vec<f64>; 2]], frames_per_block: usize) -> Probe {
         .collect();
     let difference =
         [0, 1, 2].map(|i| difference(&deltas.iter().map(|d| d[i]).collect::<Vec<_>>()));
-    let count = |bad: fn(f64) -> bool| deltas.iter().filter(|d| d[2].is_some_and(bad)).count();
-    let pairs_over = count(|d| d > QUIC_BUDGET_MS);
-    let pairs_under = count(|d| d < -QUIC_BUDGET_MS);
+    let p99: Vec<f64> = pairs
+        .iter()
+        .zip(&deltas)
+        .map(|([q, u], d)| match d[2] {
+            Some(d) => d,
+            None if q.len() < u.len() => f64::INFINITY,
+            None if q.len() > u.len() => f64::NEG_INFINITY,
+            None => 0.0,
+        })
+        .collect();
+    let pairs_over = p99.iter().filter(|d| **d > QUIC_BUDGET_MS).count();
+    let pairs_under = p99.iter().filter(|d| **d < -QUIC_BUDGET_MS).count();
     let compared = pairs
         .iter()
         .filter(|p| p.iter().all(|b| !b.is_empty()))
@@ -196,6 +211,7 @@ fn compare(pairs: &[[Vec<f64>; 2]], frames_per_block: usize) -> Probe {
         Some(d) if d.low > QUIC_BUDGET_MS => Check::Over,
         Some(d) if d.high > QUIC_BUDGET_MS => Check::Unclear,
         Some(_) if at_least(pairs_over, pairs_over + pairs_under) <= STALL_LEVEL => Check::Stalls,
+        Some(_) if pairs.len() < MIN_PASS_PAIRS => Check::Short,
         Some(_) => Check::Pass,
     };
     Probe {
@@ -286,7 +302,13 @@ mod tests {
 
     #[test]
     fn pass_when_the_whole_interval_is_within_the_limit() {
-        let p = compare(&pairs(&[0.25, 0.5, 0.5, 0.75, 0.75, 1.0]), 100);
+        let d = [
+            [0.25; 5],
+            [0.25, 0.5, 0.5, 0.5, 0.5],
+            [0.75, 0.75, 0.75, 0.75, 1.0],
+            [1.0; 5],
+        ];
+        let p = compare(&pairs(&d.concat()), 100);
         assert_eq!(
             p.difference[2],
             Some(Difference {
@@ -316,13 +338,13 @@ mod tests {
 
     #[test]
     fn a_wifi_episode_does_not_decide() {
-        // 15 pairs at +0.5 ms; an episode adds 60 ms to the QUIC blocks of three of them.
-        let mut v = pairs(&[0.5; 15]);
-        for p in &mut v[4..7] {
+        // 26 pairs at +0.5 ms; an episode adds 60 ms to the QUIC blocks of two of them.
+        let mut v = pairs(&[0.5; 26]);
+        for p in &mut v[4..6] {
             p[0].iter_mut().for_each(|ms| *ms += 60.0);
         }
         let p = compare(&v, 100);
-        assert_eq!((p.check, p.pairs_over), (Check::Pass, 3));
+        assert_eq!((p.check, p.pairs_over), (Check::Pass, 2));
         // All frames together say something else, and the summary shows both.
         let all = p.quic.time.unwrap().p99 - p.udp.time.unwrap().p99;
         assert!(all > 50.0, "{all}");
@@ -354,21 +376,21 @@ mod tests {
             }
             compare(&v, 100).check
         };
-        assert_ne!(with(50, 2), Check::Pass);
+        assert_eq!(with(50, 2), Check::Stalls);
         assert_eq!(with(2, 50), Check::Pass);
         assert_eq!(with(20, 20), Check::Pass);
     }
 
     #[test]
     fn a_run_too_short_to_show_stalls_never_passes() {
-        assert_ne!(compare(&pairs(&[0.5; 19]), 100).check, Check::Pass);
+        assert_eq!(compare(&pairs(&[0.5; 19]), 100).check, Check::Short);
         assert_eq!(compare(&pairs(&[0.5; 20]), 100).check, Check::Pass);
         assert_eq!(compare(&pairs(&[2.0; 6]), 100).check, Check::Over);
     }
 
     #[test]
     fn a_connection_that_dies_never_passes() {
-        let text = output(10);
+        let text = output(21);
         // Both receivers stop with the QUIC connection, so nothing arrives from some pair on.
         let until = |pairs: usize, text: &str| -> String {
             text.lines()
@@ -380,8 +402,8 @@ mod tests {
                 .collect()
         };
         assert_eq!(read(&text).check, Check::Pass);
-        assert_eq!(read(&until(8, &text)).check, Check::Incomplete);
-        assert_eq!(read(&until(9, &text)).check, Check::Incomplete);
+        assert_eq!(read(&until(18, &text)).check, Check::Incomplete);
+        assert_eq!(read(&until(20, &text)).check, Check::Incomplete);
         // Every pair has frames, but some could not be sent.
         let errors = text.replace("\"send_errors\":0", "\"send_errors\":3");
         assert_eq!(read(&errors).check, Check::Incomplete);
@@ -477,10 +499,10 @@ mod tests {
 
     #[test]
     fn the_output_gives_times_on_one_clock_without_the_warm_up_pair() {
-        let text = output(10);
+        let text = output(21);
         let p = read(&text);
-        assert_eq!((p.pairs, p.compared, p.check), (9, 9, Check::Pass));
-        assert_eq!((p.quic.sent, p.quic.received), (900, 900));
+        assert_eq!((p.pairs, p.compared, p.check), (20, 20, Check::Pass));
+        assert_eq!((p.quic.sent, p.quic.received), (2000, 2000));
         let near = |x: f64, y: f64| assert!((x - y).abs() < 0.01, "{x} {y}");
         near(p.quic.time.unwrap().p50, 3.5);
         near(p.udp.time.unwrap().p99, 3.0);

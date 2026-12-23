@@ -1070,7 +1070,8 @@ fn open_source(
             true,
         )),
         #[cfg(windows)]
-        TestPattern::GpuBars => gpu_bars(
+        TestPattern::GpuBars | TestPattern::GpuNoise => gpu_bars(
+            pattern,
             candidates,
             adapter,
             width,
@@ -1080,6 +1081,7 @@ fn open_source(
         ),
         #[cfg(windows)]
         TestPattern::Scripted => gpu_bars(
+            pattern,
             candidates,
             adapter,
             width,
@@ -1104,9 +1106,14 @@ fn open_source(
             )
         }
         #[cfg(not(windows))]
-        TestPattern::GpuBars | TestPattern::Scripted | TestPattern::Desktop => {
+        TestPattern::GpuBars
+        | TestPattern::GpuNoise
+        | TestPattern::Scripted
+        | TestPattern::Desktop => {
             let _ = (adapter, width, height);
-            Err(Error::Protocol("gpu-bars and desktop capture need Windows"))
+            Err(Error::Protocol(
+                "GPU patterns and desktop capture need Windows",
+            ))
         }
     }
 }
@@ -1170,9 +1177,10 @@ fn desktop(
     Ok((Box::new(source::Desktop::new(capture, enc)), profile, live))
 }
 
-/// GPU bars into the render adapter's hardware encoder: the first candidate that opens.
+/// GPU bars (or noise) into the render adapter's hardware encoder: the first candidate that opens.
 #[cfg(windows)]
 fn gpu_bars(
+    pattern: TestPattern,
     candidates: &[Profile],
     adapter: Option<u64>,
     width: u32,
@@ -1184,7 +1192,11 @@ fn gpu_bars(
     use vetro_encode::ffmpeg::Surface;
 
     let device = Device::open(adapter).map_err(host_error)?;
-    let bars = Bars::new(&device, width, height).map_err(host_error)?;
+    let bars = match pattern {
+        TestPattern::GpuNoise => Bars::noise(&device, width, height),
+        _ => Bars::new(&device, width, height),
+    }
+    .map_err(host_error)?;
     let mode = (width, height, refresh_mhz, bitrate_kbps);
     let (enc, profile) = open_encoder(&device, candidates, mode)?;
     let paint: source::Painter<Surface> =

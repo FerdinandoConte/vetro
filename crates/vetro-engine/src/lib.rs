@@ -41,7 +41,7 @@ use overlay::{Changes, Overlay};
 use pump::{EncodedFrame, Pump};
 use source::{Clock, MovingBars, VideoSource};
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -51,7 +51,7 @@ use telemetry::{FrameRecord, Record, Telemetry};
 use tokio::sync::{mpsc, watch};
 use vetro_display::{Error as DisplayError, Mode, Monitor, VirtualDisplay};
 use vetro_encode::backend;
-use vetro_encode::rate::RateController;
+use vetro_encode::rate::{CEILING_US, RateController};
 use vetro_ipc::{Device, PairingStarted, Settings, Status};
 use vetro_protocol::datagram::CursorPosition;
 use vetro_protocol::messages::{
@@ -103,6 +103,10 @@ fn mmcss() -> Option<()> {
 struct Stream {
     pump: Pump,
     rate: RateController,
+    /// The peer's address if it is on the USB tethering cable ([`discovery::over_tether`]).
+    usb_peer: Option<IpAddr>,
+    /// A report showed loss: until this host time the cable gets parity too.
+    lossy_until_us: Option<u64>,
     sent: Sent,
     /// The virtual monitor's name, for input mapping.
     monitor: Option<String>,
@@ -176,6 +180,23 @@ impl Stream {
         let sent_kbps = self.sent.kbps(now_us);
         if let Some(kbps) = self.rate.on_feedback(fb, now_us, sent_kbps).bitrate_kbps {
             self.pump.set_bitrate(kbps);
+        }
+        if fb.loss_permille > 0 {
+            self.lossy_until_us = Some(now_us.saturating_add(CEILING_US));
+        } else if self.lossy_until_us.is_some_and(|until| now_us >= until) {
+            self.lossy_until_us = None;
+        }
+    }
+
+    /// FEC share of the next frame, sent to `peer`: none on the cable while the client reports no
+    /// loss, else rate control's. After a report with loss the cable goes back to none once
+    /// [`CEILING_US`] passed without another: until then every lost datagram would cost a
+    /// keyframe. A session QUIC migrates off the cable has another address, so it gets parity.
+    fn fec_percent(&self, peer: IpAddr) -> u8 {
+        if self.usb_peer == Some(peer) && self.lossy_until_us.is_none() {
+            0
+        } else {
+            self.rate.fec_percent()
         }
     }
 }
@@ -765,6 +786,16 @@ impl Engine {
         };
         send_control(s, &ControlMessage::Configure(configure)).await?;
         let overlay = source.overlay();
+        let peer = s.peer_ip();
+        // Lists the adapters: off the async workers. A failure means Wi-Fi's behaviour.
+        let usb = tokio::task::spawn_blocking(move || {
+            discovery::over_tether(peer, &discovery::interfaces())
+        })
+        .await
+        .unwrap_or(false);
+        if usb {
+            log(format_args!("the session is on USB tethering: no FEC"));
+        }
         #[cfg(windows)]
         let wlan = wlan_streaming(
             std::env::var_os("VETRO_WLAN_STREAMING").as_deref(),
@@ -773,6 +804,8 @@ impl Engine {
         Ok(Stream {
             pump: Pump::start(source, self.clock)?,
             rate: RateController::new(kbps, live_retarget),
+            usb_peer: usb.then_some(peer),
+            lossy_until_us: None,
             sent: Sent::new(self.clock.now_us()),
             monitor: monitor_name,
             overlay,
@@ -793,7 +826,7 @@ impl Engine {
         stream: &mut Stream,
         frame: EncodedFrame,
     ) -> Result<(), Error> {
-        let (pump, fec_percent) = (&stream.pump, stream.rate.fec_percent());
+        let (pump, fec_percent) = (&stream.pump, stream.fec_percent(s.peer_ip()));
         let res = s.send_frame(fragmenter, frame.info, &frame.data, fec_percent);
         let send_us = self.clock.now_us();
         let out = match res {
@@ -1367,6 +1400,8 @@ mod tests {
         Stream {
             pump: Pump::start(Box::new(MovingBars::new(60_000, CAP)), clock).unwrap(),
             rate: RateController::new(CAP, true),
+            usb_peer: None,
+            lossy_until_us: None,
             sent: Sent::new(clock.now_us()),
             monitor: None,
             overlay: None,
@@ -1452,6 +1487,127 @@ mod tests {
                 visible: true
             })
         );
+    }
+
+    /// #114, over a real connection: no parity on the cable, rate control's share on Wi-Fi and
+    /// after a migration off the cable. A datagram lost without parity costs its frame, and the
+    /// client's keyframe request brings a keyframe.
+    #[tokio::test]
+    async fn usb_frames_have_no_parity_and_a_lost_datagram_is_recovered_by_a_keyframe() {
+        use vetro_protocol::datagram::{Datagram, FrameFlags, decode_datagram};
+        use vetro_protocol::messages::KeyframeRequest;
+        use vetro_protocol::{PushOutcome, Reassembler, ReassemblerConfig};
+
+        let cfg = Config {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            ..Config::default()
+        };
+        let engine = Engine::bind(&cfg, &Identity::generate().unwrap()).unwrap();
+        let ((_host, _client, mut h), c, _rx) = telemetry_pair().await;
+        let peer = h.peer_ip();
+        assert!(peer.is_loopback());
+        let mut stream = Some(moving_bars_stream(engine.clock));
+        let mut fragmenter = Fragmenter::new();
+        let mut reassembler = Reassembler::new(ReassemblerConfig {
+            frame_timeout_us: 10_000_000,
+            ..ReassemblerConfig::for_refresh(60_000)
+        });
+        // Sends the next frame and returns its header, whether it completed on the client, and
+        // whether it is a keyframe; `lose` drops its first datagram on the way.
+        let mut one = async |stream: &mut Option<Stream>, h: &HostSession, lose: bool| {
+            let st = stream.as_mut().unwrap();
+            let frame = next_frame(Some(&st.pump)).await.unwrap();
+            engine.send(h, 0, &mut fragmenter, st, frame).unwrap();
+            let (mut got, mut complete) = (0, false);
+            loop {
+                let d = tokio::time::timeout(WAIT, c.read_datagram()).await;
+                let d = d.unwrap().unwrap();
+                let Ok(Datagram::Video { header, payload }) = decode_datagram(&d) else {
+                    panic!("expected a video fragment");
+                };
+                got += 1;
+                if !(lose && got == 1) {
+                    let out = reassembler.push(0, &header, payload).unwrap();
+                    complete |= matches!(out, PushOutcome::Complete(_));
+                }
+                if got == header.frag_count {
+                    let key = header.flags.contains(FrameFlags::KEYFRAME);
+                    break (header, complete, key);
+                }
+            }
+        };
+
+        let other: IpAddr = "10.42.0.129".parse().unwrap();
+        for wifi in [None, Some(other)] {
+            stream.as_mut().unwrap().usb_peer = wifi;
+            let share = stream.as_ref().unwrap().rate.fec_percent();
+            let (hd, complete, _) = one(&mut stream, &h, false).await;
+            let parity = (hd.data_count() * u16::from(share)).div_ceil(100);
+            assert!(parity > 0 && complete);
+            assert_eq!(u16::from(hd.fec_parity), parity, "unchanged on Wi-Fi");
+            assert!(one(&mut stream, &h, true).await.1, "parity rebuilds it");
+        }
+
+        stream.as_mut().unwrap().usb_peer = Some(peer);
+        let (hd, complete, _) = one(&mut stream, &h, false).await;
+        assert!(hd.frag_count > 1 && complete);
+        assert_eq!(hd.fec_parity, 0, "no parity on the cable");
+        let (lost, complete, _) = one(&mut stream, &h, true).await;
+        assert_eq!((lost.fec_parity, complete), (0, false), "the frame is lost");
+        // What the client sends then (vetro-client/tests/session.rs, an incomplete frame).
+        let ask = ControlMessage::KeyframeRequest(KeyframeRequest {
+            lost_frame_id: lost.frame_id,
+        });
+        assert!(engine.on_control(&mut h, ask, &mut stream).await.unwrap());
+        // The pump may have made one or two frames before the request.
+        let mut recovered = false;
+        for _ in 0..5 {
+            let (hd, complete, key) = one(&mut stream, &h, false).await;
+            assert_eq!(hd.fec_parity, 0);
+            recovered |= key && complete;
+        }
+        assert!(recovered, "a whole keyframe follows the request");
+
+        // The client reports that loss: the next frame has parity, and a lost datagram is rebuilt.
+        let loss = LinkFeedback {
+            loss_permille: 10,
+            ..calm()
+        };
+        let now_us = engine.clock.now_us();
+        stream.as_mut().unwrap().on_feedback(&loss, now_us);
+        let (hd, complete, _) = one(&mut stream, &h, true).await;
+        assert!(hd.fec_parity > 0 && complete, "{hd:?}");
+    }
+
+    /// Parity on the cable follows the reports: none without loss, rate control's share from the
+    /// first report with loss until `CEILING_US` after the last one, then none again.
+    #[tokio::test]
+    async fn loss_on_usb_brings_parity_back_until_the_link_was_quiet() {
+        let peer: IpAddr = "10.42.0.129".parse().unwrap();
+        let mut st = moving_bars_stream(Clock::new());
+        st.usb_peer = Some(peer);
+        let mut fec_after = |now_us, loss_permille| {
+            let fb = LinkFeedback {
+                loss_permille,
+                ..calm()
+            };
+            st.on_feedback(&fb, now_us);
+            assert_ne!(st.rate.fec_percent(), 0);
+            (st.fec_percent(peer), st.rate.fec_percent())
+        };
+        assert_eq!(fec_after(1_000_000, 0).0, 0, "no loss");
+        assert_eq!(fec_after(2_000_000, 80), (16, 16), "rate control's share");
+        // Quiet for less than the period, then one more loss: the period starts again.
+        assert_eq!(fec_after(2_000_000 + CEILING_US - 1, 0), (5, 5));
+        let last = 2_000_000 + CEILING_US;
+        assert_eq!(fec_after(last, 1), (5, 5));
+        assert_eq!(fec_after(last + CEILING_US - 1, 0), (5, 5), "not before");
+        assert_eq!(
+            fec_after(last + CEILING_US, 0),
+            (0, 5),
+            "quiet for long enough"
+        );
+        assert_eq!(fec_after(last + CEILING_US + 100_000, 1), (5, 5), "again");
     }
 
     fn calm() -> LinkFeedback {

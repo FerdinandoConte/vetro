@@ -160,5 +160,5 @@ jobs:
           cat SHA256SUMS.txt
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
             --title "$TAG (unsigned pre-release)" \
-            --notes "Unsigned pre-release: Windows shows a SmartScreen warning and the APK is debug-signed. The VDD driver in the installer's vdd folder is not installed by the installer. Checksums: SHA256SUMS.txt." \
+            --notes "Vetro turns an Android tablet into an extended monitor for a Windows PC, over Wi-Fi or USB tethering, with touch and pen. Unsigned pre-release: Windows shows a SmartScreen warning and the APK is debug-signed. The VDD driver in the installer's vdd folder is not installed by the installer. Checksums: SHA256SUMS.txt. Code signing policy: https://github.com/$GITHUB_REPOSITORY#code-signing-policy" \
             *

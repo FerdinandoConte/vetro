@@ -334,6 +334,38 @@ pub fn render(
                     .map_or("–".into(), |x| format!("{x:.1}")),
                 r.frames_lost,
             );
+            let mbit = |kbps: f64| format!("{:.1}", kbps / 1000.0);
+            let _ = writeln!(
+                m,
+                "- Reports that were not app-limited (over half of the bitrate was sent, so rate control could act on them): {} of {} ({})\n- Video sent {} Mbit/s against a bitrate of {} Mbit/s ({}), means over time\n- Bitrate over time: mean {} of the cap, lowest {} Mbit/s, under half of the cap for {:.1} of {:.1} s ({})\n- Cuts:{}\n",
+                r.busy_reports,
+                r.reports,
+                ratio(r.busy_reports as f64, r.reports as f64),
+                mbit(r.sent_kbps),
+                mbit(r.mean_kbps),
+                ratio(r.sent_kbps, r.mean_kbps),
+                ratio(r.mean_kbps, f64::from(r.cap_kbps)),
+                mbit(f64::from(r.lowest_kbps)),
+                r.under_half_s,
+                r.seconds,
+                ratio(r.under_half_s, r.seconds),
+                if r.cut_list.is_empty() {
+                    " none".into()
+                } else {
+                    r.cut_list
+                        .iter()
+                        .map(|c| {
+                            format!(
+                                "\n  - session {}, at {:.1} s: {} to {} Mbit/s",
+                                c.session,
+                                c.at_s,
+                                mbit(f64::from(c.from_kbps)),
+                                mbit(f64::from(c.to_kbps))
+                            )
+                        })
+                        .collect::<String>()
+                },
+            );
         }
     }
 
@@ -522,7 +554,7 @@ mod tests {
     use super::*;
     use crate::analyze::tests::base;
     use crate::analyze::{
-        BaseRun, BaseStage, CapRow, Drops, Episode, GateRow, Keyframes, Phase, Silence,
+        BaseRun, BaseStage, CapRow, Cut, Drops, Episode, GateRow, Keyframes, Phase, Rate, Silence,
         quic_overhead,
     };
     use crate::parse::Policy;
@@ -745,6 +777,61 @@ mod tests {
             line(None),
             "- Transport p99: all frames 31.74 ms, without episodes – ms (100.0 % of the frames left out)"
         );
+    }
+
+    #[test]
+    fn rate_control_lists_the_cuts_and_the_reports_it_could_act_on() {
+        let s = setup();
+        let mut a = analysis();
+        let mut md = |rate: Rate| {
+            a.rate = Some(rate);
+            render(
+                &run(&s),
+                &[],
+                &a,
+                None,
+                &gate(Verdict::Noisy),
+                &quic_overhead(&[]),
+            )
+        };
+        let cut = |at_s, from_kbps, to_kbps| Cut {
+            session: 1,
+            at_s,
+            from_kbps,
+            to_kbps,
+        };
+        let r = Rate {
+            cap_kbps: 50_000,
+            settled_kbps: 25_000.0,
+            cuts: 2,
+            received_max_kbps: None,
+            mean_loss_permille: None,
+            frames_lost: 0,
+            cut_list: vec![cut(4.02, 50_000, 25_000), cut(5.5, 25_000, 21_300)],
+            mean_kbps: 40_000.0,
+            lowest_kbps: 21_300,
+            under_half_s: 30.0,
+            seconds: 120.0,
+            sent_kbps: 38_000.0,
+            reports: 1200,
+            busy_reports: 900,
+        };
+        let text = md(r.clone());
+        for want in [
+            "could act on them): 900 of 1200 (75 %)\n",
+            "- Video sent 38.0 Mbit/s against a bitrate of 40.0 Mbit/s (95 %), means over time\n",
+            "mean 80 % of the cap, lowest 21.3 Mbit/s, under half of the cap for 30.0 of 120.0 s (25 %)\n",
+            "- Cuts:\n  - session 1, at 4.0 s: 50.0 to 25.0 Mbit/s\n  - session 1, at 5.5 s: 25.0 to 21.3 Mbit/s\n",
+        ] {
+            assert!(text.contains(want), "{want} in {text}");
+        }
+        let text = md(Rate {
+            cut_list: Vec::new(),
+            reports: 0,
+            busy_reports: 0,
+            ..r
+        });
+        assert!(text.contains("0 of 0 (–)") && text.contains("- Cuts: none\n"));
     }
 
     #[test]

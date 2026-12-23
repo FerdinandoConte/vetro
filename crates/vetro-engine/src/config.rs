@@ -21,7 +21,7 @@ pub const DEFAULT_BITRATE_KBPS: u32 = 50_000;
 pub const VDD_GRACE: Duration = Duration::from_secs(10);
 
 pub const USAGE: &str = "\
-usage: vetro-engine [--no-vdd] [--test-pattern moving-bars|gpu-bars|scripted]
+usage: vetro-engine [--no-vdd] [--test-pattern moving-bars|gpu-bars|gpu-noise|scripted]
                     [--bind <addr:port>] [--telemetry-out <file.jsonl>] [--pair]
                     [--pipe <name>]
 
@@ -33,6 +33,8 @@ usage: vetro-engine [--no-vdd] [--test-pattern moving-bars|gpu-bars|scripted]
                             moving-bars: opaque frames, no codec
                             gpu-bars: bars drawn on the GPU and encoded by the GPU's
                             hardware encoder through FFmpeg (Windows, needs FFmpeg)
+                            gpu-noise: like gpu-bars, but so detailed that the encoder
+                            needs the whole bitrate (for measurements of rate control)
                             scripted: gpu-bars moving for 10 s, then a still screen (no
                             frames) for 10 s, repeated from the session's first frame
   --bind <addr:port>        listening address (default 0.0.0.0:47800)
@@ -50,6 +52,8 @@ pub enum TestPattern {
     MovingBars,
     /// Real encoder: GPU-drawn bars through FFmpeg, zero-copy (Windows).
     GpuBars,
+    /// `GpuBars` with a picture that fills the bitrate (#184).
+    GpuNoise,
     /// `GpuBars` with still phases (`source::Scripted`), for the HIL run (ARCHITECTURE section 11).
     Scripted,
     /// Not a test pattern: the virtual monitor's desktop (`source::Desktop`, M1-9). The command
@@ -114,13 +118,14 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Config>,
                 pattern = Some(match value(flag)?.to_str() {
                     Some("moving-bars") => TestPattern::MovingBars,
                     Some("gpu-bars") if cfg!(windows) => TestPattern::GpuBars,
+                    Some("gpu-noise") if cfg!(windows) => TestPattern::GpuNoise,
                     Some("scripted") if cfg!(windows) => TestPattern::Scripted,
-                    Some(p @ ("gpu-bars" | "scripted")) => {
+                    Some(p @ ("gpu-bars" | "gpu-noise" | "scripted")) => {
                         return Err(format!("--test-pattern {p} needs Windows"));
                     }
                     _ => {
                         return Err("--test-pattern: unknown pattern (known: moving-bars, \
-                                    gpu-bars, scripted)"
+                                    gpu-bars, gpu-noise, scripted)"
                             .into());
                     }
                 })
@@ -215,6 +220,7 @@ mod tests {
         assert!(!cfg.vdd);
         for (name, want) in [
             ("gpu-bars", TestPattern::GpuBars),
+            ("gpu-noise", TestPattern::GpuNoise),
             ("scripted", TestPattern::Scripted),
         ] {
             let p = parse(args(&format!("--no-vdd --test-pattern {name}")));

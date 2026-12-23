@@ -850,42 +850,42 @@ fn attach(
     mode: Mode,
     is_vdd: impl Fn(&DISPLAYCONFIG_PATH_INFO) -> bool,
 ) -> Result<(), Error> {
-    let on = before.find(&is_vdd);
-    if let Some(i) = on.filter(|&i| before.extended(i)) {
-        let p = before.paths[i];
-        let others = before.keep(|p| !is_vdd(p));
-        return add(d, &others.with(p, before.source(&p), mode)?);
-    }
-    let others = if on.is_some() {
-        // A copy: the monitor it copies runs in a mode both can show. Taking the copy off first
-        // gives that monitor its own mode back.
-        take_off(d, before, &is_vdd)?;
-        let now = d.active()?;
-        now.moved_to(&before.places(&is_vdd)).unwrap_or(now)
-    } else {
-        before.clone()
+    let (others, path, was, choose) = match before.find(&is_vdd) {
+        Some(i) if before.extended(i) => {
+            let p = before.paths[i];
+            let others = before.keep(|p| !is_vdd(p));
+            (others, p, before.source(&p), "Disconnect this display")
+        }
+        on => {
+            let others = if on.is_some() {
+                // A copy: the monitor it copies runs in a mode both can show. Taking the copy off
+                // first gives that monitor its own mode back.
+                take_off(d, before, &is_vdd)?;
+                let now = d.active()?;
+                now.moved_to(&before.places(&is_vdd)).unwrap_or(now)
+            } else {
+                before.clone()
+            };
+            let path = settle(|| Ok(d.paths()?.free_path(&others, &is_vdd)))?;
+            let path = path.ok_or_else(no_path)?;
+            (others, path, None, "Extend desktop to this display")
+        }
     };
-    let path = settle(|| Ok(d.paths()?.free_path(&others, &is_vdd)))?.ok_or_else(no_path)?;
-    add(d, &others.with(path, None, mode)?).map_err(|e| {
-        Error::Os(format!(
-            "Windows did not extend the desktop onto the virtual monitor ({e}). In Windows \
-             Settings, System, Display, select it and choose \"Extend desktop to this display\", \
-             then connect the tablet again"
-        ))
-    })?;
-    // Windows may have changed them when it was allowed to.
-    settle(|| {
-        let now = d.active()?;
-        Ok(now.same_others_with(&others, &is_vdd).then_some(()))
-    })?
-    .ok_or_else(|| {
-        Error::Os(
-            "Windows would change your other monitors to make room for the virtual one. Try \
-             another resolution or refresh rate for them in Windows Settings, System, Display, \
-             then connect the tablet again"
-                .into(),
-        )
-    })
+    add(d, &others.with(path, was, mode)?)
+        .and_then(|()| {
+            // Windows may have changed them when it was allowed to.
+            settle(|| {
+                let now = d.active()?;
+                Ok(now.same_others_with(&others, &is_vdd).then_some(()))
+            })?
+            .ok_or_else(|| Error::Os("it would change your other monitors".into()))
+        })
+        .map_err(|e| {
+            Error::Os(format!(
+                "Windows did not turn the virtual monitor on in {mode} ({e}). In Windows Settings, \
+                 System, Display, select it and choose \"{choose}\", then connect the tablet again"
+            ))
+        })
 }
 
 /// Takes the virtual monitor off the desktop; the others get the modes Windows remembers.
@@ -1054,7 +1054,8 @@ fn put_back_on(
             return Ok(false);
         }
         // The last resort, so that the owner has a screen: Win+P's "PC screen only". It turns
-        // every external monitor off and no preset leaves them on, so not while one is on.
+        // every external monitor off, and the other presets may keep the virtual one: so not
+        // while an external one is on.
         let external = |p: &DISPLAYCONFIG_PATH_INFO| {
             !is_vdd(p) && p.targetInfo.outputTechnology != DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL
         };

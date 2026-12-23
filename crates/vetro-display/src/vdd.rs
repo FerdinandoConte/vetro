@@ -18,15 +18,16 @@ use std::time::{Duration, Instant};
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
     DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_0,
-    DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_PIXELFORMAT_32BPP,
-    DISPLAYCONFIG_RATIONAL, DISPLAYCONFIG_ROTATION_IDENTITY,
-    DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
-    DISPLAYCONFIG_SOURCE_MODE, DISPLAYCONFIG_TARGET_DEVICE_NAME, DISPLAYCONFIG_TOPOLOGY_ID,
-    DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QDC_DATABASE_CURRENT,
-    QDC_ONLY_ACTIVE_PATHS, QUERY_DISPLAY_CONFIG_FLAGS, QueryDisplayConfig, SDC_ALLOW_CHANGES,
-    SDC_ALLOW_PATH_ORDER_CHANGES, SDC_APPLY, SDC_TOPOLOGY_CLONE, SDC_TOPOLOGY_EXTEND,
-    SDC_TOPOLOGY_INTERNAL, SDC_TOPOLOGY_SUPPLIED, SDC_USE_SUPPLIED_DISPLAY_CONFIG, SDC_VALIDATE,
-    SET_DISPLAY_CONFIG_FLAGS, SetDisplayConfig,
+    DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED,
+    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED,
+    DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_PIXELFORMAT_32BPP, DISPLAYCONFIG_RATIONAL,
+    DISPLAYCONFIG_ROTATION_IDENTITY, DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE,
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_SOURCE_MODE, DISPLAYCONFIG_TARGET_DEVICE_NAME,
+    DISPLAYCONFIG_TOPOLOGY_ID, DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes,
+    QDC_ALL_PATHS, QDC_DATABASE_CURRENT, QDC_ONLY_ACTIVE_PATHS, QUERY_DISPLAY_CONFIG_FLAGS,
+    QueryDisplayConfig, SDC_ALLOW_CHANGES, SDC_ALLOW_PATH_ORDER_CHANGES, SDC_APPLY,
+    SDC_TOPOLOGY_CLONE, SDC_TOPOLOGY_EXTEND, SDC_TOPOLOGY_INTERNAL, SDC_TOPOLOGY_SUPPLIED,
+    SDC_USE_SUPPLIED_DISPLAY_CONFIG, SDC_VALIDATE, SET_DISPLAY_CONFIG_FLAGS, SetDisplayConfig,
 };
 use windows::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, GetLastError, HANDLE, LUID,
@@ -34,8 +35,8 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
 use windows::Win32::Graphics::Gdi::{
-    DEVMODEW, DISPLAY_DEVICEW, ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_MODE,
-    EnumDisplayDevicesW, EnumDisplaySettingsW,
+    DEVMODEW, DISPLAY_DEVICEW, DISPLAYCONFIG_PATH_ACTIVE, ENUM_CURRENT_SETTINGS,
+    ENUM_DISPLAY_SETTINGS_MODE, EnumDisplayDevicesW, EnumDisplaySettingsW,
 };
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::core::{HSTRING, Owned, PCWSTR};
@@ -167,6 +168,9 @@ impl Preset {
     }
 }
 
+/// What Windows says to each change it is asked about.
+pub type Answers = Vec<(&'static str, Result<(), Error>)>;
+
 /// The active display layout: which source (desktop rectangle) feeds which target (monitor).
 #[derive(Clone)]
 pub struct Layout {
@@ -189,8 +193,8 @@ fn source_key(p: &DISPLAYCONFIG_PATH_INFO) -> (LUID, u32) {
     (p.sourceInfo.adapterId, p.sourceInfo.id)
 }
 
-/// Monitor, rectangle and refresh rate.
-type Facts = ((i32, u32, u32), Option<(i32, i32, u32, u32)>, u64);
+/// Monitor, rectangle, refresh rate and rotation.
+type Facts = ((i32, u32, u32), Option<(i32, i32, u32, u32)>, u64, i32);
 
 fn target_key(p: &DISPLAYCONFIG_PATH_INFO) -> (i32, u32, u32) {
     let t = &p.targetInfo;
@@ -203,6 +207,16 @@ fn as_source(m: &DISPLAYCONFIG_MODE_INFO) -> Option<DISPLAYCONFIG_SOURCE_MODE> {
     }
     // SAFETY: `infoType` says this union member is the valid one.
     Some(unsafe { m.Anonymous.sourceMode })
+}
+
+/// Whether the monitor is the PC's own panel: Windows has three values for that.
+fn built_in(p: &DISPLAYCONFIG_PATH_INFO) -> bool {
+    [
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED,
+    ]
+    .contains(&p.targetInfo.outputTechnology)
 }
 
 fn overlap(a: &DISPLAYCONFIG_SOURCE_MODE, b: &DISPLAYCONFIG_SOURCE_MODE) -> bool {
@@ -296,7 +310,7 @@ impl Layout {
 
     /// Asks Windows whether it would take this layout and the other changes Vetro makes from
     /// here. Changes nothing.
-    pub fn validate(&self) -> Vec<(&'static str, Result<(), Error>)> {
+    pub fn validate(&self) -> Answers {
         let supplied = SDC_USE_SUPPLIED_DISPLAY_CONFIG;
         let off = self.off_requests(is_vdd);
         let mut all = vec![
@@ -340,7 +354,7 @@ impl Layout {
         }
     }
 
-    /// Each monitor with its rectangle and refresh rate (in 1/100 Hz), in a fixed order.
+    /// Each monitor with its rectangle, refresh rate (in 1/100 Hz) and rotation, in a fixed order.
     fn facts(&self) -> Vec<Facts> {
         let mut f: Vec<_> = self
             .paths
@@ -351,7 +365,7 @@ impl Layout {
                 let at = self
                     .source(p)
                     .map(|s| (s.position.x, s.position.y, s.width, s.height));
-                (target_key(p), at, hz)
+                (target_key(p), at, hz, p.targetInfo.rotation.0)
             })
             .collect();
         f.sort_unstable();
@@ -363,7 +377,7 @@ impl Layout {
         let mut monitors: Vec<_> = self
             .facts()
             .into_iter()
-            .map(|((_, _, id), at, hz)| match at {
+            .map(|((_, _, id), at, hz, _)| match at {
                 Some((x, y, w, h)) => format!("{id}:{w}x{h}{x:+}{y:+}@{hz}"),
                 None => format!("{id}:@{hz}"),
             })
@@ -409,6 +423,45 @@ impl Layout {
         self.facts() == other.facts()
     }
 
+    /// Whether the owner's monitors are in `now` as in this layout: the same ones, in the same
+    /// modes, places and rotations. `None`: the virtual monitor was a copy here, and then the
+    /// monitor it copied gets its own mode back.
+    pub fn others_kept(&self, now: &Self) -> Option<bool> {
+        self.others_kept_with(now, is_vdd)
+    }
+
+    fn others_kept_with(
+        &self,
+        now: &Self,
+        is_vdd: impl Fn(&DISPLAYCONFIG_PATH_INFO) -> bool,
+    ) -> Option<bool> {
+        (self.preset_with(&is_vdd) != Preset::Duplicate)
+            .then(|| self.same_others_with(now, &is_vdd))
+    }
+
+    /// This layout, to go back to.
+    pub fn snapshot(self) -> Snapshot {
+        Snapshot {
+            preset: self.preset(),
+            layout: self.text(),
+            only: self.has_vdd() && self.other_targets(is_vdd).is_empty(),
+            places: self.places(is_vdd),
+            exact: Some(self),
+        }
+    }
+
+    fn same_others_with(
+        &self,
+        other: &Self,
+        is_vdd: impl Fn(&DISPLAYCONFIG_PATH_INFO) -> bool,
+    ) -> bool {
+        let others = |l: &Self| Self {
+            paths: l.paths.iter().copied().filter(|p| !is_vdd(p)).collect(),
+            modes: l.modes.clone(),
+        };
+        others(self).same(&others(other))
+    }
+
     /// One line per active monitor, for logs and the spike tool.
     pub fn describe(&self) -> Vec<String> {
         self.describe_if(|_| true)
@@ -450,6 +503,23 @@ impl Layout {
     /// The path with `is_vdd`'s monitor, if that monitor is on.
     fn find(&self, is_vdd: impl Fn(&DISPLAYCONFIG_PATH_INFO) -> bool) -> Option<usize> {
         self.paths.iter().position(is_vdd)
+    }
+
+    /// Of all the paths Windows could use (this layout), one to the virtual monitor from a source
+    /// that `others` do not use. A source is one desktop area, and only Windows knows which ones
+    /// an adapter has.
+    fn free_path(
+        &self,
+        others: &Self,
+        is_vdd: impl Fn(&DISPLAYCONFIG_PATH_INFO) -> bool,
+    ) -> Option<DISPLAYCONFIG_PATH_INFO> {
+        let used = |p: &DISPLAYCONFIG_PATH_INFO| {
+            others.paths.iter().any(|o| source_key(o) == source_key(p))
+        };
+        let mut all = self.paths.iter().copied();
+        // Availability first: most paths lead to connectors with nothing on them, and `is_vdd`
+        // is a system call.
+        all.find(|p| p.targetInfo.targetAvailable.as_bool() && !used(p) && is_vdd(p))
     }
 
     /// Whether path `i` shows its own desktop area, not a copy of another monitor's.
@@ -530,21 +600,6 @@ impl Layout {
                 supplied,
             ),
         ]
-    }
-
-    /// The other monitors while the virtual one is extended, given `extended` as Windows just
-    /// made it. If the virtual monitor was off, they stay as they were. If it duplicated one of
-    /// them, they get the modes Windows remembers for an extended desktop. A monitor that was
-    /// off (extending turns every monitor on) goes off again.
-    fn others_once(
-        &self,
-        extended: &Self,
-        is_vdd: impl Fn(&DISPLAYCONFIG_PATH_INFO) -> bool,
-    ) -> Self {
-        if self.find(&is_vdd).is_none() {
-            return self.clone();
-        }
-        extended.keep(|p| !is_vdd(p) && self.paths.iter().any(|q| target_key(q) == target_key(p)))
     }
 
     /// The monitors other than the virtual one, in a fixed order.
@@ -628,6 +683,8 @@ impl Layout {
             Anonymous: DISPLAYCONFIG_MODE_INFO_0 { sourceMode: source },
         });
         path.sourceInfo.Anonymous.modeInfoIdx = out.modes.len() as u32 - 1;
+        // Windows sets only the paths with this flag, and a path that is off comes without it.
+        path.flags |= DISPLAYCONFIG_PATH_ACTIVE;
         // No target mode: Windows builds it from the refresh rate.
         path.targetInfo.Anonymous.modeInfoIdx = NO_MODE;
         path.targetInfo.refreshRate = DISPLAYCONFIG_RATIONAL {
@@ -752,33 +809,94 @@ impl Vdd {
     pub fn modes(&self) -> Result<Vec<Mode>, Error> {
         Ok(Device::find().ok_or(Error::DriverMissing)?.modes())
     }
+
+    /// Asks Windows whether `create` could add the monitor in `mode` to the others as they are
+    /// now, in each way it would try. Changes nothing.
+    pub fn validate(&self, mode: Mode) -> Result<Answers, Error> {
+        let others = Layout::active()?.keep(|p| !is_vdd(p));
+        let path = Layout::query(QDC_ALL_PATHS)?.free_path(&others, is_vdd);
+        let l = others.with(path.ok_or_else(no_path)?, None, mode)?;
+        Ok(ADD
+            .map(|(what, flags)| {
+                let r = config(Some((&l.paths, &l.modes)), SDC_VALIDATE | flags);
+                (what, r)
+            })
+            .into())
+    }
 }
 
-fn attach(before: &Layout, device: &Device, mode: Mode) -> Result<(), Error> {
-    let (others, path, was) = match before.find(is_vdd).filter(|&i| before.extended(i)) {
-        Some(i) => {
+/// How to add the virtual monitor: without the second flag Windows takes the owner's monitors
+/// exactly as given or refuses. After a refusal its documentation asks for the flag.
+const ADD: [(&str, SET_DISPLAY_CONFIG_FLAGS); 2] = [
+    (
+        "the virtual monitor added, exactly",
+        SDC_USE_SUPPLIED_DISPLAY_CONFIG,
+    ),
+    (
+        "the virtual monitor added, changes allowed",
+        SET_DISPLAY_CONFIG_FLAGS(SDC_USE_SUPPLIED_DISPLAY_CONFIG.0 | SDC_ALLOW_CHANGES.0),
+    ),
+];
+
+fn no_path() -> Error {
+    Error::Os(
+        "Windows has no free output for the virtual monitor. Turn one monitor off in Windows \
+         Settings, System, Display, or restart the PC; then connect the tablet again"
+            .into(),
+    )
+}
+
+fn add(d: &mut impl Desktop, l: &Layout) -> Result<(), Error> {
+    let [(_, exactly), (_, changes_allowed)] = ADD;
+    d.add(l, exactly).or_else(|_| d.add(l, changes_allowed))
+}
+
+/// Puts the virtual monitor on the desktop in `mode`, next to the owner's monitors as they are.
+///
+/// Not with Win+P's "Extend": that is the last extended layout Windows saved, and with a second
+/// monitor of the owner's it is the one with just those two (#202).
+fn attach(
+    d: &mut impl Desktop,
+    before: &Layout,
+    mode: Mode,
+    is_vdd: impl Fn(&DISPLAYCONFIG_PATH_INFO) -> bool,
+) -> Result<(), Error> {
+    let (others, path, was, choose) = match before.find(&is_vdd) {
+        Some(i) if before.extended(i) => {
             let p = before.paths[i];
-            (before.keep(|p| !is_vdd(p)), p, before.source(&p))
+            let others = before.keep(|p| !is_vdd(p));
+            (others, p, before.source(&p), "Disconnect this display")
         }
-        None => {
-            // Off, or a copy of another monitor. Only Windows knows which source it can drive:
-            // extend the desktop onto it and read that back.
-            set(None, Preset::Extend.flag())?;
-            let (l, i) = settle(|| {
-                let l = Layout::active()?;
-                let i = l.find(is_vdd).filter(|&i| l.extended(i));
-                Ok(i.map(|i| (l, i)))
-            })?
-            .ok_or_else(|| Error::Os("Windows did not extend onto the virtual monitor".into()))?;
-            let p = l.paths[i];
-            (before.others_once(&l, is_vdd), p, l.source(&p))
+        on => {
+            let others = if on.is_some() {
+                // A copy: the monitor it copies runs in a mode both can show. Taking the copy off
+                // first gives that monitor its own mode back.
+                take_off(d, before, &is_vdd)?;
+                let now = d.active()?;
+                now.moved_to(&before.places(&is_vdd)).unwrap_or(now)
+            } else {
+                before.clone()
+            };
+            let path = settle(|| Ok(d.paths()?.free_path(&others, &is_vdd)))?;
+            let path = path.ok_or_else(no_path)?;
+            (others, path, None, "Extend desktop to this display")
         }
     };
-    others.with(path, was, mode)?.apply()?;
-    settle(|| Ok((device.current() == Some(mode)).then_some(())))?.ok_or_else(|| {
-        let got = device.current().map_or("off".into(), |m| m.to_string());
-        Error::Os(format!("the virtual monitor is {got}, wanted {mode}"))
-    })
+    add(d, &others.with(path, was, mode)?)
+        .and_then(|()| {
+            // Windows may have changed them when it was allowed to.
+            settle(|| {
+                let now = d.active()?;
+                Ok(now.same_others_with(&others, &is_vdd).then_some(()))
+            })?
+            .ok_or_else(|| Error::Os("it would change your other monitors".into()))
+        })
+        .map_err(|e| {
+            Error::Os(format!(
+                "Windows did not turn the virtual monitor on in {mode} ({e}). In Windows Settings, \
+                 System, Display, select it and choose \"{choose}\", then connect the tablet again"
+            ))
+        })
 }
 
 /// Takes the virtual monitor off the desktop; the others get the modes Windows remembers.
@@ -840,9 +958,13 @@ fn take_off_and_place(
     Ok(())
 }
 
-/// What [`put_back`] and `remove` do to the desktop, so that a test can refuse each step.
+/// What [`attach`], [`put_back`] and `remove` do to the desktop, so that a test can refuse a step.
 trait Desktop {
     fn active(&mut self) -> Result<Layout, Error>;
+    /// Every path Windows could use, also those that are off.
+    fn paths(&mut self) -> Result<Layout, Error>;
+    /// Makes `l` the active layout, in one of the ways of [`ADD`].
+    fn add(&mut self, l: &Layout, flags: SET_DISPLAY_CONFIG_FLAGS) -> Result<(), Error>;
     fn apply(&mut self, l: &Layout) -> Result<(), Error>;
     fn preset(&mut self, p: Preset) -> Result<(), Error>;
     /// One of [`Layout::off_requests`].
@@ -857,6 +979,12 @@ struct Windows;
 impl Desktop for Windows {
     fn active(&mut self) -> Result<Layout, Error> {
         Layout::active()
+    }
+    fn paths(&mut self) -> Result<Layout, Error> {
+        Layout::query(QDC_ALL_PATHS)
+    }
+    fn add(&mut self, l: &Layout, flags: SET_DISPLAY_CONFIG_FLAGS) -> Result<(), Error> {
+        set(Some((&l.paths, &l.modes)), flags)
     }
     fn apply(&mut self, l: &Layout) -> Result<(), Error> {
         l.apply()
@@ -927,15 +1055,26 @@ fn put_back_on(
     }
     // A duplicate's path may not exist while the desktop is extended. Let Windows make the same
     // kind of layout, then ask for the exact one again.
-    let close = d
-        .active()
-        .and_then(|now| to_kind(d, &now, kind.unwrap_or(Preset::PanelOnly), &is_vdd));
-    if close.is_err() {
-        // The last resort, so that the owner has a screen: Win+P, "PC screen only".
-        return d
-            .preset(Preset::PanelOnly)
-            .map(|()| false)
-            .map_err(|_| last);
+    let mut go = |kind| {
+        let now = d.active()?;
+        to_kind(d, &now, kind, &is_vdd)
+    };
+    if go(kind.unwrap_or(Preset::PanelOnly)).is_err() {
+        // The next best is the owner's monitors alone.
+        if go(Preset::PanelOnly).is_ok() {
+            return Ok(false);
+        }
+        // The last resort, so that the owner has a screen: Win+P's "PC screen only". It turns
+        // every external monitor off, and the other presets may keep the virtual one: so not
+        // while an external one is on.
+        let external = |p: &DISPLAYCONFIG_PATH_INFO| !is_vdd(p) && !built_in(p);
+        return match d.active() {
+            Ok(now) if !now.paths.iter().any(external) => d
+                .preset(Preset::PanelOnly)
+                .map(|()| false)
+                .map_err(|_| last),
+            _ => Err(last),
+        };
     }
     d.pause();
     Ok(d.active().is_ok_and(|now| now.same(found))
@@ -1017,14 +1156,7 @@ fn log_others(what: &str, before: &Layout) {
 
 impl VirtualDisplay for Vdd {
     fn state(&self) -> Result<Snapshot, Error> {
-        let now = Layout::active()?;
-        Ok(Snapshot {
-            preset: now.preset(),
-            layout: now.text(),
-            only: now.has_vdd() && now.other_targets(is_vdd).is_empty(),
-            places: now.places(is_vdd),
-            exact: Some(now),
-        })
+        Ok(Layout::active()?.snapshot())
     }
 
     fn create(&mut self, mode: Mode) -> Result<Monitor, Error> {
@@ -1042,7 +1174,12 @@ impl VirtualDisplay for Vdd {
         let adapter = if ready {
             Ok(())
         } else {
-            attach(&before, &device, mode)
+            attach(&mut Windows, &before, mode, is_vdd).and_then(|()| {
+                settle(|| Ok((device.current() == Some(mode)).then_some(())))?.ok_or_else(|| {
+                    let got = device.current().map_or("off".into(), |m| m.to_string());
+                    Error::Os(format!("the virtual monitor is {got}, wanted {mode}"))
+                })
+            })
         }
         .and_then(|()| {
             settle(|| render_adapter(&name))?
@@ -1057,7 +1194,11 @@ impl VirtualDisplay for Vdd {
             Err(e) => Err(match put_back(&before) {
                 Ok(true) => e,
                 Ok(false) => Error::Os(format!("{e}; the previous layout came back only in part")),
-                Err(r) => Error::Os(format!("{e}; the previous layout was not restored: {r}")),
+                Err(r) => Error::Os(format!(
+                    "{e}; the previous layout was not restored: {r}. If the virtual monitor is \
+                     still on, select it in Windows Settings, System, Display and choose \
+                     \"Disconnect this display\""
+                )),
             }),
         }
     }
@@ -1099,6 +1240,10 @@ mod tests {
         for &(target, source, x, y, width, height) in monitors {
             let mut p = DISPLAYCONFIG_PATH_INFO::default();
             p.targetInfo.id = target;
+            if target == PANEL.0 {
+                p.targetInfo.outputTechnology = DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL;
+            }
+            p.targetInfo.targetAvailable = true.into();
             p.sourceInfo.id = source;
             p.targetInfo.Anonymous.modeInfoIdx = l.modes.len() as u32;
             l.modes.push(DISPLAYCONFIG_MODE_INFO {
@@ -1227,24 +1372,6 @@ mod tests {
     }
 
     #[test]
-    fn extending_from_a_duplicate_gives_the_panel_its_own_mode_back() {
-        let dup = layout(&[PANEL, (VDD, 0, 0, 0, 1920, 1080)]);
-        let windows = layout(&[
-            PANEL_OWN,
-            (VDD, 4, 2960, 0, 800, 600),
-            (3, 1, -800, 0, 800, 600), // was off: extending turned it on
-        ]);
-        assert_eq!(monitors(&dup.others_once(&windows, vdd)), [PANEL_OWN]);
-    }
-
-    #[test]
-    fn extending_from_off_leaves_the_owners_monitors_as_they_were() {
-        let off = layout(&[PANEL_OWN]);
-        let windows = layout(&[PANEL, (VDD, 4, 1920, 0, 800, 600)]);
-        assert_eq!(monitors(&off.others_once(&windows, vdd)), [PANEL_OWN]);
-    }
-
-    #[test]
     fn removing_the_primary_hands_the_origin_to_the_next_monitor() {
         let l = layout(&[
             (VDD, 4, 0, 0, 2960, 1848),
@@ -1302,8 +1429,8 @@ mod tests {
     }
 
     /// A desktop that refuses what a test tells it to.
-    struct Fake {
-        now: Layout,
+    pub(super) struct Fake {
+        pub(super) now: Layout,
         /// The next reads fail.
         bad_reads: u32,
         /// `apply` is refused unless the desktop is duplicated.
@@ -1311,6 +1438,17 @@ mod tests {
         refuse_apply: bool,
         refuse: Vec<Preset>,
         presets: Vec<Preset>,
+        /// What Windows saved as the last extended layout, which its Extend preset brings.
+        pub(super) extended: Layout,
+        /// The paths Windows could use.
+        pub(super) paths: Layout,
+        /// The ways of the additions, and how many are refused.
+        adds: Vec<SET_DISPLAY_CONFIG_FLAGS>,
+        refuse_add: usize,
+        /// Windows makes this layout of an addition instead.
+        makes: Option<Layout>,
+        /// The modes Windows keeps for the owner's monitors on their own.
+        kept: Option<Layout>,
         /// How many removal requests are refused.
         refuse_off: usize,
         /// The flags of the removal requests.
@@ -1318,7 +1456,7 @@ mod tests {
         notes: Vec<Option<String>>,
     }
 
-    fn fake(now: &Layout) -> Fake {
+    pub(super) fn fake(now: &Layout) -> Fake {
         Fake {
             now: now.clone(),
             bad_reads: 0,
@@ -1326,13 +1464,44 @@ mod tests {
             refuse_apply: false,
             refuse: Vec::new(),
             presets: Vec::new(),
+            extended: layout(&[PANEL, (VDD, 4, 1920, 0, 800, 600)]),
+            paths: off_path(4),
+            adds: Vec::new(),
+            refuse_add: 0,
+            makes: None,
+            kept: None,
             refuse_off: 0,
             requests: Vec::new(),
             notes: Vec::new(),
         }
     }
 
+    /// The path from `source` to the virtual monitor, as Windows lists one that is off.
+    fn off_path(source: u32) -> Layout {
+        let mut l = layout(&[(VDD, source, 0, 0, 1, 1)]);
+        l.modes.clear();
+        l.paths[0].sourceInfo.Anonymous.modeInfoIdx = NO_MODE;
+        l.paths[0].targetInfo.Anonymous.modeInfoIdx = NO_MODE;
+        l
+    }
+
     impl Desktop for Fake {
+        fn paths(&mut self) -> Result<Layout, Error> {
+            Ok(self.paths.clone())
+        }
+        fn add(&mut self, l: &Layout, flags: SET_DISPLAY_CONFIG_FLAGS) -> Result<(), Error> {
+            self.adds.push(flags);
+            if self.adds.len() <= self.refuse_add {
+                return Err(Error::Os("error 1610".into()));
+            }
+            // Windows takes only the active paths.
+            let on = |p: &DISPLAYCONFIG_PATH_INFO| p.flags & DISPLAYCONFIG_PATH_ACTIVE != 0;
+            self.now = self
+                .makes
+                .clone()
+                .unwrap_or_else(|| l.keep(|p| !vdd(p) || on(p)));
+            Ok(())
+        }
         fn active(&mut self) -> Result<Layout, Error> {
             if self.bad_reads > 0 {
                 self.bad_reads -= 1;
@@ -1357,7 +1526,7 @@ mod tests {
                 Preset::PanelOnly => layout(&[PANEL]),
                 // Windows picks another size than the one found.
                 Preset::Duplicate => layout(&[(1, 0, 0, 0, 800, 600), (VDD, 0, 0, 0, 800, 600)]),
-                Preset::Extend => layout(&[PANEL, (VDD, 4, 1920, 0, 800, 600)]),
+                Preset::Extend => self.extended.clone(),
             };
             Ok(())
         }
@@ -1367,7 +1536,7 @@ mod tests {
                 return Err(Error::Os("error 31".into()));
             }
             let asked = |p: &_| l.paths.iter().any(|q| target_key(q) == target_key(p));
-            self.now = self.now.keep(asked);
+            self.now = self.kept.clone().unwrap_or_else(|| self.now.keep(asked));
             Ok(())
         }
         fn note(&mut self, line: Option<String>) {
@@ -1438,10 +1607,7 @@ mod tests {
     fn after_a_kill_a_moved_external_monitor_goes_back_to_its_place() {
         let found = layout(&[PANEL, EXTERNAL, (VDD, 0, 0, 0, 1920, 1080)]);
         let moved = (2, 1, 1920, 0, 1920, 1080);
-        // As `attach` does, with the layout Windows makes for its Extend preset.
-        let windows = layout(&[PANEL, moved, (VDD, 4, 3840, 0, 800, 600)]);
-        let others = found.others_once(&windows, vdd);
-        let on = others.with(windows.paths[2], None, M60).unwrap();
+        let on = layout(&[PANEL, moved, (VDD, 4, 3840, 0, 2960, 1848)]);
         assert_eq!(monitors(&on)[..2], [PANEL, moved], "moved by Vetro");
         for before in [Preset::PanelOnly, Preset::Duplicate] {
             for refused in 0..3 {
@@ -1460,6 +1626,145 @@ mod tests {
         before.places = found.places(vdd);
         assert_eq!(remove_on(&mut d, &before, vdd), Ok(()));
         assert_eq!(monitors(&d.now), [PANEL, moved]);
+    }
+
+    const EXACT: SET_DISPLAY_CONFIG_FLAGS = SDC_USE_SUPPLIED_DISPLAY_CONFIG;
+
+    /// #202: with a second monitor, the last extended layout Windows saved is the present one, so
+    /// its Extend preset turns nothing on.
+    #[test]
+    fn the_virtual_monitor_is_added_to_any_arrangement_and_the_others_stay() {
+        let third = (3, 2, 1920, 300, 1080, 1920);
+        let clone = (2, 0, 0, 0, 1920, 1080);
+        for (owners, x, y) in [
+            (&[PANEL][..], 1920, 0),
+            (&[PANEL, EXTERNAL], 1920, 0),
+            (&[EXTERNAL, PANEL, third], 3000, 300),
+            (&[PANEL, clone], 1920, 0),
+            (&[PANEL, clone, third], 3000, 300),
+        ] {
+            let mut before = layout(owners);
+            before.paths[0].targetInfo.rotation = DISPLAYCONFIG_ROTATION_ROTATE180;
+            before.paths[0].targetInfo.refreshRate = DISPLAYCONFIG_RATIONAL {
+                Numerator: 59_997,
+                Denominator: 1000,
+            };
+            let mut d = fake(&before);
+            d.extended = before.clone();
+            attach(&mut d, &before, M60, vdd).unwrap();
+            let on = monitors(&d.now);
+            assert_eq!(on[..owners.len()], *owners);
+            assert_eq!(on[owners.len()..], [(VDD, 4, x, y, 2960, 1848)]);
+            assert!(d.now.same_others_with(&before, vdd), "rate and rotation");
+            assert_eq!(d.adds, [EXACT], "Windows may not change anything");
+            assert!(d.presets.is_empty(), "no Win+P preset");
+            remove_on(&mut d, &Snapshot::new(Preset::PanelOnly, ""), vdd).unwrap();
+            assert!(d.now.same(&before), "as before");
+        }
+    }
+
+    #[test]
+    fn a_copy_becomes_its_own_screen_and_the_others_keep_their_places() {
+        // The panel runs in the copy's mode, and Windows moves the external monitor.
+        let before = layout(&[PANEL, EXTERNAL, (VDD, 0, 0, 0, 1920, 1080)]);
+        let mut d = fake(&before);
+        d.kept = Some(layout(&[PANEL_OWN, (2, 1, 2960, 0, 1920, 1080)]));
+        attach(&mut d, &before, M60, vdd).unwrap();
+        assert_eq!(
+            monitors(&d.now),
+            [PANEL_OWN, EXTERNAL, (VDD, 4, 2960, 0, 2960, 1848)]
+        );
+        assert!(d.presets.is_empty());
+    }
+
+    #[test]
+    fn an_output_that_is_taken_or_not_connected_is_not_used() {
+        let before = layout(&[PANEL, EXTERNAL]);
+        let mut gone = off_path(4);
+        gone.paths[0].targetInfo.targetAvailable = false.into();
+        for paths in [off_path(EXTERNAL.1), gone.clone(), layout(&[])] {
+            let mut d = fake(&before);
+            d.paths = paths;
+            let e = attach(&mut d, &before, M60, vdd).unwrap_err().to_string();
+            assert!(e.contains("Turn one monitor off"), "{e}");
+            assert!(d.now.same(&before) && d.adds.is_empty(), "nothing changed");
+        }
+        let mut d = fake(&before);
+        d.paths.paths = [off_path(EXTERNAL.1), gone, off_path(7)]
+            .iter()
+            .map(|l| l.paths[0])
+            .collect();
+        attach(&mut d, &before, M60, vdd).unwrap();
+        assert_eq!(monitors(&d.now)[2].1, 7, "the free one");
+    }
+
+    #[test]
+    fn a_refused_addition_changes_nothing_and_says_what_to_do() {
+        let copy = (VDD, 0, 0, 0, 1920, 1080);
+        for found in [
+            &[PANEL][..],
+            &[PANEL, EXTERNAL],
+            &[PANEL, copy],
+            &[PANEL, EXTERNAL, copy],
+        ] {
+            let before = layout(found);
+            let mut d = fake(&before);
+            d.refuse_add = 2;
+            let e = attach(&mut d, &before, M60, vdd).unwrap_err().to_string();
+            assert!(
+                e.contains("error 1610") && e.contains("Extend desktop to this display"),
+                "{e}"
+            );
+            assert_eq!(d.adds, ADD.map(|a| a.1));
+            // As `create` does after an error.
+            assert_eq!(put_back_on(&mut d, &before, vdd), Ok(true));
+            assert!(d.now.same(&before));
+        }
+    }
+
+    #[test]
+    fn an_addition_that_changes_the_owners_monitors_does_not_count() {
+        let before = layout(&[PANEL, EXTERNAL]);
+        let on = (VDD, 4, 1920, 0, 2960, 1848);
+        let smaller = (2, 1, -1280, -700, 1280, 720);
+        let mut turned = layout(&[PANEL, EXTERNAL, on]);
+        turned.paths[1].targetInfo.rotation = DISPLAYCONFIG_ROTATION_ROTATE180;
+        for made in [layout(&[PANEL, smaller, on]), layout(&[PANEL, on]), turned] {
+            let mut d = fake(&before);
+            d.refuse_add = 1;
+            d.makes = Some(made);
+            let e = attach(&mut d, &before, M60, vdd).unwrap_err().to_string();
+            assert!(e.contains("would change your other monitors"), "{e}");
+            assert_eq!(put_back_on(&mut d, &before, vdd), Ok(true));
+            assert!(d.now.same(&before));
+        }
+    }
+
+    #[test]
+    fn a_new_mode_that_changes_the_owners_monitors_does_not_count_either() {
+        let before = layout(&[PANEL, EXTERNAL, (VDD, 4, 1920, 0, 1920, 1200)]);
+        let on = (VDD, 4, 1920, 0, 2960, 1848);
+        let mut d = fake(&before);
+        attach(&mut d, &before, M60, vdd).unwrap();
+        assert_eq!(monitors(&d.now), [PANEL, EXTERNAL, on]);
+        assert_eq!(d.adds, [EXACT]);
+
+        let smaller = layout(&[PANEL, (2, 1, -1280, -700, 1280, 720), on]);
+        for (refused, made, why) in [
+            (1, Some(smaller), "would change your other monitors"),
+            (2, None, "error 1610"),
+        ] {
+            let mut d = fake(&before);
+            d.refuse_add = refused;
+            d.makes = made;
+            let e = attach(&mut d, &before, M60, vdd).unwrap_err().to_string();
+            assert!(
+                e.contains(why) && e.contains("Disconnect this display"),
+                "{e}"
+            );
+            assert_eq!(put_back_on(&mut d, &before, vdd), Ok(true));
+            assert!(d.now.same(&before));
+        }
     }
 
     /// #192: the owner turned the virtual monitor in an earlier session, and has a portrait one.
@@ -1483,7 +1788,7 @@ mod tests {
         ] {
             windows.paths[2].targetInfo.rotation = r;
             let was = windows.source(&windows.paths[2]);
-            let others = found.others_once(&windows, vdd);
+            let others = windows.keep(|p| !vdd(p));
             let on = others.with(windows.paths[2], was, M60).unwrap();
             assert_eq!(turned(&on, VDD), DISPLAYCONFIG_ROTATION_IDENTITY);
             assert_eq!(monitors(&on)[2], (VDD, 4, 3000, 0, 2960, 1848));
@@ -1653,13 +1958,87 @@ mod tests {
         d.refuse_apply = true;
         d.refuse = vec![Preset::Duplicate];
         assert_eq!(put_back_on(&mut d, &dup, vdd), Ok(false));
-        assert_eq!(
-            d.presets,
-            [Preset::Duplicate, Preset::Duplicate, Preset::PanelOnly]
-        );
+        assert_eq!(d.presets, [Preset::Duplicate, Preset::Duplicate]);
+        assert_eq!(monitors(&d.now), [PANEL], "the owner's alone");
+    }
 
-        d.refuse.push(Preset::PanelOnly);
-        assert!(put_back_on(&mut d, &dup, vdd).is_err(), "nothing worked");
+    #[test]
+    fn the_last_resort_never_turns_an_external_monitor_off() {
+        let on = (VDD, 4, 1920, 0, 2960, 1848);
+        let refusing = |now: &Layout| {
+            let mut d = fake(now);
+            d.refuse_apply = true;
+            d.refuse = vec![Preset::Duplicate, Preset::Extend];
+            d.refuse_off = usize::MAX;
+            d
+        };
+        // Only the panel can be lost, or no real monitor is on: "PC screen only" gives a screen.
+        for now in [&[PANEL, on][..], &[(VDD, 4, 0, 0, 2960, 1848)]] {
+            let mut d = refusing(&layout(now));
+            assert_eq!(put_back_on(&mut d, &layout(&[PANEL]), vdd), Ok(false));
+            assert_eq!(d.presets, [Preset::PanelOnly]);
+            d = refusing(&layout(now));
+            d.refuse.push(Preset::PanelOnly);
+            assert!(put_back_on(&mut d, &layout(&[PANEL]), vdd).is_err());
+        }
+        for found in [
+            &[PANEL, EXTERNAL][..],
+            &[EXTERNAL],
+            &[PANEL, EXTERNAL, (VDD, 0, 0, 0, 1920, 1080)],
+        ] {
+            let mut now: Vec<_> = found.iter().copied().filter(|m| m.0 != VDD).collect();
+            now.push(on);
+            let mut d = refusing(&layout(&now));
+            assert!(put_back_on(&mut d, &layout(found), vdd).is_err());
+            assert!(!d.presets.contains(&Preset::PanelOnly));
+            assert_eq!(monitors(&d.now), now, "all still on");
+        }
+    }
+
+    #[test]
+    fn a_panel_is_built_in_whichever_way_the_pc_reports_it() {
+        let mut p = layout(&[PANEL]).paths[0];
+        // DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY: internal, embedded DisplayPort, embedded UDI;
+        // then VGA, HDMI, and the external DisplayPort and UDI.
+        for (value, own) in [
+            (i32::MIN, true),
+            (11, true),
+            (13, true),
+            (0, false),
+            (5, false),
+            (10, false),
+            (12, false),
+        ] {
+            p.targetInfo.outputTechnology.0 = value;
+            assert_eq!(built_in(&p), own, "{value}");
+        }
+    }
+
+    /// What the spike checks after the create and after the removal.
+    #[test]
+    fn a_monitor_that_changed_place_size_rate_or_rotation_was_not_kept() {
+        let start = layout(&[PANEL, EXTERNAL]);
+        let on = layout(&[PANEL, EXTERNAL, (VDD, 4, 1920, 0, 2960, 1848)]);
+        assert_eq!(start.others_kept_with(&on, vdd), Some(true));
+        assert_eq!(on.others_kept_with(&start, vdd), Some(true));
+        let mut slower = start.clone();
+        slower.paths[1].targetInfo.refreshRate = DISPLAYCONFIG_RATIONAL {
+            Numerator: 30,
+            Denominator: 1,
+        };
+        let mut turned = start.clone();
+        turned.paths[1].targetInfo.rotation = DISPLAYCONFIG_ROTATION_ROTATE180;
+        for (now, what) in [
+            (layout(&[PANEL, (2, 1, -1280, -700, 1280, 720)]), "size"),
+            (layout(&[PANEL, (2, 1, 1920, 0, 1920, 1080)]), "place"),
+            (layout(&[PANEL]), "off"),
+            (slower, "rate"),
+            (turned, "rotation"),
+        ] {
+            assert_eq!(start.others_kept_with(&now, vdd), Some(false), "{what}");
+        }
+        let copy = layout(&[PANEL, (VDD, 0, 0, 0, 1920, 1080)]);
+        assert_eq!(copy.others_kept_with(&layout(&[PANEL_OWN]), vdd), None);
     }
 
     #[test]

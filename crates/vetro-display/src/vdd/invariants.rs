@@ -1,6 +1,8 @@
 //! Checks of the display-layout invariants (`docs/quality/invariants.md`, ids `D-*`).
 
-use super::tests::{M60, VDD, layout, monitors, vdd};
+use super::tests::{M60, VDD, fake, layout, monitors, vdd};
+use super::{attach, remove_on};
+use crate::{Preset, Snapshot};
 use proptest::prelude::*;
 
 /// `n` cases, or `PROPTEST_CASES` when set (a deep run: `PROPTEST_CASES=100000`).
@@ -115,6 +117,27 @@ proptest! {
         let back = layout(&moved).moved_to(&layout(&mons).places(vdd));
         prop_assert_eq!(back.is_none(), moved == mons);
         prop_assert_eq!(back.map_or(moved, |l| monitors(&l)), mons);
+    }
+
+    /// D-7: a session on any arrangement of the owner's monitors, some of them copies of others,
+    /// leaves each one exactly as it was, while it runs and after it (#202).
+    #[test]
+    fn d7_a_session_never_changes_the_owners_monitors(mut mons in owners(1), copy in 0u32..8) {
+        let of = mons[copy as usize % mons.len()];
+        if copy < 4 {
+            mons.push((9, of.1, of.2, of.3, of.4, of.5));
+        }
+        let before = layout(&mons);
+        let mut d = fake(&before);
+        d.extended = before.clone();
+        d.paths.paths[0].sourceInfo.id = 50;
+        attach(&mut d, &before, M60, vdd).expect("a free source");
+        let on = monitors(&d.now);
+        prop_assert_eq!(&on[..mons.len()], &mons[..]);
+        prop_assert_eq!(on.len(), mons.len() + 1);
+        let off = Snapshot::new(Preset::PanelOnly, "");
+        remove_on(&mut d, &off, vdd).expect("taken off");
+        prop_assert_eq!(monitors(&d.now), mons);
     }
 
     /// D-3: removing any one monitor keeps the others' arrangement (a pure translation) and

@@ -27,7 +27,7 @@ The installed Vetro window starts the engine by itself, and again if it crashes.
 
 To keep the engine off, quit Vetro from its tray icon first and then end `vetro-engine` in Task Manager. The other way round, Vetro starts it again.
 
-If the engine crashed while the tablet was connected, the virtual monitor can stay on the desktop until the engine is back, and the engine then removes it. If it cannot start, press **Win+P** and choose **PC screen only**.
+If the engine crashed while the tablet was connected, the virtual monitor can stay on the desktop until the engine is back, and the engine then removes it. If it cannot start, open **Settings**, **System**, **Display**, select the virtual monitor and choose **Disconnect this display**. **Win+P**, **PC screen only** does it too, but it also turns off an external monitor.
 
 ## The tablet shows "Connection failed"
 
@@ -90,8 +90,8 @@ Vetro keeps the stream's shape and centres it on black bars, whatever the window
 
 - **The tablet's screen:** while the PC's picture is there, Vetro asks Android to keep the screen on, and it lets go after 5 minutes without a picture. If the screen turns off during a stream, the app was no longer in front (another app, the app switcher, a power button press, a window in free-form mode behind another one), or a battery saver forced it off. A session ends when the app leaves the foreground, so bring Vetro back to the front and connect again.
 - **The PC's screen or the PC itself goes to sleep:** Windows follows its own power plan and Vetro does not keep the PC awake yet. When the PC sleeps, the stream stops and the tablet shows "Connection lost: reconnecting..." until the PC wakes up. On AC power set Settings, System, Power, **Screen and sleep** to **Never** (at least while you use the tablet).
-- **Laptop lid:** by default closing the lid puts the PC to sleep. To keep working on the tablet with the lid closed, set Control Panel, Power Options, **Choose what closing the lid does**, **When plugged in: Do nothing**. With the lid closed the virtual monitor can be the only screen. When you open the lid again and the laptop screen stays black, press **Win+P** and choose **PC screen only**.
-- **The laptop panel stays black after the stream:** the same **Win+P**, **PC screen only**. The virtual monitor leaves 10 seconds after the tablet disconnects.
+- **Laptop lid:** by default closing the lid puts the PC to sleep. To keep working on the tablet with the lid closed, set Control Panel, Power Options, **Choose what closing the lid does**, **When plugged in: Do nothing**. With the lid closed the virtual monitor can be the only screen. When you open the lid again and the laptop screen stays black, press **Win+P** and choose **PC screen only** (with an external monitor on, turn the laptop screen on in **Settings**, **System**, **Display** instead, because this choice turns the external one off).
+- **The laptop panel stays black after the stream:** with an external monitor on, turn the virtual monitor off there: in **Settings**, **System**, **Display**, select the virtual monitor and choose **Disconnect this display**. With no other screen, press **Win+P** and choose **PC screen only**. The virtual monitor leaves 10 seconds after the tablet disconnects.
 
 ## Touch or pen does nothing in some windows
 

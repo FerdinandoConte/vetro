@@ -2,10 +2,11 @@
 //!
 //! - `wlan_probe scans <seconds>`: when Windows finishes a Wi-Fi scan, on any adapter. Read only: it
 //!   registers for notifications and never asks for a scan.
-//! - `wlan_probe revert <adapter GUID>`: **changes the adapter's mode for a few seconds**, so the
-//!   PC's owner starts it. It requests media streaming mode and checks that the mode ends when the
-//!   request is taken back, when its handle is closed, and when its process is killed. The last
-//!   line is `PASS`, `FAIL` or `INCONCLUSIVE`; the exit code is 0 only for `PASS`.
+//! - `wlan_probe revert <adapter GUID> [background-scan]`: **changes the adapter's mode for a few
+//!   seconds**, so the PC's owner starts it. It requests media streaming mode, or background scan
+//!   off, and checks that the mode ends when the request is taken back, when its handle is closed,
+//!   and when its process is killed. The last line is `PASS`, `FAIL` or `INCONCLUSIVE`; the exit
+//!   code is 0 only for `PASS`.
 #[cfg(windows)]
 fn main() {
     probe::main();
@@ -21,7 +22,7 @@ mod probe {
     use std::process::{Command, Stdio};
     use std::thread::sleep;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
-    use vetro_wlan::{Streaming, Wlan};
+    use vetro_wlan::{Mode, Request, Wlan};
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::NetworkManagement::WiFi::{
         L2_NOTIFICATION_DATA, WLAN_NOTIFICATION_SOURCE_ACM, WlanCloseHandle, WlanOpenHandle,
@@ -80,10 +81,10 @@ mod probe {
         unsafe { WlanCloseHandle(handle, None) };
     }
 
-    fn revert(adapter: &str) -> windows::core::Result<&'static str> {
+    fn revert(adapter: &str, mode: Mode) -> windows::core::Result<&'static str> {
         let watch = Wlan::open(adapter)?;
         let show = |what: &str| {
-            let on = watch.streaming()?;
+            let on = watch.is_on(mode)?;
             log(&format!("{what}: {}", if on { "on" } else { "off" }));
             windows::core::Result::Ok(on)
         };
@@ -91,13 +92,13 @@ mod probe {
             return Ok("INCONCLUSIVE: another program already requests the mode");
         }
 
-        let request = Streaming::start(adapter)?;
+        let request = Request::start(mode, adapter)?;
         let on = show("requested")?;
         drop(request);
         let taken_back = !show("taken back")?;
 
         let bare = Wlan::open(adapter)?;
-        bare.request_streaming(true)?;
+        bare.request(mode, true)?;
         let on_again = show("requested again")?;
         drop(bare); // closes the handle only
         sleep(Duration::from_millis(500));
@@ -105,6 +106,7 @@ mod probe {
 
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["hold", adapter])
+            .args((mode == Mode::NoBackgroundScan).then_some("background-scan"))
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
@@ -129,11 +131,15 @@ mod probe {
     }
 
     pub fn main() {
-        let args: Vec<String> = std::env::args().skip(1).collect();
+        let mut args: Vec<String> = std::env::args().skip(1).collect();
+        let mode = match args.pop_if(|a| a == "background-scan") {
+            Some(_) => Mode::NoBackgroundScan,
+            None => Mode::MediaStreaming,
+        };
         match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
             ["scans", seconds] => scans(seconds.parse().unwrap()),
             ["revert", adapter] => {
-                let verdict = revert(adapter).unwrap_or_else(|e| {
+                let verdict = revert(adapter, mode).unwrap_or_else(|e| {
                     log(&format!("Windows refused: {e}"));
                     "INCONCLUSIVE: see the error above"
                 });
@@ -143,11 +149,11 @@ mod probe {
                 }
             }
             ["hold", adapter] => {
-                let _request = Streaming::start(adapter).unwrap();
+                let _request = Request::start(mode, adapter).unwrap();
                 println!("on");
                 sleep(Duration::from_secs(60));
             }
-            _ => eprintln!("wlan_probe scans <seconds> | revert <adapter GUID>"),
+            _ => eprintln!("wlan_probe scans <seconds> | revert <adapter GUID> [background-scan]"),
         }
     }
 }

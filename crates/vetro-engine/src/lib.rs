@@ -110,36 +110,59 @@ struct Stream {
     overlay: Option<Arc<Overlay>>,
     /// Sequence number of the last cursor position sent.
     cursor_seq: u32,
-    /// Media streaming mode is requested while this is held (#154).
+    /// The Wi-Fi mode is requested while this is held (#154).
     #[cfg(windows)]
-    _wlan: Option<std::sync::mpsc::Sender<()>>,
+    _wlan: Option<WlanHold>,
     /// Last, so the source has stopped when the monitor's grace period starts.
     _monitor: Option<Lease>,
 }
 
-/// Asks for media streaming mode on the Wi-Fi adapter that carries the session, if `switch` is `1`,
-/// until the result is dropped. An error is logged and the stream runs without it. Every WLAN call
-/// is on a detached thread: a service that hangs delays neither the start nor the end of a stream.
+/// Ends a Wi-Fi mode's request when dropped.
 #[cfg(windows)]
-fn wlan_streaming(
+struct WlanHold {
+    held: Option<std::sync::mpsc::Sender<()>>,
+    /// Disconnects once the request is taken back. `None`: nobody waits for that.
+    put_back: Option<std::sync::mpsc::Receiver<()>>,
+}
+
+#[cfg(windows)]
+impl Drop for WlanHold {
+    fn drop(&mut self) {
+        self.held = None;
+        if let Some(p) = &self.put_back {
+            let _ = p.recv_timeout(Duration::from_millis(500));
+        }
+    }
+}
+
+/// Asks for a mode on the Wi-Fi adapter that carries the session until the result is dropped:
+/// media streaming mode if `switch` is `1`, no background scan if it is `background-scan`. An error
+/// is logged and the stream runs without it. Every WLAN call is on a detached thread: a service that
+/// hangs does not delay the start of a stream. The end waits only for background scan to be put
+/// back, at most 0.5 s: before the next stream looks at it, and before the engine exits.
+#[cfg(windows)]
+fn wlan_mode(
     switch: Option<&std::ffi::OsStr>,
     local: Option<std::net::IpAddr>,
-) -> Option<std::sync::mpsc::Sender<()>> {
-    if switch.is_none_or(|v| v != "1") {
-        return None;
-    }
+) -> Option<WlanHold> {
+    use vetro_wlan::{Mode, Request};
+    let (mode, name) = match switch?.to_str()? {
+        "1" => (Mode::MediaStreaming, "Wi-Fi media streaming mode"),
+        "background-scan" => (Mode::NoBackgroundScan, "Wi-Fi background-scan block"),
+        _ => return None,
+    };
     let (held, ended) = std::sync::mpsc::channel();
+    let (done, put_back) = std::sync::mpsc::channel::<()>();
     let run = move || {
+        let _done = done; // first, so dropped after the request
         let Some(adapter) = local.and_then(discovery::wifi_adapter) else {
-            log(format_args!(
-                "Wi-Fi media streaming mode: the session is not on Wi-Fi"
-            ));
+            log(format_args!("{name}: the session is not on Wi-Fi"));
             return;
         };
-        let request = match vetro_wlan::Streaming::start(&adapter) {
+        let request = match Request::start(mode, &adapter) {
             Ok(r) => r,
             Err(e) => {
-                log(format_args!("Wi-Fi media streaming mode: {e}"));
+                log(format_args!("{name}: {e}"));
                 return;
             }
         };
@@ -149,25 +172,22 @@ fn wlan_streaming(
             Ok(false) => "off".into(),
             Err(e) => format!("unknown ({e})"),
         };
-        log(format_args!(
-            "Wi-Fi media streaming mode requested, reads back: {}",
-            state()
-        ));
+        log(format_args!("{name} requested, reads back: {}", state()));
         // Nothing is ever sent: this returns when the stream drops its end.
         let _ = ended.recv();
-        log(format_args!(
-            "Wi-Fi media streaming mode at the end of the stream: {}",
-            state()
-        ));
+        log(format_args!("{name} at the end of the stream: {}", state()));
     };
     if let Err(e) = std::thread::Builder::new()
         .name("vetro-wlan".into())
         .spawn(run)
     {
-        log(format_args!("Wi-Fi media streaming mode: {e}"));
+        log(format_args!("{name}: {e}"));
         return None;
     }
-    Some(held)
+    Some(WlanHold {
+        held: Some(held),
+        put_back: (mode == Mode::NoBackgroundScan).then_some(put_back),
+    })
 }
 
 impl Stream {
@@ -766,7 +786,7 @@ impl Engine {
         send_control(s, &ControlMessage::Configure(configure)).await?;
         let overlay = source.overlay();
         #[cfg(windows)]
-        let wlan = wlan_streaming(
+        let wlan = wlan_mode(
             std::env::var_os("VETRO_WLAN_STREAMING").as_deref(),
             s.local_ip(),
         );
@@ -1290,15 +1310,38 @@ mod tests {
     /// The address is not a Wi-Fi one, so no case here changes the PC's Wi-Fi.
     #[cfg(windows)]
     #[test]
-    fn media_streaming_mode_is_off_by_default() {
+    fn no_wifi_mode_is_asked_for_by_default() {
         let local = Some(std::net::Ipv4Addr::LOCALHOST.into());
-        for switch in [None, Some(""), Some("0"), Some("true")] {
+        for switch in [None, Some(""), Some("0"), Some("true"), Some("background")] {
             assert!(
-                wlan_streaming(switch.map(AsRef::as_ref), local).is_none(),
+                wlan_mode(switch.map(AsRef::as_ref), local).is_none(),
                 "{switch:?}"
             );
         }
-        assert!(wlan_streaming(Some("1".as_ref()), local).is_some());
+        for switch in ["1", "background-scan"] {
+            assert!(wlan_mode(Some(switch.as_ref()), local).is_some());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_end_of_a_stream_waits_until_background_scan_is_put_back() {
+        use std::sync::atomic::AtomicBool;
+        let (held, ended) = std::sync::mpsc::channel::<()>();
+        let (done, put_back) = std::sync::mpsc::channel::<()>();
+        let back = Arc::new(AtomicBool::new(false));
+        let set = back.clone();
+        std::thread::spawn(move || {
+            let _done = done;
+            let _ = ended.recv();
+            std::thread::sleep(Duration::from_millis(50));
+            set.store(true, Ordering::Relaxed);
+        });
+        drop(WlanHold {
+            held: Some(held),
+            put_back: Some(put_back),
+        });
+        assert!(back.load(Ordering::Relaxed));
     }
 
     fn report(delay_gradient_us: i32) -> TelemetryMessage {

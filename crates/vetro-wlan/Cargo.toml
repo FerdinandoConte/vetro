@@ -1,6 +1,6 @@
 [package]
 name = "vetro-wlan"
-description = "Vetro host: asks the Windows Wi-Fi driver not to scan while a stream runs"
+description = "Vetro host: asks Windows for fewer Wi-Fi scans while a stream runs"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

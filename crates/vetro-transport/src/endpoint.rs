@@ -401,8 +401,9 @@ pub struct Connecting {
 
 impl Connecting {
     /// TLS handshake (client certificate pinned, or provisional during a pairing window), then
-    /// `Hello` (version negotiated; for a new client, the pairing token checked first and
-    /// redeemed last, so a setup that fails midway neither burns the token nor pins the client).
+    /// `Hello` (version negotiated; the pairing token checked first and redeemed last, so a setup
+    /// that fails midway neither burns the token nor pins the client). A paired client needs no
+    /// token, but the live one is used up if it brings it.
     ///
     /// `Err(Error::Evicted)` when a newer connection needed the slot while the host was full.
     pub async fn establish(self) -> Result<HostSession, Error> {
@@ -430,26 +431,27 @@ impl Connecting {
 
         // The verifier let an unknown certificate through only because a pairing window was
         // open; now the token decides, before the host sends anything.
-        let token = if trust.is_paired(&peer) {
-            None
-        } else {
-            match hello.pair_token {
-                Some(t) if trust.token_matches(&t, Instant::now()) => Some(t),
-                _ => {
-                    close(&conn, close_code::NOT_PAIRED);
-                    return Err(Error::NotPaired);
-                }
-            }
-        };
+        let paired = trust.is_paired(&peer);
+        let token = hello
+            .pair_token
+            .filter(|t| trust.token_matches(t, Instant::now()));
+        if !paired && token.is_none() {
+            close(&conn, close_code::NOT_PAIRED);
+            return Err(Error::NotPaired);
+        }
 
         control_tx.send(&our_hello()).await?;
         let version = agree(&conn, &mut control_tx, hello.version).await?;
         let telemetry_tx = MsgSender::new(conn.open_uni().await?, PRIORITY_TELEMETRY);
 
-        let newly_paired = token.is_some();
-        if let Some(t) = token
-            && !trust.redeem(&t, peer, Instant::now())
-        {
+        let token_used = token.is_some_and(|t| {
+            if paired {
+                trust.use_up(&t, Instant::now())
+            } else {
+                trust.redeem(&t, peer, Instant::now())
+            }
+        });
+        if !paired && !token_used {
             // Another device used the token, or it expired, while this setup ran.
             close(&conn, close_code::NOT_PAIRED);
             return Err(Error::NotPaired);
@@ -457,8 +459,8 @@ impl Connecting {
         Ok(HostSession {
             peer,
             version,
-            newly_paired,
-            token_used: newly_paired,
+            newly_paired: !paired,
+            token_used,
             control_tx,
             control_rx,
             telemetry_tx,

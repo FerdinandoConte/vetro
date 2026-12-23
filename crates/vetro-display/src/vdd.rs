@@ -843,15 +843,7 @@ fn attach(
     } else {
         before.clone()
     };
-    d.preset(Preset::Extend)?;
-    let path = settle(|| {
-        d.paths()?;
-        let l = d.active()?;
-        Ok(l.find(&is_vdd)
-            .filter(|&i| l.extended(i))
-            .map(|i| l.paths[i]))
-    })?
-    .ok_or_else(|| Error::Os("Windows did not extend onto the virtual monitor".into()))?;
+    let path = settle(|| Ok(d.paths()?.free_path(&others, &is_vdd)))?.ok_or_else(no_path)?;
     add(d, &others.with(path, None, mode)?).map_err(|e| {
         Error::Os(format!(
             "Windows did not extend the desktop onto the virtual monitor ({e}). In Windows \

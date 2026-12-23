@@ -83,13 +83,14 @@ before, so there is no pre-fix run), **pending** (waits on an open PR).
 | 40 | The end-to-end rate test fell to the floor on a loaded runner: its relay was starved and carried a tenth of the link's capacity (39 is #174, PR #177) | PR #182 / #173 | `vetro-engine/tests/rate_control.rs` | the test itself, with 10 and 20 busy loops on 4 CPUs | example | existing, fails 6 of 6 before (10 loops) / passes 12 of 12 after. Evidence: CI run [51156230152](../../../../actions/runs/51156230152). The product's rule is unchanged |
 | 43 | After a killed engine, an external monitor that Windows had moved when the virtual one came or went stayed there: the marker kept only the kind of layout | #162 | `vetro-display/src/vdd.rs`, `src/lib.rs`, `vetro-engine/src/display.rs`, `src/marker.rs` | `vdd::tests::after_a_kill_a_moved_external_monitor_goes_back_to_its_place`, `display::tests::after_a_kill_the_owners_monitors_go_back_to_where_they_were_before_vetro` (new) | example | new, fails before (revert `162-places.patch`) / passes after. Evidence: `display-162-fails-before.txt`. Not reproduced on hardware: manual steps 57b and 57c |
 | 44 | A rotation set in Windows on the virtual monitor was kept at the next connection, which asks for the tablet's landscape size | PR #198 / #192 | `vetro-display/src/vdd.rs` (`Layout::with`, `upright`) | `vdd::tests::the_virtual_monitor_comes_up_unrotated_and_the_others_keep_their_rotation`, `a_virtual_monitor_that_is_turned_is_not_ready` (new) | example | new, fails before / passes after. Evidence: CI run [51209478458](../../../../actions/runs/51209478458) (the tests without the fix). What Windows showed was not reproduced on hardware: manual step 19b |
+| 45 | With an external monitor on, no session started: *create* asked for Windows' last extended layout, which was the owner's own, without the virtual monitor | PR #204 / #202, ADR-0025 | `vetro-display/src/vdd.rs` (`attach`) | `vdd::invariants::d7_a_session_never_changes_the_owners_monitors`, `vdd::tests::the_virtual_monitor_is_added_to_any_arrangement_and_the_others_stay`, `a_copy_becomes_its_own_screen_and_the_others_keep_their_places`, `an_output_that_is_taken_or_not_connected_is_not_used` (new) | property | new, fails before / passes after. Evidence: CI run [51252954683](../../../../actions/runs/51252954683) (the tests without the fix). Cause read on the reference PC; the fix on real monitors: manual steps 57e and 57f |
 
 ## Counts
 
-- Bugs: 41: 34 in product code and the HIL harness, 4 in tests only, 3 in CI or dependencies.
-- New tests: 17 (11 property, 6 example), in rows 1, 2, 5, 7, 8, 13, 14, 15, 17, 25, 29, 30, 37, 43 and 44 (one
+- Bugs: 42: 35 in product code and the HIL harness, 4 in tests only, 3 in CI or dependencies.
+- New tests: 18 (12 property, 6 example), in rows 1, 2, 5, 7, 8, 13, 14, 15, 17, 25, 29, 30, 37, 43, 44 and 45 (one
   property covers both #26 rows).
-- Proven to fail on the pre-fix code: 16 of the 17 new tests (not the row 8 conversion, which the fix did not
+- Proven to fail on the pre-fix code: 17 of the 18 new tests (not the row 8 conversion, which the fix did not
   change), plus 9 existing tests checked the same way (rows 9, 11, 13, 16, 17, 40).
 - Device-only, covered by a manual step: rows 4, 8, 9 (view), 10, 11 (resize), 24 (timing), 38; row 12 still has no
   device to run on.

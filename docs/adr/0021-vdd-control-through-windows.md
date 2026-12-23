@@ -1,6 +1,6 @@
 # ADR-0021: Control the virtual monitor through the Windows display configuration
 
-Status: Accepted · 2026-12-20 · Amended by [ADR-0024](0024-the-owners-monitor-moves-stay.md) (where the owner's monitors go back to) · Amends [ADR-0003](0003-virtual-display-vdd.md) ("drive it from the engine through VDD's own configuration interface") and [ADR-0017](0017-vdd-bundled-not-installed.md) (the same point)
+Status: Accepted · 2026-12-20 · Amended by [ADR-0024](0024-the-owners-monitor-moves-stay.md) (where the owner's monitors go back to) and [ADR-0025](0025-add-the-virtual-monitor-to-the-present-layout.md) (how the desktop is extended) · Amends [ADR-0003](0003-virtual-display-vdd.md) ("drive it from the engine through VDD's own configuration interface") and [ADR-0017](0017-vdd-bundled-not-installed.md) (the same point)
 
 ## Context
 ADR-0003 left VDD's control interface to the M1 spike (R5). Read from the driver's source, `MttVDD/Driver.cpp` of release 25.7.23 (installed on the development PC) and 26.12.3 (pinned in `tools/fetch-vdd.ps1`); the points below are the same in both:

@@ -62,7 +62,8 @@ param(
     [ValidateRange(10, 3600)][int]$Seconds = 120,
     # Engine test pattern: gpu-bars (always moving) or scripted (moving 10 s / still 10 s, per-phase summary);
     # desktop: no pattern, the virtual monitor's real desktop (M1-9; frames only while something on it moves; not gated).
-    [ValidateSet('gpu-bars', 'scripted', 'desktop', IgnoreCase = $false)][string]$Pattern = 'gpu-bars',
+    # gpu-noise: like gpu-bars, but it fills the bitrate, so rate control has something to act on (#184; not gated).
+    [ValidateSet('gpu-bars', 'gpu-noise', 'scripted', 'desktop', IgnoreCase = $false)][string]$Pattern = 'gpu-bars',
     # With -Pattern desktop: the harness moves a window of its own on the virtual monitor (10 s moving, 10 s still;
     # DeskMover.cs, #103), so nobody has to drag one. It never touches other windows, the mouse or the focus.
     [switch]$MoveWindow,

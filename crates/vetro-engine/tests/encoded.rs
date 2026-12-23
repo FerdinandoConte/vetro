@@ -387,12 +387,13 @@ async fn bench_host_stages() {
     let hz: u32 = std::env::var("VETRO_BENCH_HZ").map_or(60, |s| s.parse().unwrap());
     let dir = scratch("bench");
     println!(
-        "| path | frames/s | encode p50 / p95 / p99 | capture→sent p50 / p95 / p99 | bytes/frame p50 |"
+        "| path | frames/s | encode p50 / p95 / p99 | capture→sent p50 / p95 / p99 | bytes/frame p50 | Mbit/s (cap 50) |"
     );
-    println!("|---|---|---|---|---|");
+    println!("|---|---|---|---|---|---|");
     for (name, pattern) in [
         ("M1-4 moving-bars (no codec)", TestPattern::MovingBars),
         ("M1-7 gpu-bars (hevc_qsv)", TestPattern::GpuBars),
+        ("#184 gpu-noise (hevc_qsv)", TestPattern::GpuNoise),
     ] {
         let tele = dir.join(format!("{pattern:?}.jsonl"));
         let mut e = start(
@@ -422,15 +423,19 @@ async fn bench_host_stages() {
         };
         let enc = percentiles(col("encode_start_us", "encode_end_us"));
         let send = percentiles(col("capture_us", "send_us"));
-        let bytes = percentiles(
-            lines
-                .iter()
-                .map(|l| field(l, "encoded_bytes") * 1000)
-                .collect(),
-        );
+        let sizes: Vec<u64> = lines.iter().map(|l| field(l, "encoded_bytes")).collect();
+        let mean = sizes.iter().sum::<u64>() as f64 / sizes.len() as f64;
+        let bytes = percentiles(sizes.iter().map(|b| b * 1000).collect());
         println!(
-            "| {name} | {fps:.1} | {:.2} / {:.2} / {:.2} | {:.2} / {:.2} / {:.2} | {:.0} |",
-            enc[0], enc[1], enc[2], send[0], send[1], send[2], bytes[0]
+            "| {name} | {fps:.1} | {:.2} / {:.2} / {:.2} | {:.2} / {:.2} / {:.2} | {:.0} | {:.1} |",
+            enc[0],
+            enc[1],
+            enc[2],
+            send[0],
+            send[1],
+            send[2],
+            bytes[0],
+            mean * 8.0 * fps / 1e6
         );
     }
     std::fs::remove_dir_all(&dir).unwrap();

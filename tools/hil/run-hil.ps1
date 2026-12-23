@@ -517,6 +517,19 @@ function Invoke-SelfTest {
     Ok 'a window that never moved, or moved less than once per refresh, makes the run unusable' (
         -not [Vetro.MotionPath]::Enough(0, 120, 0) -and -not [Vetro.MotionPath]::Enough(0, 120, 120) -and
         -not [Vetro.MotionPath]::Enough(7000, 120, 120) -and [Vetro.MotionPath]::Enough(7200, 120, 120) -and [Vetro.MotionPath]::Enough(8900, 120, 120))
+    # 120 s of steps, none from $From to $To (seconds): the longest pause the mover would record.
+    function Get-Pause($From, $To) {
+        $p = New-Object Vetro.Pauses
+        for ($i = 1; $i -lt 150 * 120; $i++) { if ($i -lt 150 * $From -or $i -gt 150 * $To) { $p.Add([long]($i * 1e6 / 150)) } }
+        $p.Add(120000000)
+        $p
+    }
+    $good, $short, $long, $phase, $end = (Get-Pause 0 0), (Get-Pause 43 43.9), (Get-Pause 43 44.1), (Get-Pause 40 50), (Get-Pause 105 120)
+    Ok "a good run: the planned still phases are no pause ($($good.Longest) s)" (-not $good.TooLong -and $good.Longest -lt 0.02)
+    Ok "a pause of 0.9 s is recorded and accepted ($($short.Longest) s from $($short.Start) s)" (-not $short.TooLong -and $short.Longest -gt 0.89 -and [math]::Abs($short.Start - 43) -lt 0.02)
+    Ok "a pause of 1.1 s is refused ($($long.Longest) s from $($long.Start) s)" ($long.TooLong -and $long.Longest -lt 1.13 -and [math]::Abs($long.Start - 43) -lt 0.02)
+    Ok "one whole moving phase without a move is refused, though the average is enough ($($phase.Longest) s)" ($phase.TooLong -and $phase.Longest -gt 9.8 -and $phase.Longest -lt 10 -and [Vetro.MotionPath]::Enough(7450, 120, 120))
+    Ok "a window that stops for good is refused ($($end.Longest) s from $($end.Start) s)" ($end.TooLong -and $end.Longest -gt 4.9 -and $end.Longest -lt 5)
     # The window itself, only on a CI runner: a developer's own monitors must never show it.
     if ($env:GITHUB_ACTIONS) {
         $on = [Vetro.Display]::All()[0]
@@ -552,7 +565,7 @@ function Invoke-SelfTest {
             $null = Wait-Until { $m.Moves -gt 0 -or -not $m.Running }
             [IO.File]::AppendAllText($file, 'ame","session":3,"capture_us":150}' + "`n" + (& $line 200) + (& $line 300))
             $null = Wait-Until { -not $m.Running }
-            Ok "it closes after its time ($($m.Moves) moves in $($m.Seconds) s, $($m.CpuPercent) % of one processor) $($m.Problem)" (-not $m.Running -and -not $m.Problem -and $m.Seconds -eq 3 -and $m.Moves -gt 0 -and [Vetro.DeskMover]::Where($m.Window).IsEmpty)
+            Ok "it closes after its time ($($m.Moves) moves in $($m.Seconds) s, $($m.CpuPercent) % of one processor; longest pause $($m.Pauses.Longest) s) $($m.Problem)" (-not $m.Running -and -not $m.Problem -and $m.Seconds -eq 3 -and $m.Moves -gt 0 -and $m.Pauses.Longest -gt 0 -and [Vetro.DeskMover]::Where($m.Window).IsEmpty)
             Ok 'the phases start at the first frame after the first move' ($m.ReadStart() -and $m.Session -eq 3 -and $m.StartUs -eq 200)
             $m = New-Object Vetro.DeskMover $on, $child.Handle, $file, 300
             $null = Wait-Until { $m.Moves -gt 0 -or -not $m.Running }
@@ -816,10 +829,15 @@ if ($ended) { Stop-Run 3 'La sessione si e'' chiusa durante la misura: guarda en
 }
 if ($mover) {
     if ($mover.Problem) { Stop-Run 3 "La finestra che si muove da sola si e' fermata ($($mover.Problem)): rilancia; se si ripete, scrivi a Claude." }
+    $pause = "$([math]::Round($mover.Pauses.Longest, 3)) secondi, dal secondo $([math]::Round($mover.Pauses.Start, 1)) del movimento"
+    if ($mover.Pauses.TooLong) {
+        Stop-Run 3 "La finestra che si muove da sola si e' bloccata per $pause, mentre doveva muoversi: la prova non vale. Chiudi i programmi pesanti e rilancia; se si ripete, scrivi a Claude."
+    }
     if (-not [Vetro.MotionPath]::Enough($mover.Moves, $on.Hz, $mover.Seconds)) {
         Stop-Run 3 "La finestra che si muove da sola e' rimasta ferma troppo a lungo ($($mover.Moves) spostamenti in $([int]$mover.Seconds) secondi): la prova non vale. Chiudi i programmi pesanti e rilancia; se si ripete, scrivi a Claude."
     }
     if (-not $mover.ReadStart()) { Stop-Run 3 'La finestra si e'' mossa, ma il motore non ha mandato immagini: lo schermo del PC era spento o bloccato? Sbloccalo e rilancia.' }
+    Say "La finestra si e' mossa $($mover.Moves) volte; pausa piu' lunga mentre doveva muoversi: $pause."
     $motion = [ordered]@{
         session = $mover.Session; start_us = $mover.StartUs; seconds = $mover.Seconds
         refresh_hz = $on.Hz; cpu_percent = $mover.CpuPercent

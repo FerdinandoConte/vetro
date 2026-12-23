@@ -86,6 +86,23 @@ public static class MotionPath {
     }
 }
 
+// The longest time without a move inside the moving phases; the still phases do not count, because
+// MovedSeconds stands still in them. An average (Enough) hides one long standstill.
+public class Pauses {
+    public double Longest, Start;  // seconds; Start is after the first move, still phases included
+    long last;
+
+    // A move, or the end of the motion.
+    public void Add(long us) {
+        double pause = MotionPath.MovedSeconds(us) - MotionPath.MovedSeconds(last);
+        if (pause > Longest) { Longest = pause; Start = last / 1e6; }
+        last = us;
+    }
+
+    // A second is a tenth of a phase: the frame rate of that phase would read 10 % low.
+    public bool TooLong { get { return Longest > 1; } }
+}
+
 // The window: never active, no taskbar button, and only MoveTo can move it.
 sealed class MovingWindow : Form {
     readonly Display on;
@@ -156,6 +173,7 @@ public class DeskMover {
     public string Problem;
     public double Seconds, CpuPercent;  // of one logical processor
     public int Moves;
+    public readonly Pauses Pauses = new Pauses();
     public IntPtr Window;
     public int Session;
     public long StartUs;                // the first moving frame's capture_us, by ReadStart
@@ -205,12 +223,15 @@ public class DeskMover {
                 time.Restart();
                 var last = w.Location;
                 Steps(w, timer, seconds, time, () => {
-                    var p = MotionPath.At(on.Bounds, MotionPath.MovedSeconds(time.ElapsedTicks * 1000000 / Stopwatch.Frequency)).Location;
+                    long us = time.ElapsedTicks * 1000000 / Stopwatch.Frequency;
+                    var p = MotionPath.At(on.Bounds, MotionPath.MovedSeconds(us)).Location;
                     if (p == last) return;
                     w.MoveTo(last = p);
                     Moves++;
+                    Pauses.Add(us);
                 });
                 Seconds = Math.Min(time.Elapsed.TotalSeconds, seconds);  // the last step ends a little late
+                Pauses.Add((long)(Seconds * 1e6));
                 QueryThreadCycleTime(GetCurrentThread(), out c1);
                 int mhz = (int)Microsoft.Win32.Registry.GetValue(@"HKEY_LOCAL_MACHINE\HARDWARE\DESCRIPTION\System\CentralProcessor\0", "~MHz", 1);
                 CpuPercent = (c1 - c0) / (mhz * 1e4) / Seconds;

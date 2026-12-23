@@ -19,7 +19,10 @@ object VetroCore {
         System.loadLibrary("vetro_client")
     }
 
-    /** Returns a handle, or 0 when an argument is invalid. */
+    /**
+     * Returns a handle, or 0 when an argument is invalid. [reachedBefore]: [nativePaired] was true for this
+     * [host] and [port] in an earlier session, so a PC that does not answer is retried, not a failed connection.
+     */
     @JvmStatic
     external fun nativeStart(
         surface: Surface,
@@ -32,6 +35,7 @@ object VetroCore {
         height: Int,
         refreshMhz: Int,
         densityDpi: Int,
+        reachedBefore: Boolean,
     ): Long
 
     @JvmStatic external fun nativeState(handle: Long): Int
@@ -55,6 +59,12 @@ object VetroCore {
      * row by row; null before the first. Call it when [OverlayState.shapeGeneration] changes.
      */
     @JvmStatic external fun nativeCursorShape(handle: Long): IntArray?
+
+    /**
+     * Frame rate, lost frames and p50/p99 of each latency stage over the last 5 s, two lines. It is
+     * computed here and now: call it only while the HUD shows. Null for handle 0.
+     */
+    @JvmStatic external fun nativeHud(handle: Long): String?
 
     // mDNS browse (ARCHITECTURE section 6.2, JNI browse). Hold the WifiManager.MulticastLock
     // from before nativeBrowseStart until after nativeBrowseStop, or nothing is found.

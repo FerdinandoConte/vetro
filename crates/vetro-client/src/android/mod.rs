@@ -1,5 +1,5 @@
 //! The JNI surface the Kotlin app calls (M1-6 owns the Kotlin side): starting and stopping a
-//! stream, and its touch and pen (`nativeInput`, M1-10); HUD statistics add their own later.
+//! stream, its touch and pen (`nativeInput`, M1-10), and the HUD's latency lines (`nativeHud`).
 //! The mDNS browse (`nativeBrowse*`) is in [`browse`].
 //!
 //! ```kotlin
@@ -19,13 +19,16 @@
 //!         width: Int, height: Int,       // native panel mode
 //!         refreshMhz: Int,               // e.g. 120000 for 120 Hz
 //!         densityDpi: Int,
+//!         reachedBefore: Boolean,        // nativePaired was true for this host and address in an
+//!                                        // earlier session: retry from the first attempt on
 //!     ): Long
 //!
 //!     /** One of the STATE_* values below. */
 //!     @JvmStatic external fun nativeState(handle: Long): Int
 //!
-//!     /** The host sent `Configure` at some point in this session: on a first connection the
-//!      *  pairing is confirmed, so persist the host. Stays true after the session ends. */
+//!     /** The host sent `Configure` at some point in this session, or took this device in and
+//!      *  then closed with code 4 or 5: on a first connection the pairing is confirmed, so
+//!      *  persist the host. Stays true after the session ends. */
 //!     @JvmStatic external fun nativePaired(handle: Long): Boolean
 //!
 //!     /** Stops the session and frees the handle. Call exactly once per handle, before the
@@ -44,6 +47,10 @@
 //!      *  ARGB colours row by row; null before the first. Call it when the word's shape
 //!      *  generation changes. */
 //!     @JvmStatic external fun nativeCursorShape(handle: Long): IntArray?
+//!
+//!     /** Frame rate, lost frames and per-stage latency of the last 5 s, two lines (`hud`).
+//!      *  Computed on the calling thread: call it only while the HUD shows. Null for handle 0. */
+//!     @JvmStatic external fun nativeHud(handle: Long): String?
 //! }
 //! ```
 //!
@@ -158,6 +165,7 @@ pub unsafe extern "system" fn Java_dev_vetro_app_VetroCore_nativeStart(
     height: jint,
     refresh_mhz: jint,
     density_dpi: jint,
+    reached_before: jboolean,
 ) -> jlong {
     // Arguments come from the app; check every one before anything starts.
     let parsed = (|| {
@@ -197,6 +205,7 @@ pub unsafe extern "system" fn Java_dev_vetro_app_VetroCore_nativeStart(
             host: SocketAddr::new(ip, port),
             host_fingerprint: fp,
             pair_token: token,
+            reached_before: reached_before != JNI_FALSE,
             display,
             clock: Clock::new(),
             input: Some(rx),
@@ -278,7 +287,7 @@ pub unsafe extern "system" fn Java_dev_vetro_app_VetroCore_nativePaired(
     }
     // SAFETY: guaranteed by the caller: a live `Handle` from `nativeStart`.
     let h = unsafe { &*(handle as *const Handle) };
-    if h.stats.snapshot().streaming {
+    if h.stats.snapshot().paired() {
         JNI_TRUE
     } else {
         JNI_FALSE
@@ -400,6 +409,25 @@ pub unsafe extern "system" fn Java_dev_vetro_app_VetroCore_nativeCursorShape(
         unsafe { set(env, array, 0, len, ints.as_ptr()) };
     }
     array
+}
+
+/// # Safety
+/// Called by the JVM: `env` is valid for this thread; `handle` is 0 or a value from
+/// `nativeStart` not yet passed to `nativeStop`.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_dev_vetro_app_VetroCore_nativeHud(
+    env: *mut JNIEnv,
+    _class: jclass,
+    handle: jlong,
+) -> jstring {
+    if handle == 0 {
+        return null_mut();
+    }
+    // SAFETY: guaranteed by the caller: a live `Handle` from `nativeStart`.
+    let h = unsafe { &*(handle as *const Handle) };
+    let text = h.stats.hud.text(h.clock.now_us(), &h.stats.snapshot());
+    // SAFETY: `env` is valid for this thread.
+    unsafe { browse::new_string(env, &text) }
 }
 
 fn session_thread(

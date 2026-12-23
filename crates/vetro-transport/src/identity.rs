@@ -4,7 +4,8 @@ use crate::Error;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use std::fmt;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 /// SHA-256 of a certificate's DER bytes: what pairing pins. `Display` is lowercase hex.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -61,6 +62,10 @@ const MAGIC: &[u8; 8] = b"VETROID\x01";
 const MAX_DER: usize = 16 * 1024;
 const MAX_FILE: usize = MAGIC.len() + 4 + 2 * MAX_DER;
 
+/// Held while an identity is loaded or created: of two threads that start together, the second
+/// loads what the first one wrote.
+static LOADING: Mutex<()> = Mutex::new(());
+
 impl Identity {
     /// A fresh ECDSA P-256 key pair and a self-signed certificate. Validity dates are irrelevant:
     /// peers pin the fingerprint and never check them.
@@ -79,15 +84,16 @@ impl Identity {
 
     /// Loads the identity stored at `path`, or creates one there if the file does not exist.
     ///
-    /// Writes nothing but `path` (created new, owner-only on Unix). A file that exists but does
-    /// not parse is an error, never replaced: replacing it would silently change the fingerprint
-    /// and break every pairing.
+    /// Writes nothing but `path` (owner-only on Unix), whole or not at all: through `path` +
+    /// `.tmp`, renamed. A file that exists but does not parse is an error, never replaced:
+    /// replacing it would silently change the fingerprint and break every pairing.
     ///
     /// The key is stored unencrypted. On Windows its only protection is the directory's ACL, so
     /// the caller must pass a per-user directory: the engine uses `%LOCALAPPDATA%\Vetro\`
     /// (M1-4), never ProgramData or a temp directory. On Unix (Android) a file that group or
     /// others can read is refused.
     pub fn load_or_generate(path: &Path) -> Result<Self, Error> {
+        let _one = LOADING.lock().unwrap_or_else(PoisonError::into_inner);
         match std::fs::File::open(path) {
             Ok(f) => {
                 #[cfg(unix)]
@@ -105,22 +111,40 @@ impl Identity {
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let id = Self::generate()?;
-                let mut opts = std::fs::OpenOptions::new();
-                opts.write(true).create_new(true);
-                #[cfg(unix)]
-                std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-                let mut f = opts.open(path)?;
-                let written = f.write_all(&id.to_bytes()).and_then(|()| f.sync_all());
-                if let Err(e) = written {
-                    drop(f);
-                    // Nothing was paired with this identity yet, so a half-written file can go.
-                    let _ = std::fs::remove_file(path);
-                    return Err(e.into());
-                }
+                id.create(path)?;
                 Ok(id)
             }
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Writes `path`, which does not exist, whole or not at all.
+    fn create(&self, path: &Path) -> std::io::Result<()> {
+        // Appended to the whole name: installer/hooks.nsh deletes these files by name.
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(".tmp");
+        let tmp = PathBuf::from(tmp);
+        // Left by a start that was killed here: nothing was paired with that identity.
+        let _ = std::fs::remove_file(&tmp);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        let mut f = opts.open(&tmp)?;
+        let written = f.write_all(&self.to_bytes()).and_then(|()| f.sync_all());
+        drop(f);
+        // A rename replaces the target, and a hard link, which does not, is refused to Android
+        // apps. The callers keep a second process out (`LOADING` a second thread).
+        let done = written.and_then(|()| std::fs::rename(&tmp, path));
+        if done.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        // The new name must survive a power cut too, or the next start makes another identity.
+        #[cfg(unix)]
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+        }
+        done
     }
 
     /// `MAGIC | cert_len u32 LE | cert DER | PKCS#8 key DER`.
@@ -225,6 +249,81 @@ mod tests {
         std::fs::write(&path, b"garbage").unwrap();
         assert!(Identity::load_or_generate(&path).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"garbage");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An empty directory of its own, and the identity path in it.
+    fn scratch(name: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("vetro-id-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("identity.bin");
+        (dir, path)
+    }
+
+    #[test]
+    fn a_first_write_that_stops_halfway_leaves_no_identity_file() {
+        let (dir, path) = scratch("halfway");
+        let tmp = dir.join("identity.bin.tmp");
+        // The temporary file cannot be written: the real one must not appear at all.
+        std::fs::create_dir(&tmp).unwrap();
+        assert!(Identity::load_or_generate(&path).is_err());
+        assert!(!path.exists());
+        std::fs::remove_dir(&tmp).unwrap();
+        // The app was killed while it wrote: the next start makes a whole identity and cleans up.
+        let bytes = Identity::generate().unwrap().to_bytes();
+        std::fs::write(&tmp, &bytes[..bytes.len() / 2]).unwrap();
+        let id = Identity::load_or_generate(&path).unwrap();
+        assert!(!tmp.exists());
+        let again = Identity::load_or_generate(&path).unwrap();
+        assert_eq!(again.fingerprint(), id.fingerprint());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_existing_file_is_never_replaced() {
+        let (dir, path) = scratch("existing");
+        let bytes = Identity::generate().unwrap().to_bytes();
+        std::fs::write(&path, b"").unwrap();
+        #[cfg(unix)] // a later write keeps the mode
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        // Truncated anywhere (a kill of a version before #194, a damaged disk): an error.
+        for len in [0, MAGIC.len(), bytes.len() / 2, bytes.len() - 1] {
+            std::fs::write(&path, &bytes[..len]).unwrap();
+            assert!(Identity::load_or_generate(&path).is_err(), "{len}");
+            assert_eq!(std::fs::read(&path).unwrap(), &bytes[..len]);
+        }
+        // Valid, next to another whole one that was never renamed: the first one stays.
+        std::fs::write(&path, &bytes).unwrap();
+        let other = Identity::generate().unwrap().to_bytes();
+        std::fs::write(dir.join("identity.bin.tmp"), other).unwrap();
+        Identity::load_or_generate(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn starts_at_the_same_time_share_one_identity() {
+        let (dir, path) = scratch("together");
+        let start = std::sync::Barrier::new(8);
+        let ids: Vec<_> = std::thread::scope(|s| {
+            let started: Vec<_> = (0..8)
+                .map(|_| {
+                    s.spawn(|| {
+                        start.wait();
+                        Identity::load_or_generate(&path).map(|id| id.fingerprint())
+                    })
+                })
+                .collect();
+            started.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        let stored = Identity::load_or_generate(&path).unwrap().fingerprint();
+        for id in ids {
+            assert_eq!(id.unwrap(), stored);
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

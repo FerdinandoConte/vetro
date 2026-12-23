@@ -5,6 +5,7 @@
 //! published: an AAAA record would point the client at an address nothing listens on.
 
 use mdns_sd::{IfKind, ServiceDaemon, ServiceInfo};
+use netdev::ipnet::Ipv4Net;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
@@ -24,6 +25,8 @@ pub struct Nic {
     /// The interface index (`-InterfaceIndex` of the PowerShell network cmdlets).
     pub index: u32,
     pub ip: Ipv4Addr,
+    /// Length of the subnet prefix of `ip`.
+    pub prefix: u8,
     pub up: bool,
 }
 
@@ -111,6 +114,20 @@ pub fn route_thief(nics: &[Nic], default_ip: Option<Ipv4Addr>) -> Option<&Nic> {
     other.then_some(thief)
 }
 
+/// Whether a session with `peer` runs over the USB tethering cable: `peer` is in the subnet of a
+/// tethering adapter and of no other adapter that is up. Anything unclear (a VPN, a routed
+/// address, the same subnet on two adapters) is `false`: treated as Wi-Fi, which is always safe.
+pub fn over_tether(peer: IpAddr, nics: &[Nic]) -> bool {
+    let IpAddr::V4(peer) = peer.to_canonical() else {
+        return false;
+    };
+    let mut on_link = nics
+        .iter()
+        .filter(|n| n.up && Ipv4Net::new(n.ip, n.prefix).is_ok_and(|net| net.contains(&peer)))
+        .peekable();
+    on_link.peek().is_some() && on_link.all(is_tether)
+}
+
 /// The machine's interfaces now (IPv4 only).
 pub fn interfaces() -> Vec<Nic> {
     let mut out = Vec::new();
@@ -122,6 +139,7 @@ pub fn interfaces() -> Vec<Nic> {
                 description: i.description.clone().unwrap_or_default(),
                 index: i.index,
                 ip: net.addr(),
+                prefix: net.prefix_len(),
                 up: i.is_oper_up(),
             });
         }
@@ -445,6 +463,7 @@ mod tests {
             description: String::new(),
             index: 9,
             ip: ip.parse().unwrap(),
+            prefix: 24,
             up,
         }
     }
@@ -456,6 +475,7 @@ mod tests {
             description: description.into(),
             index,
             ip: ip.parse().unwrap(),
+            prefix: 24,
             up: true,
         }
     }
@@ -481,6 +501,33 @@ mod tests {
         ] {
             assert!(!is_tether(&tether(d, "192.168.42.10", 21)), "{d}");
         }
+    }
+
+    #[test]
+    fn a_session_is_on_usb_only_when_its_peer_is_on_the_cable_alone() {
+        let wifi = nic("Wi-Fi", "192.168.1.20", true);
+        let usb = tether(RNDIS, "10.42.0.7", 21);
+        let on = |peer: &str, nics: &[Nic]| over_tether(peer.parse().unwrap(), nics);
+        let both = [wifi.clone(), usb.clone()];
+        assert!(on("10.42.0.129", &both));
+        assert!(on("::ffff:10.42.0.129", &both), "IPv4-mapped");
+        assert!(!on("192.168.1.30", &both), "Wi-Fi");
+        assert!(!on("10.42.1.129", &both), "outside the /24: routed");
+        assert!(!on("100.101.102.104", &both), "a VPN or a routed address");
+        assert!(
+            !on("fe80::1", &both),
+            "IPv6: the engine listens on IPv4 only"
+        );
+        assert!(!on("10.42.0.129", &[wifi]));
+        assert!(!on("10.42.0.129", &[]));
+        // The same subnet on both: the address does not say which link it is.
+        let same = [nic("Wi-Fi", "10.42.0.20", true), usb.clone()];
+        assert!(!on("10.42.0.129", &same));
+        assert!(!on("10.42.0.129", &[usb.clone(), same[0].clone()]));
+        // An adapter that is down does not count, on either side.
+        let wifi_down = nic("Wi-Fi", "10.42.0.20", false);
+        assert!(on("10.42.0.129", &[wifi_down, usb.clone()]));
+        assert!(!on("10.42.0.129", &[Nic { up: false, ..usb }]));
     }
 
     #[test]

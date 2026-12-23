@@ -6,6 +6,8 @@
     <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
     <!-- For the mDNS browse of M1-13: the Wi-Fi chip drops multicast replies unless a MulticastLock is held. -->
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <!-- For the WifiLock held while streaming (#153): Android requires it for any WifiLock. -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
 
     <!-- identity.bin (the tablet's private key) and the paired hosts must not leave the device:

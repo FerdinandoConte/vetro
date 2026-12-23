@@ -3,7 +3,7 @@
 
 use crate::feedback::LinkMeter;
 use proptest::prelude::*;
-use vetro_protocol::datagram::{FragmentHeader, FrameFlags};
+use vetro_protocol::datagram::{FragmentHeader, FrameFlags, FrameInfo};
 
 /// One interval of frames, `(fragments, µs between two fragments)` each, every frame's first
 /// fragment arriving `delay_us` after its capture (host clock `offset_us` ahead of the client).
@@ -110,7 +110,12 @@ proptest! {
             let at_us = 1 + k as u64;
             let out = match e {
                 Ev::Queued(id) => {
-                    t.queued(id, at_us, at_us, 0);
+                    let info = FrameInfo {
+                        frame_id: id,
+                        flags: FrameFlags::empty(),
+                        capture_ts_us: 0,
+                    };
+                    t.queued(&info, at_us, at_us, 0);
                     *queued.entry(id).or_default() += 1;
                     None
                 }
@@ -118,7 +123,7 @@ proptest! {
                 Ev::Decoded(..) => None,
                 Ev::Rendered(id) => t.rendered(id, at_us),
             };
-            if let Some(r) = out {
+            if let Some((_, r)) = out {
                 prop_assert!(r.decode_out_us != 0, "{:?}", r);
                 let n = queued.get_mut(&r.frame_id).filter(|n| **n > 0);
                 prop_assert!(n.is_some(), "{:?} reported more often than queued", r);

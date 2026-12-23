@@ -9,6 +9,7 @@
 use crate::clock::{CLOCK_SYNC_INTERVAL, Clock, ClockSync};
 use crate::decoder::{Decoder, DecoderError, DecoderEvent, DecoderEvents};
 use crate::feedback::{self, LinkMeter};
+use crate::hud::Record;
 use crate::telemetry::{FrameTimes, Stats};
 use std::future::Future;
 use std::net::SocketAddr;
@@ -35,6 +36,10 @@ pub struct Config {
     pub host_fingerprint: vetro_transport::Fingerprint,
     /// First connection only: the QR's one-time token.
     pub pair_token: Option<PairToken>,
+    /// An earlier session got an answer from this host at this address
+    /// ([`crate::telemetry::StatsSnapshot::paired`]): [`run_reconnecting`] takes a first
+    /// connection that finds nobody for a lost network, not for a wrong address.
+    pub reached_before: bool,
     /// The panel's native mode, sent in `Capabilities`.
     pub display: Display,
     /// The clock telemetry and decoder events are measured on.
@@ -124,6 +129,8 @@ fn retry(e: &Error, configured: bool, before: Option<Cause>) -> Option<Cause> {
         {
             Some(Cause::NetworkLost)
         }
+        // An answer, not a failing host: the same app would get it again.
+        Error::Transport(e) if e.is_version_mismatch() => None,
         // The host is still failing: the engine restarts, or an older one closes with code 1
         // when its encoder does not open. A rejected handshake (the device was unpaired, or the
         // pin no longer matches) will not heal by retrying.
@@ -183,10 +190,11 @@ impl Reconnect {
 /// [`run`], reconnecting after [`Error::HostError`] and after a lost network as [`Reconnect`]
 /// allows; `stop` is honoured while waiting too. Once retrying a host error, an attempt that
 /// ends before `Configure` with a connection error counts as one more failure; a rejected TLS
-/// handshake (unpaired) does not, and ends it with that error. [`Error::HostSetup`] (code 5)
-/// ends it at once, also during the retries: the PC needs fixing first. Gives
-/// [`Error::HostError`] once it gives up; a lost network is retried until it is back. While
-/// waiting and until the next `Configure`, `stats` reads as reconnecting.
+/// handshake (unpaired) or another protocol version (close code 3 too) does not, and ends it
+/// with that error. [`Error::HostSetup`] (code 5) ends it at once, also during the retries: the
+/// PC needs fixing first. Gives [`Error::HostError`] once it gives up; a lost network is retried
+/// until it is back, from the first connection on if the host was [`Config::reached_before`].
+/// While waiting and until the next `Configure`, `stats` reads as reconnecting.
 pub async fn run_reconnecting<D: Decoder>(
     client: &Client,
     cfg: &Config,
@@ -197,12 +205,18 @@ pub async fn run_reconnecting<D: Decoder>(
     tokio::pin!(stop);
     let mut policy = Reconnect::default();
     let mut cfg = cfg.clone();
-    let mut cause = None;
+    let mut cause = cfg.reached_before.then_some(Cause::NetworkLost);
     loop {
         let mut configured = None;
         let r = run_session(client, &cfg, decoder, stats, &mut stop, &mut configured).await;
         cause = match &r {
-            Err(e) => retry(e, configured.is_some(), cause),
+            Err(e) => {
+                // The host closes with these codes only once it has redeemed the token.
+                if matches!(e, Error::HostError | Error::HostSetup) {
+                    stats.set_accepted();
+                }
+                retry(e, configured.is_some(), cause)
+            }
             Ok(_) => None,
         };
         let wait = match cause {
@@ -286,7 +300,7 @@ async fn run_session<D: Decoder>(
         tokio::join!(
             forward(control_tx, ctl_rx),
             forward(telemetry_tx, tel_rx),
-            drain_host_telemetry(&link),
+            host_telemetry(&link, stats),
             async {
                 match &cfg.input {
                     Some(rx) => crate::input::forward(rx, input_tx).await,
@@ -390,7 +404,7 @@ async fn run_session<D: Decoder>(
                                         completed = Some(info);
                                         let decode_in_us = clock.now_us();
                                         if decoder.decode(&info, frame.data).map_err(Error::Decoder)? {
-                                            times.queued(info.frame_id, received_us, decode_in_us, frame.fec_recovered);
+                                            times.queued(&info, received_us, decode_in_us, frame.fec_recovered);
                                         } else {
                                             stats.decoder_drop();
                                             v.keys.want(info.frame_id);
@@ -529,7 +543,9 @@ fn on_event(
         DecoderEvent::Rendered { frame_id, at_us } => times.rendered(frame_id, at_us),
         DecoderEvent::Error(e) => return Err(Error::Decoder(e)),
     };
-    if let Some(t) = done {
+    if let Some((capture_us, t)) = done {
+        let times = t.clone();
+        stats.hud.record(Record::Client { capture_us, times });
         queue_tel(tel, TelemetryMessage::ClientFrame(t), drops);
     }
     Ok(())
@@ -562,10 +578,12 @@ impl Video {
 /// decoder dropped a frame (its id), and when the first complete frame after `Configure` is not a
 /// keyframe (its id − 1: the keyframe before it never arrived).
 ///
-/// Requests are suppressed for one RTT (at least one frame interval) after the previous one: a
-/// frame lost in that time left the host before the request arrived, so the keyframe that
-/// answers it repairs that loss too. A request that does not fit the control queue stays wanted
-/// and is retried on the next check.
+/// At most one request per RTT (at least one frame interval). A frame lost in that time should
+/// have left the host before the request arrived, so the keyframe that answers it repairs that
+/// loss too. But the RTT estimate can be too high and the lost frame can be that very keyframe
+/// (#174), so the loss stays wanted until a newer keyframe completes, and is asked for
+/// [`ANSWER_INTERVALS`] after the window. A request that does not fit the control queue stays
+/// wanted and is retried on the next check.
 struct Keys {
     interval_us: u64,
     seen_lost: u64,
@@ -573,8 +591,14 @@ struct Keys {
     need_key: bool,
     /// Frame id to request; the newest wins.
     want: Option<u32>,
+    /// `want` was lost inside the window: the keyframe on its way probably repairs it.
+    covered: bool,
     last_sent_us: Option<u64>,
 }
+
+/// How long past the RTT a covered loss waits for its keyframe, in frame intervals: the next
+/// frame's turn, its encoding, a large frame's transfer, and one to spare.
+const ANSWER_INTERVALS: u64 = 4;
 
 impl Keys {
     fn new(interval_us: u64) -> Self {
@@ -583,12 +607,16 @@ impl Keys {
             seen_lost: 0,
             need_key: true,
             want: None,
+            covered: false,
             last_sent_us: None,
         }
     }
 
     fn want(&mut self, id: u32) {
-        self.want = Some(id);
+        if self.want.is_none_or(|w| newer(id, w)) {
+            self.want = Some(id);
+        }
+        self.covered = false;
     }
 
     /// Turns the reassembler's loss counter into a wanted request.
@@ -604,9 +632,13 @@ impl Keys {
         self.seen_lost = lost;
     }
 
-    /// A frame completed: the first one of a stream must be a keyframe.
+    /// A frame completed. A keyframe repairs every older loss; the first frame of a stream must
+    /// be one.
     fn completed(&mut self, info: &FrameInfo) {
-        if std::mem::take(&mut self.need_key) && !info.flags.contains(FrameFlags::KEYFRAME) {
+        let first = std::mem::take(&mut self.need_key);
+        if info.flags.contains(FrameFlags::KEYFRAME) {
+            self.want = self.want.filter(|&w| !newer(info.frame_id, w));
+        } else if first {
             self.want(info.frame_id.wrapping_sub(1));
         }
     }
@@ -616,17 +648,23 @@ impl Keys {
     fn flush(&mut self, now_us: u64, rtt_us: u64, request: &impl Fn(u32) -> bool) {
         let Some(id) = self.want else { return };
         let window = rtt_us.max(self.interval_us);
-        let ready = self
-            .last_sent_us
-            .is_none_or(|t| now_us.saturating_sub(t) >= window);
-        if !ready {
-            // A request went out within the window: its keyframe covers this one.
-            self.want = None;
-        } else if request(id) {
+        let since = self.last_sent_us.map(|t| now_us.saturating_sub(t));
+        self.covered |= since.is_some_and(|s| s < window);
+        let grace = if self.covered {
+            self.interval_us.saturating_mul(ANSWER_INTERVALS)
+        } else {
+            0
+        };
+        if since.is_none_or(|s| s >= window.saturating_add(grace)) && request(id) {
             self.last_sent_us = Some(now_us);
             self.want = None;
         }
     }
+}
+
+/// Frame `a` is newer than `b` (wrapping ids).
+fn newer(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) > 0
 }
 
 /// Writes queued messages to a stream until the queue closes or the stream fails.
@@ -638,11 +676,16 @@ async fn forward<M: StreamMessage>(mut tx: MsgSender<M>, mut rx: mpsc::Receiver<
     }
 }
 
-/// Reads and discards the host's per-frame telemetry (the HUD and HIL use it later, M1-6 and
-/// M1-11). It must be read: an unread stream holds connection flow-control credit.
-async fn drain_host_telemetry(link: &ClientLink) {
+/// Reads the host's per-frame times for the HUD. An engine that sends none (#168) leaves the
+/// host's stages unknown. It must be read in any case: an unread stream holds connection
+/// flow-control credit.
+async fn host_telemetry(link: &ClientLink, stats: &Stats) {
     if let Ok(mut rx) = link.accept_telemetry().await {
-        while let Ok(Some(_)) = rx.recv().await {}
+        while let Ok(Some(m)) = rx.recv().await {
+            if let TelemetryMessage::HostFrame(h) = m {
+                stats.hud.record(Record::Host(h));
+            }
+        }
     }
 }
 
@@ -678,7 +721,9 @@ mod tests {
         queue_tel(&tel, m(), &drops);
         assert_eq!(drops.load(Relaxed), 1);
     }
-    use std::cell::RefCell;
+    use proptest::prelude::*;
+    use std::cell::{Cell, RefCell};
+    use vetro_protocol::Fragmenter;
 
     /// A `request` that records what it was asked and answers `queued`.
     fn recorder(queued: bool, log: &RefCell<Vec<u32>>) -> impl Fn(u32) -> bool + '_ {
@@ -714,20 +759,40 @@ mod tests {
     }
 
     #[test]
-    fn requests_inside_the_window_are_suppressed() {
+    fn a_loss_inside_the_window_waits_for_the_keyframe_on_its_way() {
         let log = RefCell::new(Vec::new());
+        let ask = recorder(true, &log);
         let mut k = Keys::new(1_000);
         k.want(1);
-        k.flush(0, 0, &recorder(true, &log));
+        k.flush(0, 0, &ask);
         k.want(2);
-        k.flush(500, 0, &recorder(true, &log));
-        assert_eq!(k.want, None, "covered by the pending keyframe");
-        k.want(3);
-        k.flush(900, 2_000, &recorder(true, &log));
-        assert_eq!(k.want, None, "the window is at least one RTT");
+        k.flush(900, 0, &ask);
+        k.flush(4_999, 0, &ask);
+        assert_eq!(*log.borrow(), [1], "the window, then four intervals");
+        k.completed(&info(3, true));
+        k.flush(5_000, 0, &ask);
+        assert_eq!(*log.borrow(), [1], "keyframe 3 repaired it");
+
         k.want(4);
-        k.flush(2_000, 2_000, &recorder(true, &log));
-        assert_eq!(*log.borrow(), [1, 4]);
+        k.flush(5_000, 0, &ask);
+        k.want(5);
+        k.flush(5_900, 2_000, &ask);
+        k.completed(&info(6, false));
+        k.flush(10_999, 2_000, &ask);
+        assert_eq!(*log.borrow(), [1, 4], "the window is at least one RTT");
+        k.flush(11_000, 2_000, &ask);
+        assert_eq!(*log.borrow(), [1, 4, 5], "no keyframe came: asked again");
+
+        // A new loss after the window is asked for at once.
+        k.want(7);
+        k.flush(13_000, 2_000, &ask);
+        assert_eq!(*log.borrow(), [1, 4, 5, 7]);
+        // A keyframe repairs only what is older.
+        k.want(9);
+        k.flush(13_500, 2_000, &ask);
+        k.completed(&info(8, true));
+        k.flush(19_000, 2_000, &ask);
+        assert_eq!(*log.borrow(), [1, 4, 5, 7, 9]);
     }
 
     #[test]
@@ -740,6 +805,68 @@ mod tests {
         let mut k = Keys::new(1_000);
         k.completed(&info(7, false));
         assert_eq!(k.want, Some(6));
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 512, ..ProptestConfig::default() })]
+
+        /// C-8 (#174): whatever is lost or refused by the decoder, and however wrong the RTT
+        /// estimate is, once the losses stop the decoder has a keyframe newer than all of them.
+        /// Two requests are never closer than max(RTT estimate, one frame interval).
+        #[test]
+        fn c8_every_loss_ends_in_a_keyframe(
+            // Per frame: 0 and 1 lost, 2 refused by the decoder; the RTT estimate in intervals.
+            fates in proptest::collection::vec((0u8..8, 0u64..60), 1..120),
+            delay in 0u64..6, // one way, in intervals
+        ) {
+            const T: u64 = 1_000; // one frame interval at 1000 Hz
+            let calm = (7, fates.last().unwrap().1);
+            // The longest wait for a request, then its keyframe's way back.
+            let frames = fates.into_iter().chain(std::iter::repeat_n(calm, 90));
+            let (now, sent) = (Cell::new((0, 0)), RefCell::new(Vec::new()));
+            let request = |_: u32| {
+                sent.borrow_mut().push(now.get());
+                true
+            };
+            let mut keys = Keys::new(T);
+            let mut reassembler = Reassembler::new(ReassemblerConfig::for_refresh(1_000_000));
+            let (mut fragmenter, stats) = (Fragmenter::new(), Stats::default());
+            let (mut answered, mut decodable) = (0, false);
+            for (id, (fate, rtt)) in (0u32..).zip(frames) {
+                let at = u64::from(id) * T;
+                now.set((at, rtt * T));
+                // The host makes one keyframe for all requests that reached it since the last.
+                let reached = sent.borrow().iter().filter(|s| s.0 + 2 * delay * T < at).count();
+                let key = id == 0 || reached > answered;
+                answered = reached;
+                if fate > 1 {
+                    let info = info(id, key);
+                    let d = fragmenter.fragment(info, &[7], 1200, 0).unwrap().next().unwrap();
+                    let Ok(Datagram::Video { header, payload }) = decode_datagram(d) else {
+                        panic!("a video fragment");
+                    };
+                    let whole = reassembler.push(at, &header, payload).unwrap();
+                    prop_assert!(matches!(whole, PushOutcome::Complete(_)));
+                    if fate == 2 {
+                        keys.want(id);
+                    }
+                    keys.observe(&reassembler, &stats);
+                    keys.completed(&info);
+                    keys.flush(at, rtt * T, &request);
+                }
+                decodable = fate > 2 && (decodable || key);
+                // The expire tick, between two frames.
+                let tick = at + T / 2;
+                now.set((tick, rtt * T));
+                reassembler.expire(tick);
+                keys.observe(&reassembler, &stats);
+                keys.flush(tick, rtt * T, &request);
+            }
+            prop_assert!(decodable, "requests (µs, RTT): {:?}", sent.borrow());
+            for w in sent.borrow().windows(2) {
+                prop_assert!(w[1].0 - w[0].0 >= w[1].1.max(T), "{w:?}");
+            }
+        }
     }
 
     #[test]
@@ -779,8 +906,17 @@ mod tests {
     #[test]
     fn only_a_host_error_or_a_lost_network_is_retried() {
         use Cause::{HostError, NetworkLost};
+        use vetro_protocol::version::{PROTOCOL_VERSION, VersionMismatch};
         use vetro_transport::Error as T;
+        use vetro_transport::close_code;
         let every = [None, Some(HostError), Some(NetworkLost)];
+        let closed_with = |code: u32| {
+            let close = quinn::ApplicationClose {
+                error_code: code.into(),
+                reason: Default::default(),
+            };
+            Error::from(T::from(quinn::ConnectionError::ApplicationClosed(close)))
+        };
         let lost = || Error::Transport(T::Timeout);
         for before in every {
             for configured in [false, true] {
@@ -792,6 +928,11 @@ mod tests {
                 for e in [
                     Error::HostSetup,
                     Error::NotPaired,
+                    Error::Transport(T::VersionMismatch(VersionMismatch {
+                        local: PROTOCOL_VERSION,
+                        remote: PROTOCOL_VERSION,
+                    })),
+                    closed_with(close_code::VERSION_MISMATCH),
                     Error::Protocol("test"),
                     Error::Decoder(DecoderError {
                         what: "test",
@@ -814,6 +955,10 @@ mod tests {
         assert_eq!(retry(&answer, true, Some(NetworkLost)), None);
         assert_eq!(retry(&answer, false, Some(NetworkLost)), None);
         assert_eq!(retry(&answer, false, Some(HostError)), Some(HostError));
+        // An older engine whose encoder does not open closes with code 1: still failing.
+        let older = closed_with(close_code::PROTOCOL_ERROR);
+        assert_eq!(retry(&older, false, Some(HostError)), Some(HostError));
+        assert_eq!(retry(&older, true, Some(HostError)), None);
     }
 
     #[test]

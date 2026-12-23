@@ -13,6 +13,22 @@ The first time the engine runs (and again for every copy of it started from a ne
 3. If you closed the prompt or pressed Cancel, Windows blocks that copy of the engine and the tablet shows "Connection failed". Open Windows Security, Firewall & network protection, **Allow an app through firewall**, press **Change settings** (administrator prompt), find `vetro-engine` and tick **Private** only. If it is not listed, start the engine again and answer the prompt.
 4. USB tethering is different: Windows makes the cable a new Public network at every tethering session, so the cable gets its own firewall rule instead (engine only, UDP only, Public only, the tethering adapter only, local subnet only), created once by the owner (GUIDA section 14 quater, [ADR-0023](adr/0023-tethering-firewall-rule.md)). A `-Transport usb` HIL run prints the exact line when the rule is missing.
 
+## The Status tab says "Engine stopped"
+
+The installed Vetro window starts the engine by itself, and again if it crashes. The line under "Engine stopped" says what is going on:
+
+- **"Vetro is starting the engine"** or **"... is starting it again"**: wait. An engine that always fails is started 5 times in about a minute.
+- **"Vetro started the engine 5 times and it did not stay on: ..."**: fix the reason it names, then quit Vetro from its tray icon (right click, **Quit tray**) and open it again. The usual reasons:
+  - **the Virtual Display Driver is not installed or is disabled**: see "The PC is not ready for this tablet" below.
+  - **only one usage of each socket address** (in the language of your Windows): another program, often a Vetro engine started from a terminal, uses port 47800. Close it.
+  - **`paired.json`: ... fix or delete it**: the list of paired tablets is damaged. Delete that file and pair again.
+  - **it gave no reason (exit code: ...)**: the engine crashed. Open an issue with that code.
+- **"Start the Vetro engine; this window connects by itself"**: the engine was closed on purpose (Ctrl+C in its window), or this is a development build. Start it, or quit Vetro and open it again.
+
+To keep the engine off, quit Vetro from its tray icon first and then end `vetro-engine` in Task Manager. The other way round, Vetro starts it again.
+
+If the engine crashed while the tablet was connected, the virtual monitor can stay on the desktop until the engine is back, and the engine then removes it. If it cannot start, press **Win+P** and choose **PC screen only**.
+
 ## The tablet shows "Connection failed"
 
 Full text: "Connection failed. Check the Wi-Fi, the address and that the PC engine is running." The tablet could not reach the engine, or lost it. Check in this order:

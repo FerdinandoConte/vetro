@@ -235,6 +235,7 @@ impl Engine {
             pairing: false,
             session: None,
             problem: None,
+            stopping: false,
             devices: devices(&host.paired()),
         };
         let (kick, kick_rx) = mpsc::channel(1);
@@ -372,6 +373,8 @@ impl Engine {
             }
         }
 
+        // First, so that it is out before the pipe goes: the tray does not start this engine again.
+        self.shared.publish(|st| st.stopping = true);
         acceptor.abort();
         self.with_monitor(Display::remove_now).await;
         if let Some(a) = advertiser {

@@ -113,6 +113,18 @@ impl Error {
             _ => false,
         }
     }
+
+    /// The two sides speak different protocol versions: found here, or by the peer (close code
+    /// 3). Trying again cannot help.
+    pub fn is_version_mismatch(&self) -> bool {
+        match self {
+            Self::VersionMismatch(_) => true,
+            Self::Connection(quinn::ConnectionError::ApplicationClosed(c)) => {
+                c.error_code == close_code::VERSION_MISMATCH.into()
+            }
+            _ => false,
+        }
+    }
 }
 
 impl core::fmt::Display for Error {
@@ -294,6 +306,14 @@ mod tests {
                 ),
             }
         }
+    }
+
+    #[test]
+    fn only_close_code_3_is_a_version_mismatch() {
+        for code in (0..=6).chain([(1 << 32) | 3]) {
+            assert_eq!(closed_with(code).is_version_mismatch(), code == 3, "{code}");
+        }
+        assert!(!Error::Timeout.is_version_mismatch());
     }
 
     #[test]

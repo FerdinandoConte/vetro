@@ -1,8 +1,9 @@
 //! Client core against a real `vetro-transport` host over 127.0.0.1, with a mock decoder.
 
-use std::net::SocketAddr;
-use std::sync::Arc;
-use std::time::Duration;
+use std::net::{SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use vetro_client::clock::Clock;
@@ -615,6 +616,24 @@ async fn a_code_5_close_ends_at_once_without_a_retry() {
 #[tokio::test]
 async fn a_code_5_close_during_the_retries_ends_them() {
     // Code 4, then the retry finds the driver gone: no more attempts.
+    let r = closed_at_the_first_retry(close_code::HOST_SETUP).await;
+    assert!(matches!(r, Err(Error::HostSetup)), "{r:?}");
+}
+
+#[tokio::test]
+async fn another_version_during_the_retries_ends_them() {
+    // Code 4, then the engine is replaced by one of another version (#176): not 5 retries and a
+    // host error, but the failed connection it is.
+    let r = closed_at_the_first_retry(close_code::VERSION_MISMATCH).await;
+    assert!(
+        matches!(&r, Err(Error::Transport(e)) if e.is_version_mismatch()),
+        "{r:?}"
+    );
+}
+
+/// The host closes a running session with code 4 and the first retry with `code`; then it
+/// accepts nothing more. The client's result.
+async fn closed_at_the_first_retry(code: u32) -> Result<End, Error> {
     let rig = Rig::new(true);
     let run = spawn(&rig, rig.config(None), vec![], None, true);
     let h = configured(&rig, &run).await;
@@ -626,9 +645,8 @@ async fn a_code_5_close_during_the_retries_ends_them() {
         within(h.control_rx.recv()).await.unwrap(),
         Some(ControlMessage::Capabilities(_))
     ));
-    h.close(close_code::HOST_SETUP);
-    let r = within(run.task).await.unwrap();
-    assert!(matches!(r, Err(Error::HostSetup)), "{r:?}");
+    h.close(code);
+    within(run.task).await.unwrap()
 }
 
 #[tokio::test]
@@ -697,6 +715,74 @@ async fn a_lost_frame_is_requested_as_a_keyframe_with_its_id() {
     assert_eq!(keyframe_request(&rig, &mut h).await, 5);
     let s = run.stats.snapshot();
     assert_eq!((s.frames_lost, s.keyframe_requests), (1, 1));
+}
+
+/// A UDP relay to `host` that holds each packet for `delay_ms`, in order, both ways. Its threads
+/// end with the process.
+fn slow_link(host: SocketAddr, delay_ms: Arc<AtomicU64>) -> SocketAddr {
+    let front = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let back = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = front.local_addr().unwrap();
+    let client = Arc::new(Mutex::new(None));
+    for up in [true, false] {
+        let (from, to) = if up { (&front, &back) } else { (&back, &front) };
+        let (from, to) = (from.try_clone().unwrap(), to.try_clone().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel::<(Instant, Vec<u8>)>();
+        let (seen, dest, delay_ms) = (client.clone(), client.clone(), delay_ms.clone());
+        std::thread::spawn(move || {
+            let mut buf = vec![0; 65_536];
+            loop {
+                // Windows reports a closed peer port as an error on the next receive.
+                if let Ok((n, peer)) = from.recv_from(&mut buf) {
+                    if up {
+                        *seen.lock().unwrap() = Some(peer);
+                    }
+                    let _ = tx.send((Instant::now(), buf[..n].to_vec()));
+                }
+            }
+        });
+        std::thread::spawn(move || {
+            for (at, packet) in rx {
+                let due = at + Duration::from_millis(delay_ms.load(Relaxed));
+                std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                let dest = if up {
+                    Some(host)
+                } else {
+                    *dest.lock().unwrap()
+                };
+                if let Some(dest) = dest {
+                    let _ = to.send_to(&packet, dest);
+                }
+            }
+        });
+    }
+    addr
+}
+
+/// #174: the link was slow and no longer is, so the RTT estimate is still far too high when the
+/// keyframe that answers a request is lost. Nothing else is lost, so only the client's memory of
+/// that loss can bring another request.
+#[tokio::test]
+async fn a_lost_answer_is_asked_for_again_when_the_rtt_estimate_is_too_high() {
+    let rig = Rig::new(true);
+    let delay_ms = Arc::new(AtomicU64::new(150));
+    let cfg = Config {
+        host: slow_link(rig.addr, delay_ms.clone()),
+        ..rig.config(None)
+    };
+    let mut run = spawn(&rig, cfg, vec![], None, false);
+    let mut h = configured_at(&rig, &run, 120_000).await;
+    delay_ms.store(0, Relaxed);
+
+    let mut frag = Fragmenter::new();
+    send(&h, &mut frag, 0, 0);
+    send(&h, &mut frag, 9, 0);
+    expect_frames(&mut run, [0, 9]).await;
+    assert_eq!(keyframe_request(&rig, &mut h).await, 8);
+    // Keyframe 10, the answer, never arrives.
+    send(&h, &mut frag, 11, 0);
+    expect_frames(&mut run, [11]).await;
+    assert_eq!(keyframe_request(&rig, &mut h).await, 10);
 }
 
 #[tokio::test]

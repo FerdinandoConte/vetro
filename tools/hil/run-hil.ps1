@@ -9,7 +9,8 @@
   Steps: check the tablet, adb, gh and FFmpeg; build the engine, the analyser, the loopback bench
   (PC and tablet) and the APK, each only when tools/idle-guard.ps1 says no pause; install the APK
   and push the bench; wait until the PC is idle (bench_ok); run the ADR-0006 loopback bench on the
-  PC and on the tablet; start the engine with the GPU test pattern (-Pattern) and a pairing code, open the
+  PC and on the tablet, and with -TransportProbe the cross-device probe between them; start the
+  engine with the GPU test pattern (-Pattern) and a pairing code, open the
   code on the tablet (the owner taps Pair); measure for -Seconds; stop the engine; check the
   machine again; record run.json (commit, pattern, setup); analyse; post.
 
@@ -62,6 +63,8 @@ param(
     [switch]$NoPost,
     # ADR-0018: gate runs last 120 s (about 14 400 frames at 120 fps, 144 behind the p99).
     [ValidateRange(10, 3600)][int]$Seconds = 120,
+    # ADR-0006: seconds of the cross-device probe, QUIC against raw UDP from the PC to the tablet (README); 0: no probe.
+    [ValidateRange(0, 1200)][int]$TransportProbe = 0,
     # Engine test pattern: gpu-bars (always moving) or scripted (moving 10 s / still 10 s, per-phase summary);
     # desktop: no pattern, the virtual monitor's real desktop (M1-9; frames only while something on it moves; not gated).
     # gpu-noise: like gpu-bars, but it fills the bitrate, so rate control has something to act on (#184; not gated).
@@ -296,6 +299,17 @@ function Get-WifiBand([string[]]$Lines) {
     [pscustomobject]@{ Band = $null; Mhz = $null }
 }
 
+# The tablet's IPv4 on the link under test, from "adb shell ip -4 -o addr" ("25: wlan0    inet 192.168.1.30/24 ...").
+# Nothing when there is none or more than one. It only goes to the probe, never to the screen or a file.
+function Get-TabletIp([string[]]$Lines, [string]$Link) {
+    $nic = if ($Link -eq 'usb') { '(?:rndis|ncm|usb)\d+' } else { 'wlan\d+' }
+    $ips = @(foreach ($l in @($Lines)) { if ($l -match "^\d+:\s+$nic\s+inet\s+(\d{1,3}(?:\.\d{1,3}){3})/") { $Matches[1] } })
+    if ($ips.Count -eq 1) { $ips[0] }
+}
+
+# adb names the device in its errors ("device '<serial>' not found").
+filter Hide-Serial([string]$Id) { "$_".Replace($Id, '<tablet>') }
+
 function Limit([string]$Text) { if ($Text.Length -gt 120) { $Text.Substring(0, 120) } else { $Text } }
 
 # Dirty means a changed tracked file; untracked files (notes, review checkouts) build nothing here (#115).
@@ -450,6 +464,11 @@ function Invoke-SelfTest {
     Ok 'Wi-Fi bands: 2437 MHz is 2.4 GHz, 5885 is 5 GHz, 5955 is 6 GHz' ((Get-WifiBand @('Frequency: 2437MHz')).Band -eq '2.4 GHz' -and (Get-WifiBand @('Frequency: 5885MHz')).Band -eq '5 GHz' -and (Get-WifiBand @('Frequency: 5955MHz')).Band -eq '6 GHz')
     $w = Get-WifiBand @('Wifi is enabled', 'Wifi is not connected')
     Ok 'tablet not on Wi-Fi: no band' ($null -eq $w.Band -and $null -eq $w.Mhz)
+    $addr = @('1: lo    inet 127.0.0.1/8 scope host lo\       valid_lft forever', '25: wlan0    inet 192.168.1.30/24 brd 192.168.1.255 scope global wlan0\       valid_lft forever',
+        '31: rndis0    inet 192.168.42.129/24 brd 192.168.42.255 scope global rndis0\       valid_lft forever')
+    Ok 'the probe goes to the tablet''s address on the link under test' ((Get-TabletIp $addr 'wifi') -eq '192.168.1.30' -and (Get-TabletIp $addr 'usb') -eq '192.168.42.129')
+    Ok 'no address, or two on the same kind of link: no probe' (-not (Get-TabletIp $addr[0, 1] 'usb') -and -not (Get-TabletIp ($addr + '26: wlan1    inet 192.168.1.31/24 scope global wlan1') 'wifi'))
+    Ok 'an adb error goes to a file without the serial' (("adb.exe: device 'R52T0000ABC' not found" | Hide-Serial 'R52T0000ABC') -eq "adb.exe: device '<tablet>' not found")
     Ok 'a long setup value is cut to 120 characters' ((Limit ('x' * 200)).Length -eq 120 -and (Limit 'abc') -eq 'abc')
 
     # #115 (PR #116): an untracked file is no "-dirty" commit; a changed tracked file is. A scratch repository.
@@ -495,6 +514,22 @@ function Invoke-SelfTest {
         }
         Ok "the window stays inside $b, moves in every frame of a moving phase and never in a still one" (($outside + $stuck + $stillMoves + $lateMoves) -eq 0)
     }
+    Ok 'a window that never moved, or moved less than once per refresh, makes the run unusable' (
+        -not [Vetro.MotionPath]::Enough(0, 120, 0) -and -not [Vetro.MotionPath]::Enough(0, 120, 120) -and
+        -not [Vetro.MotionPath]::Enough(7000, 120, 120) -and [Vetro.MotionPath]::Enough(7200, 120, 120) -and [Vetro.MotionPath]::Enough(8900, 120, 120))
+    # 120 s of steps, none from $From to $To (seconds): the longest pause the mover would record.
+    function Get-Pause($From, $To) {
+        $p = New-Object Vetro.Pauses
+        for ($i = 1; $i -lt 150 * 120; $i++) { if ($i -lt 150 * $From -or $i -gt 150 * $To) { $p.Add([long]($i * 1e6 / 150)) } }
+        $p.Add(120000000)
+        $p
+    }
+    $good, $short, $long, $phase, $end = (Get-Pause 0 0), (Get-Pause 43 43.9), (Get-Pause 43 44.1), (Get-Pause 40 50), (Get-Pause 105 120)
+    Ok "a good run: the planned still phases are no pause ($($good.Longest) s)" (-not $good.TooLong -and $good.Longest -lt 0.02)
+    Ok "a pause of 0.9 s is recorded and accepted ($($short.Longest) s from $($short.Start) s)" (-not $short.TooLong -and $short.Longest -gt 0.89 -and [math]::Abs($short.Start - 43) -lt 0.02)
+    Ok "a pause of 1.1 s is refused ($($long.Longest) s from $($long.Start) s)" ($long.TooLong -and $long.Longest -lt 1.13 -and [math]::Abs($long.Start - 43) -lt 0.02)
+    Ok "one whole moving phase without a move is refused, though the average is enough ($($phase.Longest) s)" ($phase.TooLong -and $phase.Longest -gt 9.8 -and $phase.Longest -lt 10 -and [Vetro.MotionPath]::Enough(7450, 120, 120))
+    Ok "a window that stops for good is refused ($($end.Longest) s from $($end.Start) s)" ($end.TooLong -and $end.Longest -gt 4.9 -and $end.Longest -lt 5)
     # The window itself, only on a CI runner: a developer's own monitors must never show it.
     if ($env:GITHUB_ACTIONS) {
         $on = [Vetro.Display]::All()[0]
@@ -502,37 +537,45 @@ function Invoke-SelfTest {
         $line = { param($us) '{"type":"host_frame","session":3,"frame_id":1,"keyframe":false,"capture_us":' + $us + ',"encode_start_us":1}' + "`n" }
         # Stands for the engine; like it, without a console window (which would take the focus).
         function Start-Sleeper {
-            [System.Diagnostics.Process]::Start((New-Object System.Diagnostics.ProcessStartInfo 'powershell', '-NoProfile -Command Start-Sleep 60' -Property @{ UseShellExecute = $false; CreateNoWindow = $true }))
+            [System.Diagnostics.Process]::Start((New-Object System.Diagnostics.ProcessStartInfo 'powershell', '-NoProfile -Command Start-Sleep 600' -Property @{ UseShellExecute = $false; CreateNoWindow = $true }))
+        }
+        # Waits for what the next check needs, however slow the runner is, and returns the seconds it took. The
+        # limit only ends a test that hangs: the check after it then fails and prints the state.
+        function Wait-Until([scriptblock]$Done) {
+            $t = [System.Diagnostics.Stopwatch]::StartNew()
+            while (-not (& $Done) -and $t.Elapsed.TotalSeconds -lt 60) { Start-Sleep -Milliseconds 20 }
+            [math]::Round($t.Elapsed.TotalSeconds, 2)
         }
         $child = Start-Sleeper
         try {
             [IO.File]::WriteAllText($file, (& $line 100) + '{"type":"host_fr')
             $front = [Vetro.DeskMover]::Foreground()
-            $m = New-Object Vetro.DeskMover $on, $child.Handle, $file, 3
-            Start-Sleep -Milliseconds 1500
-            [IO.File]::AppendAllText($file, 'ame","session":3,"capture_us":150}' + "`n" + (& $line 200) + (& $line 300))
+            $m = New-Object Vetro.DeskMover $on, $child.Handle, $file, 300
+            $late = Wait-Until { $m.Moves -gt 0 -or -not $m.Running }
             $at = [Vetro.DeskMover]::Where($m.Window)
-            Start-Sleep -Milliseconds 300
+            $null = Wait-Until { [Vetro.DeskMover]::Where($m.Window) -ne $at }
             $then = [Vetro.DeskMover]::Where($m.Window)
-            Ok "the window moves inside its monitor ($at, then $then, in $($on.Bounds)) $($m.Problem)" ($on.Bounds.Contains($at) -and $on.Bounds.Contains($then) -and $at -ne $then -and $at.Width -eq [int][math]::Floor($on.Bounds.Width / 2))
+            Ok "the window moves inside its monitor ($at, then $then, in $($on.Bounds); first move after $late s, $($m.Moves) moves) $($m.Problem)" ($on.Bounds.Contains($at) -and $on.Bounds.Contains($then) -and $at -ne $then -and $at.Width -eq [int][math]::Floor($on.Bounds.Width / 2) -and $then.Size -eq $at.Size)
             $now = [Vetro.DeskMover]::Foreground()
             Ok "it does not take the focus (before: $front, now: $now; the window: $($m.Window) of process $PID)" ($now -eq $front)
-            Start-Sleep -Seconds 3
-            Ok "it closes after its time ($($m.Moves) moves in $($m.Seconds) s, $($m.CpuPercent) % of one processor) $($m.Problem)" (-not $m.Running -and -not $m.Problem -and $m.Seconds -eq 3 -and $m.Moves -gt 60 -and [Vetro.DeskMover]::Where($m.Window).IsEmpty)
-            Ok 'the phases start at the first frame after the first move' ($m.ReadStart() -and $m.Session -eq 3 -and $m.StartUs -eq 200)
-            $m = New-Object Vetro.DeskMover $on, $child.Handle, $file, 60
-            Start-Sleep -Seconds 1
             Ok 'no frame after the first move: no start' ($m.Running -and -not $m.ReadStart())
             $m.Stop()
-            Ok 'it closes when told' ([Vetro.DeskMover]::Where($m.Window).IsEmpty)
-            $m = New-Object Vetro.DeskMover $on, $child.Handle, $file, 60
-            Start-Sleep -Seconds 1
-            $child.Kill(); Start-Sleep -Seconds 1
-            Ok 'it closes when the engine exits' (-not $m.Running -and [Vetro.DeskMover]::Where($m.Window).IsEmpty)
+            Ok "it closes when told $($m.Problem)" (-not $m.Problem -and [Vetro.DeskMover]::Where($m.Window).IsEmpty)
+            $m = New-Object Vetro.DeskMover $on, $child.Handle, $file, 3
+            $null = Wait-Until { $m.Moves -gt 0 -or -not $m.Running }
+            [IO.File]::AppendAllText($file, 'ame","session":3,"capture_us":150}' + "`n" + (& $line 200) + (& $line 300))
+            $null = Wait-Until { -not $m.Running }
+            Ok "it closes after its time ($($m.Moves) moves in $($m.Seconds) s, $($m.CpuPercent) % of one processor; longest pause $($m.Pauses.Longest) s) $($m.Problem)" (-not $m.Running -and -not $m.Problem -and $m.Seconds -eq 3 -and $m.Moves -gt 0 -and $m.Pauses.Longest -gt 0 -and [Vetro.DeskMover]::Where($m.Window).IsEmpty)
+            Ok 'the phases start at the first frame after the first move' ($m.ReadStart() -and $m.Session -eq 3 -and $m.StartUs -eq 200)
+            $m = New-Object Vetro.DeskMover $on, $child.Handle, $file, 300
+            $null = Wait-Until { $m.Moves -gt 0 -or -not $m.Running }
+            $child.Kill()
+            $null = Wait-Until { -not $m.Running }
+            Ok "it closes when the engine exits $($m.Problem)" (-not $m.Running -and -not $m.Problem -and $m.Moves -gt 0 -and [Vetro.DeskMover]::Where($m.Window).IsEmpty)
             $child = Start-Sleeper
             $wrong = Monitor 'Root\MttVDD' $on.Bounds.X $on.Bounds.Y $on.Bounds.Width $on.Bounds.Height
-            $m = New-Object Vetro.DeskMover $wrong, $child.Handle, $file, 60
-            Start-Sleep -Seconds 1
+            $m = New-Object Vetro.DeskMover $wrong, $child.Handle, $file, 300
+            $null = Wait-Until { -not $m.Running }
             Ok "it stops when the monitor under it is another one ($($m.Problem))" (-not $m.Running -and $m.Problem -and $m.Moves -eq 0)
         } finally {
             if (-not $child.HasExited) { $child.Kill() }
@@ -626,9 +669,9 @@ if (-not $SkipBuild) {
     $jobs = Wait-BuildSlot
     & cargo build --release -j $jobs -p vetro-engine -p vetro-hil; Assert-Native 'La compilazione del motore'
     $jobs = Wait-BuildSlot
-    & cargo build --release -j $jobs -p vetro-transport --example loopback_bench; Assert-Native 'La compilazione del banco di prova'
+    & cargo build --release -j $jobs -p vetro-transport --features test-util --example loopback_bench; Assert-Native 'La compilazione del banco di prova'
     $jobs = Wait-BuildSlot
-    & cargo ndk -t arm64-v8a build --release -j $jobs -p vetro-transport --example loopback_bench; Assert-Native 'La compilazione del banco di prova per il tablet'
+    & cargo ndk -t arm64-v8a build --release -j $jobs -p vetro-transport --features test-util --example loopback_bench; Assert-Native 'La compilazione del banco di prova per il tablet'
     $jobs = Wait-BuildSlot
     & cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build --release -j $jobs -p vetro-client; Assert-Native 'La compilazione della libreria del tablet'
     $jobs = Wait-BuildSlot
@@ -653,6 +696,10 @@ if ($out -notmatch 'Success') { Stop-Run 3 "Installazione dell'app non riuscita.
 Invoke-Quiet { Invoke-Adb push $TabletBench $DeviceBench } | Out-Null; Assert-Native 'La copia del banco di prova sul tablet'
 Invoke-Adb shell chmod 755 $DeviceBench; Assert-Native 'Il permesso al banco di prova'
 $model = (Invoke-Adb shell getprop ro.product.model | Out-String).Trim()
+if ($TransportProbe) {
+    $tabletIp = Get-TabletIp @(Invoke-Quiet { Invoke-Adb shell 'ip -4 -o addr' }) $Transport
+    if (-not $tabletIp) { Stop-Run 3 "Con -TransportProbe devo mandare dati al tablet, ma non trovo il suo indirizzo: controlla che sia collegato ($Transport) e rilancia." }
+}
 
 Say 'Da ora NON toccare il PC (mouse e tastiera): la misura vale solo se il PC e'' fermo da 10 minuti, in carica e con la CPU sotto il 20 %. Il tablet puoi toccarlo.'
 if ($UpdateBaseline) { Say "Base di confronto: $BaselineRuns prove di fila, con un tocco su Pair ciascuna." }
@@ -682,7 +729,13 @@ $g.Text | Out-File -Encoding utf8 $guardStart
 if ($attempt -eq 1) {
     Say 'Banco QUIC contro UDP sul PC e sul tablet (circa un minuto e mezzo).'
     Invoke-Quiet { & $HostBench $BenchFrames $BenchBytes 0 } | Out-File -Encoding utf8 (Join-Path $runDir 'bench-pc.txt')
-    Invoke-Quiet { Invoke-Adb shell $DeviceBench $BenchFrames $BenchBytes 0 } | Out-File -Encoding utf8 (Join-Path $runDir 'bench-tablet.txt')
+    Invoke-Quiet { Invoke-Adb shell $DeviceBench $BenchFrames $BenchBytes 0 } | Hide-Serial $serial | Out-File -Encoding utf8 (Join-Path $runDir 'bench-tablet.txt')
+    if ($TransportProbe) {
+        Say "Confronto QUIC e UDP dal PC al tablet (circa $TransportProbe secondi)."
+        Invoke-Quiet { Invoke-Adb shell input keyevent KEYCODE_WAKEUP } | Out-Null
+        Invoke-Quiet { & $HostBench probe $tabletIp $TransportProbe $BenchBytes $adb -s $serial shell $DeviceBench } | Hide-Serial $serial | Out-File -Encoding utf8 (Join-Path $runDir 'bench-probe.txt')
+        if ($LASTEXITCODE -ne 0) { Say 'Il confronto dal PC al tablet non e'' riuscito: il motivo e'' in bench-probe.txt. Vado avanti con la prova.' }
+    }
 }
 
 # ---- 6. Engine session with the real encoder ----------------------------------------------
@@ -776,7 +829,15 @@ if ($ended) { Stop-Run 3 'La sessione si e'' chiusa durante la misura: guarda en
 }
 if ($mover) {
     if ($mover.Problem) { Stop-Run 3 "La finestra che si muove da sola si e' fermata ($($mover.Problem)): rilancia; se si ripete, scrivi a Claude." }
+    $pause = "$([math]::Round($mover.Pauses.Longest, 3)) secondi, dal secondo $([math]::Round($mover.Pauses.Start, 1)) del movimento"
+    if ($mover.Pauses.TooLong) {
+        Stop-Run 3 "La finestra che si muove da sola si e' bloccata per $pause, mentre doveva muoversi: la prova non vale. Chiudi i programmi pesanti e rilancia; se si ripete, scrivi a Claude."
+    }
+    if (-not [Vetro.MotionPath]::Enough($mover.Moves, $on.Hz, $mover.Seconds)) {
+        Stop-Run 3 "La finestra che si muove da sola e' rimasta ferma troppo a lungo ($($mover.Moves) spostamenti in $([int]$mover.Seconds) secondi): la prova non vale. Chiudi i programmi pesanti e rilancia; se si ripete, scrivi a Claude."
+    }
     if (-not $mover.ReadStart()) { Stop-Run 3 'La finestra si e'' mossa, ma il motore non ha mandato immagini: lo schermo del PC era spento o bloccato? Sbloccalo e rilancia.' }
+    Say "La finestra si e' mossa $($mover.Moves) volte; pausa piu' lunga mentre doveva muoversi: $pause."
     $motion = [ordered]@{
         session = $mover.Session; start_us = $mover.StartUs; seconds = $mover.Seconds
         refresh_hz = $on.Hz; cpu_percent = $mover.CpuPercent

@@ -84,8 +84,8 @@ Rerun the `loopback_bench` ones when `tools/idle-guard.ps1` says `bench_ok`, and
 ```text
 cargo run --release -p vetro-protocol --example fec_bench
 cargo run --release -p vetro-protocol --example fec_bench -- cold
-cargo run --release -p vetro-transport --example loopback_bench -- 2400 52000 0
-cargo run --release -p vetro-transport --example loopback_bench -- 2400 52000 10
+cargo run --release -p vetro-transport --features test-util --example loopback_bench -- 2400 52000 0
+cargo run --release -p vetro-transport --features test-util --example loopback_bench -- 2400 52000 10
 ```
 
 ## Candidates checked and not changed

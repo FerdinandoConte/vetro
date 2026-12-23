@@ -134,7 +134,7 @@ Lasciare il tablet collegato vuol dire "sì, puoi provare". Se non lo colleghi, 
 **Per ora la prova di velocità va fatta con te presente**, perché l'app sul tablet non si ricollega ancora da sola: serve un tocco su **Pair**. Come si fa:
 
 1. **Una volta sola**, in PowerShell nella cartella del progetto: `rustup target add aarch64-linux-android --toolchain stable-x86_64-pc-windows-msvc` (serve per compilare la parte del tablet). Non serve ricordarlo: se manca un pezzo di Rust, la prova si ferma con "PROBLEMA" e scrive il comando esatto da copiare. La prova usa sempre il Rust per Windows "MSVC", anche se il tuo Rust predefinito è un altro; da sola non installa mai niente. Se Claude te lo dice, anche `adb -s model:SM_X906B uninstall dev.vetro.app` (il nome del modello fa sì che il comando valga solo per il tablet, mai per il telefono; l'app sul tablet era firmata in un altro modo; cancella gli abbinamenti salvati nel tablet).
-2. Collega il **tablet** con il cavo USB, schermo acceso e sbloccato, sullo stesso Wi-Fi del PC. Il **PC** in carica. Se il motore di Vetro è già acceso, chiudilo (Ctrl+C nella sua finestra): la prova ne avvia uno suo. Il telefono o altri dispositivi Android possono restare collegati: la prova usa solo il tablet (modello SM-X906B) e non tocca gli altri. Se il tablet non è collegato si ferma e te lo dice.
+2. Collega il **tablet** con il cavo USB, schermo acceso e sbloccato, sullo stesso Wi-Fi del PC. Il **PC** in carica. Se il motore di Vetro è già acceso, chiudilo (Ctrl+C nella sua finestra): la prova ne avvia uno suo. Se hai installato Vetro con l'installer, chiudi **prima** l'icona vicino all'orologio (tasto destro, **Quit tray**) e **poi** `vetro-engine` da Gestione attività: se l'icona resta aperta, Vetro riaccende il motore da solo e la prova trova la porta occupata. Il telefono o altri dispositivi Android possono restare collegati: la prova usa solo il tablet (modello SM-X906B) e non tocca gli altri. Se il tablet non è collegato si ferma e te lo dice.
 3. Avvia, per la prima prova: `powershell -NoProfile -ExecutionPolicy Bypass -File tools\hil\run-hil.ps1 -Transport wifi -Issue 14 -Pattern scripted -Seconds 120` (disegno "a fasi": 10 secondi di immagine in movimento e 10 secondi di schermo fermo, come un desktop su cui non succede niente, per 2 minuti). Quando Claude ti chiede di misurare la **base di confronto**, usa invece `powershell -NoProfile -ExecutionPolicy Bypass -File tools\hil\run-hil.ps1 -Transport wifi -Issue 14 -UpdateBaseline` (barre sempre in movimento: solo questa prova fa da base e da controllo). La base di confronto sono **5 prove di fila** da 2 minuti: il PC suona 5 volte e ogni volta tocchi **Pair** sul tablet. Se una prova non vale (per esempio il PC non era fermo), il comando la ripete da solo e suona ancora. Per ora la base si misura solo per il Wi-Fi: la prova via cavo si conta dopo la tappa del cavo USB (M1-14).
    Per la prova **via cavo** scrivi `-Transport usb` al posto di `-Transport wifi` e prima accendi sul tablet il **Tethering USB** (Impostazioni, cerca "Tethering USB"). Se il tethering è spento la prova si ferma subito e te lo dice, così una prova "via cavo" non passa mai di nascosto dal Wi-Fi. Se scrive che la rete del tethering è "Pubblica" e il firewall blocca il tablet, ti dà la riga già completa della regola del firewall da eseguire una volta in una PowerShell aperta come amministratore (è il punto 4 della sezione 14 quater). Per la prova **via Wi-Fi** il Tethering USB deve essere spento: se è acceso la prova si ferma e te lo dice.
 4. **Da quel momento non toccare il PC** (né mouse né tastiera): la misura vale solo dopo 10 minuti di PC fermo. Il tablet puoi toccarlo.
@@ -275,14 +275,14 @@ L'installer mette sul PC i programmi Vetro (la finestra **Vetro** e il motore) c
    Il file si chiama `Vetro_0.0.0_x64-setup.exe` (circa 35 MB). Il file sta fuori dal progetto, in una cartella temporanea.
 2. **Avvialo** con doppio clic. Windows mostra **"Windows ha protetto il PC"** (SmartScreen): è normale perché non è firmato. Premi **Ulteriori informazioni**, poi **Esegui comunque**. Fallo solo per un file che hai scaricato tu col comando qui sopra.
 3. **Non chiede i permessi di amministratore**: si installa solo per il tuo utente, nella cartella `%LOCALAPPDATA%\Vetro`. Se manca WebView2 (su Windows 11 c'è già) lo scarica da solo.
-4. **Si avvia da solo** quando accedi a Windows: parte la finestra **Vetro** (icona vicino all'orologio) e questa avvia il motore in silenzio. Per non farlo partire: Impostazioni, App, **Avvio**, spegni **Vetro**.
+4. **Si avvia da solo** quando accedi a Windows: parte la finestra **Vetro** (icona vicino all'orologio) e questa avvia il motore in silenzio. Se il motore si blocca o si chiude male, Vetro lo riaccende da solo dopo pochi secondi. Se non resta acceso dopo 5 tentativi (circa un minuto) smette, e nella scheda **Status** scrive il motivo e cosa fare: sistema il problema, poi chiudi Vetro dall'icona (tasto destro, **Quit tray**) e riaprilo dal menu Start. Per non farlo partire: Impostazioni, App, **Avvio**, spegni **Vetro**.
 5. **Lo schermo virtuale NON viene installato.** I file del driver (VDD) sono nella cartella `%LOCALAPPDATA%\Vetro\vdd`, ma installare un driver richiede i permessi di amministratore, quindi è un passo a parte: lo fai tu, una volta sola, con lo script `tools\vdd-admin.ps1`, e **solo quando Claude te lo chiede**.
    - **Guardare senza cambiare niente** (PowerShell normale, nella cartella del progetto): `powershell -NoProfile -ExecutionPolicy Bypass -File tools\vdd-admin.ps1`. Scrive cosa c'è già e cosa farebbe.
    - **Farlo davvero** (PowerShell aperto **come amministratore**, nella cartella del progetto): lo stesso comando con ` -Apply` in fondo. Installa il driver se manca, aggiunge le risoluzioni del tablet e impedisce ai programmi normali di modificare le impostazioni del driver. Scrive ogni modifica che fa; lo schermo può lampeggiare.
    - **Tornare indietro:** lo stesso comando con ` -Undo` rimette la cartella del driver com'era prima. Con ` -RemoveDriver` toglie il driver.
 
-   Senza driver il motore installato non parte (serve `--no-vdd`, sezione 14 bis) e l'icona resta grigia. Con il driver, quando il tablet si collega compare un secondo schermo a destra del tuo: lo schermo può lampeggiare un attimo. Sparisce 10 secondi dopo che il tablet si scollega, e il tuo schermo torna alla risoluzione di prima. Quando il motore **si avvia**, toglie lo schermo virtuale solo se lo aveva acceso Vetro e poi il motore si era chiuso male (per esempio un blocco del PC). Se invece lo schermo virtuale l'avevi acceso tu (con Win+P o dalle Impostazioni), il motore non lo spegne: dopo l'uso con il tablet lo rimette com'era. Se il tablet scrive **PC error**, apri la finestra **Vetro** sul PC: nella scheda **Status** c'è il motivo. Se le finestre restano in un posto strano, premi **Win+P** e scegli **Solo schermo PC**. Dalla tappa M1-9 sul tablet vedi il secondo schermo vero, con la freccia del mouse. La schermata di blocco (Win+L) si vede normalmente sul tablet. Quando invece compare la richiesta del PIN o della password, oppure una finestra "Vuoi consentire..." di Windows, il tablet resta fermo sull'ultima immagine e in basso compare una scritta: è normale, Windows non lascia copiare quelle schermate. Quando le chiudi, l'immagine riparte da sola.
-6. **Per toglierlo:** Impostazioni, App, App installate, **Vetro**, Disinstalla. Toglie anche l'avvio automatico. Non toglie il driver dello schermo virtuale (passo a parte). Se dopo la disinstallazione resta acceso uno schermo in più, premi **Win+P** e scegli **Solo schermo PC**. La disinstallazione chiede se cancellare anche i dati dell'app: se spunti la casella, vanno via anche la chiave privata del PC e l'elenco dei tablet abbinati (dovrai abbinare di nuovo); se non la spunti restano.
+   Senza driver il motore installato non parte (serve `--no-vdd`, sezione 14 bis): l'icona resta grigia e la scheda **Status** scrive che manca il "Virtual Display Driver". Con il driver, quando il tablet si collega compare un secondo schermo a destra del tuo: lo schermo può lampeggiare un attimo. Sparisce 10 secondi dopo che il tablet si scollega, e il tuo schermo torna alla risoluzione di prima. Quando il motore **si avvia**, toglie lo schermo virtuale solo se lo aveva acceso Vetro e poi il motore si era chiuso male (per esempio un blocco del PC). Se invece lo schermo virtuale l'avevi acceso tu (con Win+P o dalle Impostazioni), il motore non lo spegne: dopo l'uso con il tablet lo rimette com'era. Se il tablet scrive **PC error**, apri la finestra **Vetro** sul PC: nella scheda **Status** c'è il motivo. Se le finestre restano in un posto strano, apri Impostazioni, Sistema, **Schermo**, seleziona lo schermo virtuale e scegli di disconnetterlo (non usare **Win+P**, **Solo schermo PC**, se hai un monitor esterno: spegne anche quello). Dalla tappa M1-9 sul tablet vedi il secondo schermo vero, con la freccia del mouse. La schermata di blocco (Win+L) si vede normalmente sul tablet. Quando invece compare la richiesta del PIN o della password, oppure una finestra "Vuoi consentire..." di Windows, il tablet resta fermo sull'ultima immagine e in basso compare una scritta: è normale, Windows non lascia copiare quelle schermate. Quando le chiudi, l'immagine riparte da sola.
+6. **Per toglierlo:** Impostazioni, App, App installate, **Vetro**, Disinstalla. Toglie anche l'avvio automatico. Non toglie il driver dello schermo virtuale (passo a parte). Se dopo la disinstallazione resta acceso uno schermo in più, apri Impostazioni, Sistema, **Schermo**, seleziona lo schermo virtuale e scegli di disconnetterlo (non usare **Win+P**, **Solo schermo PC**, se hai un monitor esterno: spegne anche quello). La disinstallazione chiede se cancellare anche i dati dell'app: se spunti la casella, vanno via anche la chiave privata del PC e l'elenco dei tablet abbinati (dovrai abbinare di nuovo); se non la spunti restano.
 
 ---
 
@@ -314,6 +314,57 @@ Così Windows torna a decidere da solo quale rete usare per Internet. Per toglie
 Poi però Vetro non passa più dal cavo.
 
 Per una prova **via Wi-Fi** spegni il Tethering USB: altrimenti il tablet userebbe il cavo. La prova di velocità con `-Transport wifi` si ferma e te lo dice.
+
+---
+
+## 14 quinquies. Firmare Vetro: SignPath (Windows) e chiave dell'APK (tappa M1-15, issue #29)
+
+SignPath Foundation firma gratis l'installer dei progetti open source, così Windows smette di avvisare. La risposta richiede giorni. **Può anche essere un no:** le loro condizioni (https://signpath.org/terms, lette il 2026-12-23) chiedono un programma **già pubblicato** e una certa **notorietà** che un progetto nuovo non ha.
+
+**Prima di fare domanda**
+1. Su GitHub: foto del profilo, **Settings**, **Password and authentication**: l'**autenticazione a due fattori** deve essere attiva. Conserva i codici di recupero.
+2. Serve una prima versione non firmata pubblicata (SignPath firma solo programmi già distribuiti). È una pubblicazione, quindi la decidi tu: prima Claude scrive il numero di versione (`0.1.0-pre1`) in `Cargo.toml`, con una PR; quando dice che è pronta, in PowerShell: `gh workflow run release.yml --repo FerdinandoConte/vetro --ref main -f tag=v0.1.0-pre1`. Controlla nella pagina **Actions** che diventi verde e che in **Releases** compaia `v0.1.0-pre1` (questo comando non è mai stato provato: se fallisce, scrivilo a Claude).
+
+**La domanda** (https://signpath.org/apply). Il modulo lo compili e lo invii solo tu. Se compare l'avviso dei cookie, puoi premere **Refuse**.
+
+| Campo | Cosa mettere |
+|---|---|
+| Project Name | `Vetro` |
+| Repository URL | `https://github.com/FerdinandoConte/vetro` |
+| Homepage URL | `https://github.com/FerdinandoConte/vetro` |
+| Download URL | lascia vuoto (vuole una pagina che dica già che si usa SignPath) |
+| Privacy Policy URL | `https://github.com/FerdinandoConte/vetro#privacy` |
+| Wikipedia URL | vuoto |
+| Tagline | `Use an Android tablet as a real extended monitor for a Windows PC, with touch and pen.` |
+| Category | `Productivity` |
+| Description | `Vetro adds a virtual monitor to Windows and streams it to an Android tablet over the local Wi-Fi network or USB tethering, at the tablet's native resolution and refresh rate, and sends touch and pen input back to the PC. Pairing is by QR code and the connection is mutually authenticated and encrypted. Written in Rust, with a Kotlin Android app.` |
+| Reputation | `A new project, public since November 2026 and still pre-release: no media coverage or meaningful download numbers yet. What can be checked: the public history of pull requests with required CI on Windows, Linux and Android, automated tests, written architecture decisions and published latency measurements (https://github.com/FerdinandoConte/vetro/issues/14).` Se nel frattempo ci sono stelle, download o articoli, aggiungili: solo cose vere. |
+| Maintainer Type | `Individual maintainer(s)` |
+| Build System | `GitHub Actions` |
+| First Name, Last Name, Email | i tuoi: stanno **solo** nel modulo di SignPath, mai nel progetto |
+| Company Name | vuoto |
+| Primary Discovery Channel | la voce che è vera per te |
+
+Spunta le due caselle obbligatorie (hai letto il Code of Conduct; SignPath può conservare i tuoi dati). Quella sulle altre comunicazioni puoi lasciarla vuota. Poi **Submit**.
+
+**Cosa aspettarsi:** una mail dopo qualche giorno. Possono chiedere altre informazioni (riporta la domanda a Claude, senza dati personali), accettare o rifiutare senza possibilità di ricorso. Se accettano:
+1. Nel sito di SignPath attiva la verifica in due passaggi, poi crea il progetto `vetro`, le due politiche di firma e la configurazione dell'artefatto (fallo insieme a Claude). Le politiche sono: `test-signing`, con un certificato **di prova** di cui Windows non si fida (serve solo a controllare che la firma automatica funzioni: l'avviso di Windows **resta**); `release-signing`, con il certificato vero di SignPath Foundation, per le versioni che pubblichi (ogni firma la approvi tu).
+2. Installa l'app GitHub **SignPath** sul repository.
+3. Su GitHub: **Settings**, **Secrets and variables**, **Actions**: il segreto `SIGNPATH_API_TOKEN` e le variabili `SIGNPATH_ORGANIZATION_ID`, `SIGNPATH_PROJECT_SLUG` (`vetro`), `SIGNPATH_SIGNING_POLICY_SLUG` (`test-signing` per la prima prova; quando funziona, cambiala in `release-signing` **prima di pubblicare una versione**). Il token non va incollato in chat né in file.
+4. Scrivi a Claude `fatto SignPath`.
+
+**La chiave dell'APK (Android).** Non dipende da SignPath: puoi farla subito. L'app va firmata sempre con la stessa chiave: se la perdi, chi ha già l'app deve disinstallarla per aggiornarla.
+1. In PowerShell, **fuori dalla cartella del progetto**:
+   `mkdir $HOME\vetro-keys`
+   `keytool -genkeypair -v -keystore $HOME\vetro-keys\vetro-release.jks -alias vetro -keyalg RSA -keysize 4096 -validity 10000 -dname "CN=Vetro contributors"`
+   Se `keytool` non esiste, scrivilo a Claude (di solito è dentro Android Studio, cartella `jbr\bin`). Ti chiede una password: lunga, e salvata nel tuo gestore di password.
+2. Fai una **seconda copia** di `vetro-release.jks` (chiavetta o tuo cloud personale). La chiave e la password **non vanno mai** nel progetto, in chat, nelle issue o nei log.
+3. Dalla cartella del progetto, un comando alla volta (i tre senza `|` ti chiedono il valore):
+   `[Convert]::ToBase64String([IO.File]::ReadAllBytes("$HOME\vetro-keys\vetro-release.jks")) | gh secret set ANDROID_KEYSTORE_BASE64`
+   `gh secret set ANDROID_KEYSTORE_PASSWORD`
+   `gh secret set ANDROID_KEY_ALIAS` (scrivi `vetro`)
+   `gh secret set ANDROID_KEY_PASSWORD` (la stessa password di `ANDROID_KEYSTORE_PASSWORD`)
+4. Scrivi a Claude `fatto APK`.
 
 ---
 

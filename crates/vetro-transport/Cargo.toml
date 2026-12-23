@@ -19,9 +19,21 @@ rustls = { version = "0.23.46", default-features = false, features = ["ring", "s
 tokio = { version = "1.54.1", default-features = false, features = ["macros", "sync", "time"] }
 
 [features]
-# Test hooks for other crates' tests (`HostSession::send_raw_datagram`); never in a product build.
+# Test hooks for other crates' tests (`HostSession::send_raw_datagram`) and for the cross-device
+# probe (`examples/loopback_bench.rs`); never in a product build.
 test-util = []
 
 [dev-dependencies]
 proptest = { version = "1.11.0", default-features = false, features = ["std"] }
 tokio = { version = "1.54.1", default-features = false, features = ["macros", "rt-multi-thread", "time"] }
+# Reads the cross-device probe's output in its loopback test, as a HIL run does.
+vetro-hil = { path = "../../tools/hil" }
+
+[[example]]
+name = "loopback_bench"
+required-features = ["test-util"]
+
+# Runs that example.
+[[test]]
+name = "probe"
+required-features = ["test-util"]

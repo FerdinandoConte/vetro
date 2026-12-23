@@ -6,7 +6,9 @@
 ; The engine is a second exe that Tauri's own "is the app running" check does not know about. Same
 ; macro Tauri uses for Vetro.exe: matches the exact path of the exe (so only this install's engine),
 ; asks the user, and closes it through the Restart Manager. Without it its file stays locked.
+; The tray goes first (Tauri asks for it only after this hook): it would start the engine again.
 !macro NSIS_HOOK_PREINSTALL
+  !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
   !insertmacro CheckIfAppIsRunning "$INSTDIR\vetro-engine.exe" "Vetro engine"
 !macroend
 
@@ -19,6 +21,7 @@
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
+  !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
   !insertmacro CheckIfAppIsRunning "$INSTDIR\vetro-engine.exe" "Vetro engine"
 !macroend
 

@@ -114,6 +114,11 @@ impl Core {
         matches!(self.link, Link::UpdateNeeded)
     }
 
+    /// The engine said that it was told to stop, so its end is not a crash.
+    pub fn stopping(&self) -> bool {
+        self.status.as_ref().is_some_and(|s| s.stopping)
+    }
+
     /// The pipe is open: subscribe first and send nothing else until the version is checked.
     pub fn on_connect(&mut self) -> Vec<Request> {
         self.link = Link::Up;
@@ -368,6 +373,7 @@ mod tests {
             pairing,
             session: session.map(str::to_owned),
             problem: None,
+            stopping: false,
             devices: [FP_A, FP_B]
                 .iter()
                 .map(|f| Device {

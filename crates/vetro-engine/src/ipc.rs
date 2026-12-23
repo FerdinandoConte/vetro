@@ -358,6 +358,37 @@ mod tests {
         }
     }
 
+    /// The PC still lists the tablet, the tablet forgot the PC and scans a new code: the code on
+    /// screen goes away as for a new tablet (#199).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_code_scanned_by_a_paired_tablet_goes_away() {
+        let cfg = Config {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            ..Config::default()
+        };
+        let engine = Engine::bind(&cfg, &Identity::generate().unwrap()).unwrap();
+        let control = engine.control();
+        let (addr, fp) = (engine.local_addr().unwrap(), engine.fingerprint());
+        let (_stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(engine.run(async {
+            let _ = stopped.await;
+        }));
+        let tablet = vetro_transport::Client::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            &Identity::generate().unwrap(),
+        )
+        .unwrap();
+        let (mut tray, _task) = tray(&control);
+        for scan in ["new tablet", "paired tablet"] {
+            let token = token_of(&call(&mut tray, Request::PairingStart).await);
+            window_is(&control, true, scan);
+            let _session = tablet.connect(addr, fp, Some(token)).await.unwrap();
+            until(|| !control.status().pairing).await;
+            window_is(&control, false, scan);
+            assert_eq!(control.status().devices.len(), 1, "{scan}");
+        }
+    }
+
     /// A window opened while the setup task of a redeemed token is still saving `paired.json`
     /// must not be marked closed by that task: its owner could then no longer close it and its
     /// token would stay live behind a UI that shows no window.

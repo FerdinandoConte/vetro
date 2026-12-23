@@ -40,9 +40,10 @@ The new tests live in `invariants` modules: `crates/vetro-*/src/invariants.rs`, 
 | Id | Invariant | Where | Check | Status |
 |---|---|---|---|---|
 | T-1 | Close codes: only 2, 4 and 5 get their own error; any other code, also one sharing its low 32 bits with ours, is a plain connection end. | `lib.rs:177` | `t1_close_codes_exhaustive_below_2_pow_17`; existing `every_close_code_is_classified` | proved (every code below 2¹⁷, high-bit aliases, the varint maximum); tested over the full range |
-| T-2 | Pairing token: at most one is live; it works only before issue + 5 min, only once, only until a newer one or a stop; a wrong or stale token changes nothing; the pin set changes only by a successful redeem or an unpair; an unknown certificate passes the handshake exactly while a token is live. | `pairing.rs:21`, `:57`, `:80` | `t2_pairing_token_matches_its_model` (model-based) | tested (512 sequences of up to 60 operations) |
+| T-2 | Pairing token: at most one is live; it works only before issue + 5 min, only once (a new client redeems it, a paired one uses it up without a change to the pins, #199), only until a newer one or a stop; a wrong or stale token changes nothing; the pin set changes only by a successful redeem or an unpair; an unknown certificate passes the handshake exactly while a token is live. | `pairing.rs:21`, `:61`, `:89`, `:100` | `t2_pairing_token_matches_its_model` (model-based) | tested (512 sequences of up to 60 operations) |
 | T-3 | The TTL edge holds to the nanosecond, and an expired token stays gone. | `pairing.rs:21` | `t3_token_expiry_edge` | tested (example) |
 | T-4 | A certificate passes only alone (no chain) and only if its SHA-256 is pinned: the host's pin on the client; a paired fingerprint, or any while a token is live, on the host. | `verify.rs:57`, `:131` | existing `host_pin_accepts_only_the_pinned_certificate`, `client_pins_*` | tested (examples) |
+| T-5 | However a stream is cut into chunks, the same messages come out in the same order; at most one largest message (`4 + MAX_BYTES`) is unread; decoding a message moves none of the bytes after it (#176). | `channel.rs` `Unread` | `t5_any_chunking_gives_the_same_messages` | tested (256; up to 599 telemetry messages, chunks of 1..2000 bytes) |
 
 ## Client core (`crates/vetro-client`)
 
@@ -55,6 +56,7 @@ The new tests live in `invariants` modules: `crates/vetro-*/src/invariants.rs`, 
 | C-5 | Queued client time never goes back. | `input.rs:70` | inside `c4_…` | tested (128) |
 | C-6 | An app record out of the protocol's range is refused; an accepted one is a valid event. | `input.rs:158` | existing `any_record_is_refused_or_valid` | tested |
 | C-7 | A link report always has loss ≤ 1000 ‰ and validates. | `feedback.rs` | existing `any_input_gives_a_valid_report` | tested |
+| C-8 | Whatever frames are lost or refused by the decoder, and however wrong the RTT estimate is, once the losses stop the decoder gets a keyframe newer than all of them; two keyframe requests are never closer than max(RTT estimate, one frame interval). It was false: a loss inside the window was forgotten (#174). | `session.rs` `Keys` | `c8_every_loss_ends_in_a_keyframe`; end to end `tests/session.rs::a_lost_answer_is_asked_for_again_when_the_rtt_estimate_is_too_high` | tested (512; 120 000 in the PR), fixed |
 
 Precondition of C-4, kept by the hardware and Android: one tool per pointer id, a finger never hovers, and there is one pen (the host's tracker has a single pen slot; a second pen's events are refused there, which the model does not cover). A pointer held across a reconnect is still known to the client but not to the new host; the host refuses its moves and up (counted, harmless).
 
@@ -71,7 +73,7 @@ Precondition of C-4, kept by the hardware and Android: one tool per pointer id, 
 
 | Id | Invariant | Where | Check | Status |
 |---|---|---|---|---|
-| IPC-1 | The pipe's label check passes exactly Medium integrity and above. | `pipe.rs:58` | `ipc1_label_check_every_rid_and_alias` | proved (every RID 0..=2¹⁷, every two-letter alias) |
+| IPC-1 | The pipe's label check passes exactly Medium integrity and above, and only without ACE flags (#176). | `pipe.rs:58` | `ipc1_label_check_every_rid_and_alias` | proved (every RID 0..=2¹⁷, every two-letter alias, every two-letter flag); other flag strings tested (`only_medium_or_higher_labels_pass`) |
 | IPC-2 | A fingerprint is exactly 64 lowercase hex digits, and `hex` is its inverse. | `lib.rs:209` | `ipc2_fingerprint_every_first_pair_and_length`; existing `fingerprint_hex_round_trips` | proved (every byte pair in one position, every length 0..=130) |
 | IPC-3 | `settings.set` accepts exactly 1000..=500 000 kbit/s. | `lib.rs:194` | `ipc3_bitrate_every_value` | proved (every value 0..=600 000, the u32 and u64 edges) |
 | IPC-4 | A request is accepted up to `MAX_MESSAGE` bytes, newline included, which is what the engine's reader passes on. | `lib.rs:149`, engine `ipc.rs:50` | `ipc4_request_length_edge` | tested (example: lengths `MAX_MESSAGE` − 1 to + 2 and one short request) |
@@ -89,13 +91,14 @@ Note on IPC-1: the RID is parsed with `u32::parse`, which also takes `+8192` or 
 | D-4 | The marker file round-trips, and any bytes are read without a panic. | `marker.rs:63` | existing `any_marker_round_trips`, `any_bytes_are_read_without_a_panic` | tested |
 | D-5 | Once the virtual monitor is off, the owner's monitors are where they were before Vetro, if they are the same monitors and would neither overlap nor leave a gap; after a kill, only if the desktop is still the layout the marker notes (#162). | `vdd.rs` `moved_to`, `take_off_and_place`; `vetro-engine/src/display.rs` `adopt` | `d5_places_bring_back_any_arrangement`; `places_that_would_leave_a_gap_are_not_used`, `after_a_kill_a_moved_external_monitor_goes_back_to_its_place`, `after_a_kill_the_owners_monitors_go_back_to_where_they_were_before_vetro` | tested (512 pairs of arrangements; what Windows does is a test double) |
 | D-6 | A monitor that the owner moves during a session is where the owner put it once the virtual one is back, at a normal stop and after a kill, also if the tablet reconnected in between (ADR-0024). | `vetro-engine/src/display.rs` `keep_moves` | `a_monitor_the_owner_moved_stays_there_at_a_normal_stop`, `a_monitor_the_owner_moved_stays_there_after_a_kill`, `places_around_a_primary_virtual_monitor_are_not_kept`, `a_closed_lid_is_not_a_move` | tested (examples: the three earlier states, both ends; test double) |
+| D-7 | While a session runs and after it, each of the owner's monitors has the place, size, rotation and refresh rate from before, for any arrangement, also with copies; if Windows refuses the virtual monitor or changes another one for it, the create fails (ADR-0025). | `vdd.rs` `attach` | `d7_a_session_never_changes_the_owners_monitors`; `the_virtual_monitor_is_added_to_any_arrangement_and_the_others_stay`, `a_refused_addition_changes_nothing_and_says_what_to_do`, `an_addition_that_changes_the_owners_monitors_does_not_count`, `a_new_mode_that_changes_the_owners_monitors_does_not_count_either` | tested (512 arrangements of 1–5 monitors; what Windows does is a test double) |
 
 ## Encoder (`crates/vetro-encode`)
 
 | Id | Invariant | Where | Check | Status |
 |---|---|---|---|---|
 | E-1 | Any DDA pointer buffer is converted safely, and an accepted shape is one the protocol sends. | `cursor.rs:38` | existing `any_input_is_safe_and_accepted_shapes_are_valid` | tested |
-| E-2 | The rate controller keeps the bitrate within `[cap / 20, cap]` and FEC within 5–25 %. | `rate.rs` | existing `any_trace_stays_bounded` | tested |
+| E-2 | The rate controller keeps the bitrate within `[cap / 20, cap]` and FEC within 5–25 % (on USB tethering the engine sends none while no loss is reported, #114). | `rate.rs` | existing `any_trace_stays_bounded` | tested |
 
 ## Android app (pure Kotlin)
 
@@ -108,7 +111,7 @@ Note on IPC-1: the RID is parsed with `u32::parse`, which also takes `+8192` or 
 
 ## Counts
 
-52 invariants: 19 proved (7 of them by Kani, 12 by an exhaustive check on their domain), 30 tested by property or example tests, 3 counterexamples, all fixed (#80 in PR #82; #136 and #137 in the PR that added this file), 0 not checked.
+55 invariants: 19 proved (7 of them by Kani, 12 by an exhaustive check on their domain), 32 tested by property or example tests, 4 counterexamples, all fixed (#80 in PR #82; #136 and #137 in the PR that added this file; #174 in PR #177), 0 not checked.
 
 ## Kani
 

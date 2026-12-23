@@ -1,0 +1,31 @@
+# revert: docs/quality/reverts/176-hardening.patch
+# cargo test --workspace --no-fail-fast, CI run 51106349088 on commit 00af60e (a temporary commit of PR #179)
+# rust (windows-latest); every other test passed, on Linux too (where the vetro-ipc label tests are not built)
+
+test session::tests::only_a_host_error_or_a_lost_network_is_retried ... FAILED
+thread 'session::tests::only_a_host_error_or_a_lost_network_is_retried' (7880) panicked at crates\vetro-client\src\session.rs:817:21:
+assertion `left == right` failed: Transport(VersionMismatch(VersionMismatch { local: Version { major: 1, minor: 3 }, remote: Version { major: 1, minor: 3 } }))
+  left: Some(HostError)
+ right: None
+test result: FAILED. 68 passed; 1 failed; 2 ignored; 0 measured; 0 filtered out; finished in 1.70s
+
+test another_version_during_the_retries_ends_them ... FAILED
+thread 'another_version_during_the_retries_ends_them' (4248) panicked at crates\vetro-client\tests\session.rs:169:44:
+timed out: Elapsed(())
+test result: FAILED. 29 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 17.80s
+
+test pipe::tests::only_medium_or_higher_labels_pass ... FAILED
+thread 'pipe::tests::only_medium_or_higher_labels_pass' (9768) panicked at crates\vetro-ipc\src\pipe.rs:403:13:
+S:(ML;IO;NW;;;ME)
+test invariants::ipc1_label_check_every_rid_and_alias ... FAILED
+thread 'invariants::ipc1_label_check_every_rid_and_alias' (5944) panicked at crates\vetro-ipc\src\invariants.rs:26:13:
+S:AI(ML;AA;NW;;;ME)
+test result: FAILED. 14 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.38s
+
+test channel::tests::t5_any_chunking_gives_the_same_messages ... FAILED
+thread 'channel::tests::t5_any_chunking_gives_the_same_messages' (8828) panicked at crates\vetro-transport\src\channel.rs:129:5:
+Test failed: assertion failed: `(left == right)`
+  left: `0`,
+ right: `6`: nothing moves for one message at crates\vetro-transport\src\channel.rs:155.
+minimal failing input: dropped = [ 0, ], chunks = [ 1, ]
+test result: FAILED. 40 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.02s

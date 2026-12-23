@@ -41,7 +41,8 @@
 use vetro_protocol::messages::{LINK_FEEDBACK_INTERVAL_US, LinkFeedback};
 
 /// Queue growth that counts as congestion, in one report or added up. The noise of a report on a
-/// healthy link reaches 3.6 ms and goes back in the next one; a queue keeps growing (#184).
+/// healthy link reached 3.6 ms, and 4.6 ms added up over two at a stream start, before it went
+/// back: 0.4 ms of margin. A queue keeps growing (#184).
 pub const OVERUSE_US: i64 = 5_000;
 /// A delay change over one report, up or down, that stops probing.
 pub const UNSTEADY_US: u32 = 2_000;
@@ -688,6 +689,27 @@ mod tests {
         assert!(run(&mut rc, &mut 0, 6_000, &fb(50, 0, MAX)).is_empty());
     }
 
+    #[test]
+    fn a_rise_is_forgotten_after_an_app_limited_report_or_a_silence_cut() {
+        let rise = fb(3_000, 0, MAX);
+        let mut rc = RateController::new(MAX, true);
+        rc.on_feedback(&rise, 100_000, MAX);
+        rc.on_feedback(&fb(0, 0, 300), 200_000, 300);
+        let d = rc.on_feedback(&rise, 300_000, MAX);
+        assert_eq!(d.bitrate_kbps, None, "3 ms before the still screen");
+        // Without a break the same two rises are 6 ms.
+        let d = rc.on_feedback(&rise, 400_000, MAX);
+        assert_eq!(d.bitrate_kbps, Some(42_500));
+
+        let mut rc = RateController::new(MAX, true);
+        rc.on_feedback(&rise, 100_000, MAX);
+        assert_eq!(rc.on_silence(100_000 + FEEDBACK_TIMEOUT_US), Some(42_500));
+        rc.set_live(42_500, 600_000);
+        // After the hold and one interval at the new rate, so that a cut is allowed.
+        let d = rc.on_feedback(&rise, 600_000 + HOLD_US, 42_500);
+        assert_eq!(d.bitrate_kbps, None, "3 ms before the silence");
+    }
+
     /// `(delay gradient in µs, sent, received kbit/s)` of one report.
     type Recorded = (i32, u32, u32);
 
@@ -764,6 +786,20 @@ mod tests {
     }
 
     proptest! {
+        /// Noise never adds up to a cut: the sum is at most the delay now minus its lowest value.
+        #[test]
+        fn a_delay_within_a_5_ms_band_never_cuts(
+            live_retarget in any::<bool>(),
+            delays in proptest::collection::vec(0..OVERUSE_US as i32, 2..300),
+        ) {
+            let mut rc = RateController::new(MAX, live_retarget);
+            for (d, i) in delays.windows(2).zip(1u64..) {
+                let report = fb(d[1] - d[0], 0, MAX);
+                let cut = rc.on_feedback(&report, i * u64::from(TICK), MAX).bitrate_kbps;
+                prop_assert_eq!(cut, None, "report {}", i);
+            }
+        }
+
         /// Whatever the client reports, the bitrate stays in bounds and every applied step is
         /// within the documented limits.
         #[test]

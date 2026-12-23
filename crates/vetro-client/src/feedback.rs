@@ -38,7 +38,7 @@ const SLOTS: usize = 4;
 const STALE_FRAMES: u32 = 64;
 
 /// The oldest previous minimum a gradient is taken against: 10 intervals. Drift over 1 s stays
-/// well under a millisecond even at 500 ppm, below the host's 2 ms overuse threshold.
+/// well under a millisecond even at 500 ppm, below the host's 5 ms overuse threshold.
 const MAX_REFERENCE_AGE_US: u64 = 10 * LINK_FEEDBACK_INTERVAL_US as u64;
 
 /// The report interval as a timer period.

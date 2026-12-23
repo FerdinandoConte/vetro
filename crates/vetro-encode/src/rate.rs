@@ -10,15 +10,16 @@
 //! - **App-limited** (sent less than half the target, e.g. a still screen): hold. The stream is
 //!   too small to have built the queue, so delay jitter or cross traffic must not cut it, and
 //!   an unused target is not probed up either. The next busy report decides.
-//! - **Overuse** (delay grew by [`OVERUSE_US`] or more, or loss before FEC reached
-//!   [`HEAVY_LOSS_PERMILLE`]): back off to [`BACKOFF`] × the lower of the target and the
-//!   received rate, never below half the target in one step. A cut opens a hold of
-//!   [`HOLD_US`] (no probing) and a ceiling at the rate the link delivered while congested:
+//! - **Overuse** (delay grew by [`OVERUSE_US`] or more, in one report or added up over several,
+//!   or loss before FEC reached [`HEAVY_LOSS_PERMILLE`]): back off to [`BACKOFF`] × the lower of
+//!   the target and the received rate, never below half the target in one step. A cut opens a
+//!   hold of [`HOLD_US`] (no probing) and a ceiling at the rate the link delivered while congested:
 //!   probing stops at [`CEILING_MARGIN`] × that ceiling for [`CEILING_US`].
 //! - **No compounding:** the next cut waits until the last one is live in the encoder and one
 //!   report interval has been measured at it (or [`ACTUATOR_TIMEOUT_US`] passed), and inside
 //!   the hold it also needs the signal in two reports in a row.
-//! - **Underuse** (delay shrank by [`OVERUSE_US`] or more): hold, the queue is draining.
+//! - **Unclear** (delay moved by [`UNSTEADY_US`] or more, either way): hold. Either the queue is
+//!   draining, or the next report tells a new queue from noise.
 //! - **Calm**: after the hold, probe up by [`PROBE_PER_S`] × the interval, at most
 //!   [`MAX_PROBE_STEP`] per report.
 //! - Moderate loss is Wi-Fi noise, not congestion: FEC covers it ([`fec_percent`]), the bitrate
@@ -39,8 +40,14 @@
 
 use vetro_protocol::messages::{LINK_FEEDBACK_INTERVAL_US, LinkFeedback};
 
-/// Queue growth over one report that counts as congestion.
-pub const OVERUSE_US: i32 = 2_000;
+/// Queue growth that counts as congestion, in one report or added up. The noise of a report on a
+/// healthy link reaches 3.6 ms and goes back in the next one; a queue keeps growing (#184).
+pub const OVERUSE_US: i64 = 5_000;
+/// A delay change over one report, up or down, that stops probing.
+pub const UNSTEADY_US: u32 = 2_000;
+/// Forgotten from the added-up growth, as a share of the time: 1 ÷ this (1000 ppm). Two clocks
+/// drift apart by up to 500 ppm, which must not add up to a queue.
+const DRIFT_DIVISOR: u32 = 1_000;
 /// Loss before FEC (per mille) that counts as congestion even without a delay signal: above
 /// this the 25 % FEC ceiling is close to overwhelmed.
 pub const HEAVY_LOSS_PERMILLE: u16 = 100;
@@ -101,6 +108,8 @@ pub struct RateController {
     hold_until_us: u64,
     ceiling: Option<(f64, u64)>,
     last_overuse: bool,
+    /// Delay growth added up since the last overuse or app-limited report, never below 0.
+    rise_us: i64,
     fec_percent: u8,
     /// When the last report arrived (or the last silence back-off); `None` before the first.
     last_report_us: Option<u64>,
@@ -123,6 +132,7 @@ impl RateController {
             hold_until_us: 0,
             ceiling: None,
             last_overuse: false,
+            rise_us: 0,
             fec_percent: 10,
             last_report_us: None,
         }
@@ -156,12 +166,16 @@ impl RateController {
         };
         if f64::from(sent_kbps) * 2.0 < f64::from(self.applied) {
             self.last_overuse = false;
+            self.rise_us = 0;
             return decision(self, None);
         }
         let received = f64::from(fb.received_kbps);
         let interval = u64::from(fb.interval_us);
-        let overuse = fb.delay_gradient_us >= OVERUSE_US || fb.loss_permille >= HEAVY_LOSS_PERMILLE;
+        let rise = (self.rise_us + i64::from(fb.delay_gradient_us)).max(0);
+        self.rise_us = (rise - i64::from(fb.interval_us / DRIFT_DIVISOR)).max(0);
+        let overuse = rise >= OVERUSE_US || fb.loss_permille >= HEAVY_LOSS_PERMILLE;
         if overuse {
+            self.rise_us = 0;
             let measured_at_last_cut = (self.live == self.applied
                 && now_us >= self.live_us.saturating_add(interval))
                 || now_us >= self.applied_us.saturating_add(ACTUATOR_TIMEOUT_US);
@@ -182,7 +196,8 @@ impl RateController {
             }
         } else {
             self.last_overuse = false;
-            if fb.delay_gradient_us > -OVERUSE_US && now_us >= self.hold_until_us && interval > 0 {
+            let steady = fb.delay_gradient_us.unsigned_abs() < UNSTEADY_US;
+            if steady && now_us >= self.hold_until_us && interval > 0 {
                 let secs = f64::from(fb.interval_us.min(1_000_000)) / 1e6;
                 let probed = self.target * (1.0 + (PROBE_PER_S * secs).min(MAX_PROBE_STEP));
                 self.target = match self.ceiling {

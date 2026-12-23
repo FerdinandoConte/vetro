@@ -66,7 +66,7 @@ pub extern "system" fn Java_dev_vetro_app_VetroCore_nativeBrowseStop(
 ///
 /// # Safety
 /// `env` is valid for this thread.
-unsafe fn new_string(env: *mut JNIEnv, s: &str) -> jstring {
+pub(super) unsafe fn new_string(env: *mut JNIEnv, s: &str) -> jstring {
     let utf16: Vec<u16> = s.encode_utf16().collect();
     let Ok(len) = jsize::try_from(utf16.len()) else {
         return null_mut();

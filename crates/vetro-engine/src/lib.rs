@@ -337,12 +337,12 @@ impl Engine {
                         Ok(s) => {
                             // Saved here, not in the session task, so the disk write never
                             // delays a running stream.
-                            if s.newly_paired {
-                                if let Err(e) = shared.persist().await {
-                                    log(format_args!(
-                                        "pairing not saved, it lasts until the engine stops: {e}"
-                                    ));
-                                }
+                            if s.newly_paired
+                                && let Err(e) = shared.persist().await
+                            {
+                                log(format_args!(
+                                    "pairing not saved, it lasts until the engine stops: {e}"
+                                ));
                             }
                             if s.token_used {
                                 shared.token_used();

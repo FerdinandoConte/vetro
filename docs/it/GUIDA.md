@@ -323,7 +323,7 @@ SignPath Foundation firma gratis l'installer dei progetti open source, così Win
 
 **Prima di fare domanda**
 1. Su GitHub: foto del profilo, **Settings**, **Password and authentication**: l'**autenticazione a due fattori** deve essere attiva. Conserva i codici di recupero.
-2. Serve una prima versione non firmata pubblicata (SignPath firma solo programmi già distribuiti). È una pubblicazione, quindi la decidi tu: quando Claude dice che è pronta, in PowerShell: `gh workflow run release.yml --repo FerdinandoConte/vetro --ref main -f tag=v0.1.0-pre1`. Controlla nella pagina **Actions** che diventi verde e che in **Releases** compaia `v0.1.0-pre1` (questo comando non è mai stato provato: se fallisce, scrivilo a Claude).
+2. Serve una prima versione non firmata pubblicata (SignPath firma solo programmi già distribuiti). È una pubblicazione, quindi la decidi tu: prima Claude scrive il numero di versione (`0.1.0-pre1`) in `Cargo.toml`, con una PR; quando dice che è pronta, in PowerShell: `gh workflow run release.yml --repo FerdinandoConte/vetro --ref main -f tag=v0.1.0-pre1`. Controlla nella pagina **Actions** che diventi verde e che in **Releases** compaia `v0.1.0-pre1` (questo comando non è mai stato provato: se fallisce, scrivilo a Claude).
 
 **La domanda** (https://signpath.org/apply). Il modulo lo compili e lo invii solo tu. Se compare l'avviso dei cookie, puoi premere **Refuse**.
 

@@ -1445,7 +1445,7 @@ async fn the_hud_shows_host_and_client_stages() {
         encoded_bytes: 1,
     };
     let m = TelemetryMessage::HostFrame(times);
-    h.telemetry_tx.send(&m).await.unwrap();
+    h.telemetry_tx.as_mut().unwrap().send(&m).await.unwrap();
     within(async {
         while stage("encode").is_none() {
             tokio::time::sleep(Duration::from_millis(5)).await;

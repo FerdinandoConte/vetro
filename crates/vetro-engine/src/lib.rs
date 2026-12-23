@@ -110,8 +110,64 @@ struct Stream {
     overlay: Option<Arc<Overlay>>,
     /// Sequence number of the last cursor position sent.
     cursor_seq: u32,
+    /// Media streaming mode is requested while this is held (#154).
+    #[cfg(windows)]
+    _wlan: Option<std::sync::mpsc::Sender<()>>,
     /// Last, so the source has stopped when the monitor's grace period starts.
     _monitor: Option<Lease>,
+}
+
+/// Asks for media streaming mode on the Wi-Fi adapter that carries the session, if `switch` is `1`,
+/// until the result is dropped. An error is logged and the stream runs without it. Every WLAN call
+/// is on a detached thread: a service that hangs delays neither the start nor the end of a stream.
+#[cfg(windows)]
+fn wlan_streaming(
+    switch: Option<&std::ffi::OsStr>,
+    local: Option<std::net::IpAddr>,
+) -> Option<std::sync::mpsc::Sender<()>> {
+    if switch.is_none_or(|v| v != "1") {
+        return None;
+    }
+    let (held, ended) = std::sync::mpsc::channel();
+    let run = move || {
+        let Some(adapter) = local.and_then(discovery::wifi_adapter) else {
+            log(format_args!(
+                "Wi-Fi media streaming mode: the session is not on Wi-Fi"
+            ));
+            return;
+        };
+        let request = match vetro_wlan::Streaming::start(&adapter) {
+            Ok(r) => r,
+            Err(e) => {
+                log(format_args!("Wi-Fi media streaming mode: {e}"));
+                return;
+            }
+        };
+        // Read back, so that a log proves the mode at both ends of the stream.
+        let state = || match request.is_on() {
+            Ok(true) => "on".into(),
+            Ok(false) => "off".into(),
+            Err(e) => format!("unknown ({e})"),
+        };
+        log(format_args!(
+            "Wi-Fi media streaming mode requested, reads back: {}",
+            state()
+        ));
+        // Nothing is ever sent: this returns when the stream drops its end.
+        let _ = ended.recv();
+        log(format_args!(
+            "Wi-Fi media streaming mode at the end of the stream: {}",
+            state()
+        ));
+    };
+    if let Err(e) = std::thread::Builder::new()
+        .name("vetro-wlan".into())
+        .spawn(run)
+    {
+        log(format_args!("Wi-Fi media streaming mode: {e}"));
+        return None;
+    }
+    Some(held)
 }
 
 impl Stream {
@@ -337,12 +393,14 @@ impl Engine {
                         Ok(s) => {
                             // Saved here, not in the session task, so the disk write never
                             // delays a running stream.
-                            if s.newly_paired {
-                                if let Err(e) = shared.persist().await {
-                                    log(format_args!(
-                                        "pairing not saved, it lasts until the engine stops: {e}"
-                                    ));
-                                }
+                            if s.newly_paired
+                                && let Err(e) = shared.persist().await
+                            {
+                                log(format_args!(
+                                    "pairing not saved, it lasts until the engine stops: {e}"
+                                ));
+                            }
+                            if s.token_used {
                                 shared.token_used();
                             }
                             let _ = tx.send(s).await;
@@ -707,6 +765,11 @@ impl Engine {
         };
         send_control(s, &ControlMessage::Configure(configure)).await?;
         let overlay = source.overlay();
+        #[cfg(windows)]
+        let wlan = wlan_streaming(
+            std::env::var_os("VETRO_WLAN_STREAMING").as_deref(),
+            s.local_ip(),
+        );
         Ok(Stream {
             pump: Pump::start(source, self.clock)?,
             rate: RateController::new(kbps, live_retarget),
@@ -714,6 +777,8 @@ impl Engine {
             monitor: monitor_name,
             overlay,
             cursor_seq: 0,
+            #[cfg(windows)]
+            _wlan: wlan,
             _monitor: lease,
         })
     }
@@ -793,7 +858,7 @@ impl Shared {
         Ok((token, generation))
     }
 
-    /// A token was redeemed (its device is saved): the window it belonged to is over. A window
+    /// A token was used (a new device is saved): the window it belonged to is over. A window
     /// opened since, while the save ran, is a new one and stays; closing it here would leave
     /// its token live while no owner or UI sees a window.
     fn token_used(&self) {
@@ -1222,6 +1287,20 @@ mod tests {
 
     const WAIT: Duration = Duration::from_secs(10);
 
+    /// The address is not a Wi-Fi one, so no case here changes the PC's Wi-Fi.
+    #[cfg(windows)]
+    #[test]
+    fn media_streaming_mode_is_off_by_default() {
+        let local = Some(std::net::Ipv4Addr::LOCALHOST.into());
+        for switch in [None, Some(""), Some("0"), Some("true")] {
+            assert!(
+                wlan_streaming(switch.map(AsRef::as_ref), local).is_none(),
+                "{switch:?}"
+            );
+        }
+        assert!(wlan_streaming(Some("1".as_ref()), local).is_some());
+    }
+
     fn report(delay_gradient_us: i32) -> TelemetryMessage {
         TelemetryMessage::LinkFeedback(LinkFeedback {
             interval_us: 100_000,
@@ -1292,6 +1371,8 @@ mod tests {
             monitor: None,
             overlay: None,
             cursor_seq: 0,
+            #[cfg(windows)]
+            _wlan: None,
             _monitor: None,
         }
     }

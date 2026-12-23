@@ -129,6 +129,25 @@ pub fn interfaces() -> Vec<Nic> {
     out
 }
 
+/// The name (on Windows a GUID) of the Wi-Fi adapter that has the address `ip`; `None` if `ip`
+/// belongs to another kind of adapter, such as a cable.
+pub fn wifi_adapter(ip: IpAddr) -> Option<String> {
+    wifi_among(netdev::get_interfaces(), ip)
+}
+
+fn wifi_among(interfaces: Vec<netdev::Interface>, ip: IpAddr) -> Option<String> {
+    let IpAddr::V4(ip) = ip.to_canonical() else {
+        return None;
+    };
+    interfaces
+        .into_iter()
+        .find(|i| {
+            i.if_type == netdev::interface::types::InterfaceType::Wireless80211
+                && i.ipv4.iter().any(|net| net.addr() == ip)
+        })
+        .map(|i| i.name)
+}
+
 /// [`suitable`] over one listing; `None` when the listing failed: `netdev` then gives no
 /// interface at all, while a working one always has the loopback.
 fn listed(nics: &[Nic]) -> Option<Vec<Ipv4Addr>> {
@@ -534,6 +553,29 @@ mod tests {
         assert_eq!(at("127.0.0.1:1", &lan), "127.0.0.1");
         assert_eq!(at("[::]:47800", &lan), "", "v6-only socket on Windows");
         assert_eq!(at("0.0.0.0:47800", &[]), "", "no interface: refuse");
+    }
+
+    #[test]
+    fn a_session_on_a_cable_has_no_wifi_adapter() {
+        use netdev::interface::types::InterfaceType;
+        let interfaces = || {
+            [
+                ("wifi", InterfaceType::Wireless80211, "192.168.1.9/24"),
+                ("cable", InterfaceType::Ethernet, "10.42.0.7/24"),
+            ]
+            .map(|(name, if_type, net)| netdev::Interface {
+                name: name.into(),
+                if_type,
+                ipv4: vec![net.parse().unwrap()],
+                ..netdev::Interface::dummy()
+            })
+            .to_vec()
+        };
+        let at = |ip: &str| wifi_among(interfaces(), ip.parse().unwrap());
+        assert_eq!(at("10.42.0.7"), None);
+        assert_eq!(at("192.168.1.10"), None, "no adapter has it");
+        assert_eq!(at("192.168.1.9").as_deref(), Some("wifi"));
+        assert_eq!(at("::ffff:192.168.1.9").as_deref(), Some("wifi"));
     }
 
     #[test]

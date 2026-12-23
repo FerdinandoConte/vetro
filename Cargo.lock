@@ -4261,6 +4261,7 @@ dependencies = [
  "vetro-ipc",
  "vetro-protocol",
  "vetro-transport",
+ "vetro-wlan",
  "windows",
 ]
 
@@ -4335,6 +4336,13 @@ dependencies = [
  "tauri-build",
  "tokio",
  "vetro-ipc",
+]
+
+[[package]]
+name = "vetro-wlan"
+version = "0.0.0"
+dependencies = [
+ "windows",
 ]
 
 [[package]]

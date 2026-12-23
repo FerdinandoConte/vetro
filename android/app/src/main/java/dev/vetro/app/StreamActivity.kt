@@ -4,6 +4,7 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -54,6 +55,11 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
     private lateinit var host: PairedHost
     private var token: ByteArray? = null // first connection only; dropped once the pairing is confirmed
     private var addressChecked = false
+    private val wifiLock by lazy { // null on a device without Wi-Fi
+        applicationContext.getSystemService(WifiManager::class.java)
+            ?.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "vetro-stream")
+            ?.apply { setReferenceCounted(false) }
+    }
     private var handle = 0L
     private var hudVisible = true
     private var vsyncCount = 0
@@ -294,6 +300,7 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
             streamH,
             (mode.refreshRate * 1000).roundToInt(),
             resources.displayMetrics.densityDpi,
+            addressChecked, // the pinned PC already answered at this address in this activity
         )
         input.reset() // the new session's host has no pointers
         showPicture = true
@@ -318,6 +325,7 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
         savePairing()
         VetroCore.nativeStop(handle)
         handle = 0L
+        wifiLock?.release()
     }
 
     /**
@@ -335,6 +343,7 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
     private fun refresh() {
         savePairing()
         val state = VetroCore.nativeState(handle)
+        if (WifiGate.hold(state)) wifiLock?.acquire() else wifiLock?.release() // repeats do nothing: not reference-counted
         showPicture = PictureGate.show(state)
         blank.visibility = if (showPicture) View.GONE else View.VISIBLE
         message = when (state) {

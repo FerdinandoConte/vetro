@@ -109,8 +109,9 @@ impl Device {
     }
 }
 
-/// Moving vertical bars, entirely on the GPU: eight NV12 textures (one per phase) uploaded once,
+/// A moving pattern, entirely on the GPU: eight NV12 textures (one per phase) uploaded once,
 /// then each frame is one GPU copy into the encoder's surface. Nothing is read back.
+/// [`Bars::new`] draws moving vertical bars, [`Bars::noise`] a picture that fills the bitrate.
 pub struct Bars {
     phases: Vec<ID3D11Texture2D>,
 }
@@ -125,16 +126,44 @@ pub fn bar_luma(seq: u32, x: u32) -> u8 {
     (16 + bar * 30) as u8
 }
 
+/// Luma of pixel (`x`, `y`) in frame `seq` of [`Bars::noise`]: one of 16 levels around mid-grey,
+/// from a hash (SplitMix64's) of the pixel and of `seq` modulo 8.
+///
+/// Why 16 levels: noise over the full range is 686 KB a frame at QSV's highest QP (#130), 13 times
+/// what 50 Mbit/s at 120 Hz allows, while with 8 levels QSV still followed a 5 Mbit/s target.
+pub fn noise_luma(seq: u32, x: u32, y: u32) -> u8 {
+    let mut h = u64::from(seq % 8) << 56 | u64::from(y) << 28 | u64::from(x);
+    h = h.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    h = (h ^ h >> 30).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h = (h ^ h >> 27).wrapping_mul(0x94D0_49BB_1331_11EB);
+    120 + (h >> 60) as u8
+}
+
 impl Bars {
     pub fn new(dev: &Device, width: u32, height: u32) -> Result<Self, Error> {
+        Self::upload(dev, width, height, |phase, x, _| bar_luma(phase, x))
+    }
+
+    /// Noise that no earlier picture predicts (`--test-pattern gpu-noise`, #184). It repeats after
+    /// eight frames: at the tablet's mode HEVC keeps at most seven reference pictures.
+    pub fn noise(dev: &Device, width: u32, height: u32) -> Result<Self, Error> {
+        Self::upload(dev, width, height, noise_luma)
+    }
+
+    fn upload(
+        dev: &Device,
+        width: u32,
+        height: u32,
+        luma_at: impl Fn(u32, u32, u32) -> u8,
+    ) -> Result<Self, Error> {
         let (w, h) = (width as usize, height as usize);
         let mut phases = Vec::with_capacity(8);
         let mut data = vec![0u8; w * h * 3 / 2];
         for phase in 0..8 {
             let (luma, chroma) = data.split_at_mut(w * h);
-            for row in luma.chunks_exact_mut(w) {
+            for (y, row) in luma.chunks_exact_mut(w).enumerate() {
                 for (x, px) in row.iter_mut().enumerate() {
-                    *px = bar_luma(phase, x as u32);
+                    *px = luma_at(phase, x as u32, y as u32);
                 }
             }
             chroma.fill(128);
@@ -181,5 +210,77 @@ impl Bars {
             dev.context
                 .CopySubresourceRegion(dst, index, 0, 0, 0, src, 0, None)
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The latency runs need a picture that changes in every frame, in luma a limited-range
+    /// decoder keeps (16 to 235).
+    #[test]
+    fn the_bars_are_eight_levels_and_move_one_bar_per_frame() {
+        let mut levels: Vec<u8> = (0..8).map(|bar| bar_luma(0, bar * BAR)).collect();
+        for seq in [0, 5, 7, u32::MAX - 1] {
+            for x in 0..16 * BAR {
+                assert_eq!(bar_luma(seq, x), bar_luma(seq, x / BAR * BAR), "flat bars");
+                assert_eq!(bar_luma(seq + 1, x), bar_luma(seq, x + BAR));
+            }
+        }
+        levels.sort_unstable();
+        levels.dedup();
+        assert_eq!(levels.len(), 8, "neighbours differ, so every frame does");
+        assert!(levels.iter().all(|l| (16..=235).contains(l)));
+    }
+
+    /// Runs of different builds must show the encoder the same pictures.
+    #[test]
+    fn the_noise_depends_only_on_the_frame_number_and_the_pixel() {
+        let at = [(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1), (7, 2959, 1847)];
+        assert_eq!(
+            at.map(|(s, x, y)| noise_luma(s, x, y)),
+            [134, 132, 129, 126, 130]
+        );
+        for (seq, x, y) in at {
+            assert_eq!(noise_luma(seq + 8, x, y), noise_luma(seq, x, y));
+        }
+        let mut seen = [0u32; 256];
+        for i in 0..64 * 64 {
+            seen[usize::from(noise_luma(0, i % 64, i / 64))] += 1;
+        }
+        assert!(seen[120..136].iter().all(|n| *n > 0), "16 levels");
+        assert_eq!(seen[120..136].iter().sum::<u32>(), 64 * 64, "no others");
+    }
+
+    /// Every 16×16 block of the tablet's picture is new in every frame, the wrap included.
+    #[test]
+    fn the_noise_changes_everywhere_from_frame_to_frame() {
+        for seq in 0..8 {
+            for (by, bx) in (0..1848 / 16).flat_map(|by| (0..2960 / 16).map(move |bx| (by, bx))) {
+                // Every fourth row of the block: 64 pixels, of which 60 change on average.
+                let changed = (0..64)
+                    .map(|i| (bx * 16 + i % 16, by * 16 + i / 16 * 4))
+                    .filter(|&(x, y)| noise_luma(seq, x, y) != noise_luma(seq + 1, x, y))
+                    .count();
+                assert!(
+                    changed >= 40,
+                    "frame {seq}, block {bx},{by}: {changed} of 64"
+                );
+            }
+        }
+    }
+
+    /// The bars are cheap because each frame is the one before it, moved. The noise is not: no
+    /// offset near a pixel predicts it better than chance (1 in 16).
+    #[test]
+    fn no_motion_predicts_the_noise() {
+        for (dy, dx) in (0..=32).flat_map(|dy| (0..=32).map(move |dx| (dy, dx))) {
+            let same = (0..64 * 64)
+                .map(|i| (100 + i % 64, 100 + i / 64))
+                .filter(|&(x, y)| noise_luma(1, x, y) == noise_luma(0, x + dx - 16, y + dy - 16))
+                .count();
+            assert!(same < 64 * 64 / 10, "offset {dx},{dy} minus 16: {same}");
+        }
     }
 }

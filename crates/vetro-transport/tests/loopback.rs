@@ -290,6 +290,47 @@ async fn a_used_token_cannot_pair_a_second_device() {
 }
 
 #[tokio::test]
+async fn a_paired_client_uses_up_the_live_token_too() {
+    // The tablet forgot the PC, the PC did not forget the tablet: its owner scans a new code
+    // (#199).
+    let (client_id, client) = new_client();
+    let rig = Rig::new(&[client_id.fingerprint()]);
+    let pin = rig.host_id.fingerprint();
+    let token = rig.host.start_pairing().unwrap();
+    let (h, c) = rig.connect(&client, pin, Some(token.clone())).await;
+    let (h, _c) = (h.unwrap(), c.unwrap());
+    assert!(!rig.host.pairing_open());
+    assert!(h.token_used && !h.newly_paired);
+
+    // Somebody who saw the code cannot use it any more.
+    let (_, second) = new_client();
+    let (h, c) = rig.connect(&second, pin, Some(token)).await;
+    assert!(matches!(h, Err(Error::Handshake(_))));
+    assert!(matches!(c, Err(Error::Handshake(_))));
+    assert_eq!(rig.host.paired(), vec![client_id.fingerprint()]);
+}
+
+#[tokio::test]
+async fn a_paired_client_without_the_live_token_leaves_the_window_open() {
+    let (client_id, client) = new_client();
+    let rig = Rig::new(&[client_id.fingerprint()]);
+    let pin = rig.host_id.fingerprint();
+    let replaced = rig.host.start_pairing().unwrap();
+    let live = rig.host.start_pairing().unwrap();
+    for token in [None, Some(PairToken([7; 16])), Some(replaced)] {
+        let (h, c) = rig.connect(&client, pin, token).await;
+        assert!(c.is_ok());
+        let h = h.unwrap();
+        assert!(!h.token_used && !h.newly_paired);
+        assert!(rig.host.pairing_open());
+    }
+    // The window was meant for another device, and still works for it.
+    let (_, other) = new_client();
+    let (h, c) = rig.connect(&other, pin, Some(live)).await;
+    assert!(h.unwrap().newly_paired && c.is_ok());
+}
+
+#[tokio::test]
 async fn unpairing_rejects_the_next_handshake() {
     let (client_id, client) = new_client();
     let rig = Rig::new(&[client_id.fingerprint()]);

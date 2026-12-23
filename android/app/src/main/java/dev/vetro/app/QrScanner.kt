@@ -20,12 +20,31 @@ import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.ReaderException
 import com.google.zxing.common.HybridBinarizer
 import com.google.zxing.qrcode.QRCodeReader
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
-/** Back-camera preview that reports the text of every QR code it reads, on a camera thread. */
+/** Runs [open]; false when the device has no back camera to open, so only the typed link is left. */
+internal fun cameraOpens(open: () -> Unit): Boolean = try {
+    open()
+    true
+} catch (e: ExecutionException) {
+    false // CameraX did not start: no camera at all
+} catch (e: IllegalArgumentException) {
+    false // no camera for DEFAULT_BACK_CAMERA
+}
+
+/**
+ * Back-camera preview that reports the text of every QR code it reads, on a camera thread, or [onUnavailable]
+ * once, on the main thread, when there is no back camera.
+ */
 @Composable
-fun QrScanner(lifecycleOwner: LifecycleOwner, modifier: Modifier = Modifier, onText: (String) -> Unit) {
+fun QrScanner(
+    lifecycleOwner: LifecycleOwner,
+    modifier: Modifier = Modifier,
+    onUnavailable: () -> Unit,
+    onText: (String) -> Unit,
+) {
     val context = LocalContext.current
     val executor = remember { Executors.newSingleThreadExecutor() }
     val provider = remember { arrayOfNulls<ProcessCameraProvider>(1) }
@@ -43,15 +62,18 @@ fun QrScanner(lifecycleOwner: LifecycleOwner, modifier: Modifier = Modifier, onT
         val future = ProcessCameraProvider.getInstance(ctx)
         future.addListener({
             if (disposed.get()) return@addListener // left the screen before the camera provider was ready
-            val p = future.get()
-            provider[0] = p
-            val preview = Preview.Builder().build().also { it.surfaceProvider = view.surfaceProvider }
-            val analysis = ImageAnalysis.Builder()
-                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                .build()
-            analysis.setAnalyzer(executor, QrAnalyzer(onText))
-            p.unbindAll()
-            p.bindToLifecycle(lifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis)
+            val opened = cameraOpens {
+                val p = future.get()
+                provider[0] = p
+                val preview = Preview.Builder().build().also { it.surfaceProvider = view.surfaceProvider }
+                val analysis = ImageAnalysis.Builder()
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                    .build()
+                analysis.setAnalyzer(executor, QrAnalyzer(onText))
+                p.unbindAll()
+                p.bindToLifecycle(lifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis)
+            }
+            if (!opened) onUnavailable()
         }, ContextCompat.getMainExecutor(context))
         view
     })

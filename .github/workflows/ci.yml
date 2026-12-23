@@ -83,6 +83,19 @@ jobs:
       - if: runner.os == 'Windows'
         run: cargo build -p vetro-tray
 
+  # The tablet's CPU architecture: lost fragments are rebuilt there with NEON (vetro_protocol::fec).
+  # Not a required check.
+  protocol-aarch64:
+    name: protocol (aarch64)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - run: cargo test -p vetro-protocol
+
   supply-chain:
     name: supply-chain (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -189,6 +202,12 @@ jobs:
           ANDROID_NDK_ROOT: ${{ steps.ndk.outputs.ndk-path }}
         # x86_64 next to arm64-v8a: the emulator (ARCHITECTURE section 14); must match abiFilters in app/build.gradle.kts.
         run: cargo ndk -t arm64-v8a -t x86_64 -o android/app/src/main/jniLibs build -p vetro-client --release
+      # As tools/hil/run-hil.ps1 builds it; only that script runs it, on the tablet.
+      - name: Build the HIL transport bench
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+          ANDROID_NDK_ROOT: ${{ steps.ndk.outputs.ndk-path }}
+        run: cargo ndk -t arm64-v8a build --release -p vetro-transport --features test-util --example loopback_bench
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin

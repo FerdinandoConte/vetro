@@ -10,10 +10,14 @@
 //! noisy:
 //!
 //! ```text
-//! cargo run --release -p vetro-transport --example loopback_bench -- [frames] [bytes] [fec%]
+//! cargo run --release -p vetro-transport --features test-util --example loopback_bench -- [frames] [bytes] [fec%]
 //! ```
 //!
 //! Besides the readable lines it prints one JSON line per mode for `tools/hil`.
+//!
+//! `probe` and `listen` are the two ends of the cross-device probe (`probe/mod.rs`).
+
+mod probe;
 
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::OnceLock;
@@ -45,17 +49,25 @@ struct Run {
     send_errors: u32,
 }
 
-/// Records a datagram; `true` once the last frame completed.
-fn take(r: &mut Reassembler, lat: &mut Vec<u64>, dgram: &[u8], frames: u32) -> bool {
+/// Adds a datagram; the frame it completes, if any, and when.
+fn complete(r: &mut Reassembler, dgram: &[u8]) -> Option<(FrameInfo, u64)> {
     let Ok(Datagram::Video { header, payload }) = decode_datagram(dgram) else {
-        return false;
+        return None;
     };
     let now = now_us();
-    if let Ok(PushOutcome::Complete(f)) = r.push(now, &header, payload) {
-        lat.push(now - f.info.capture_ts_us);
-        return f.info.frame_id + 1 == frames;
+    match r.push(now, &header, payload) {
+        Ok(PushOutcome::Complete(f)) => Some((f.info, now)),
+        _ => None,
     }
-    false
+}
+
+/// Records a datagram; `true` once the last frame completed.
+fn take(r: &mut Reassembler, lat: &mut Vec<u64>, dgram: &[u8], frames: u32) -> bool {
+    let Some((info, now)) = complete(r, dgram) else {
+        return false;
+    };
+    lat.push(now - info.capture_ts_us);
+    info.frame_id + 1 == frames
 }
 
 /// The one pacing loop of both modes: frame `n` is sent at `start + n × interval`, on a plain
@@ -219,7 +231,13 @@ fn report(mode: &str, frames: u32, bytes: usize, fec: u8, size: usize, mut r: Ru
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
-async fn main() {
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("probe") => return probe::send(&args[1..]).await,
+        Some("listen") => return probe::listen(&args[1..]).await,
+        _ => {}
+    }
     let frames = arg(1, 2400) as u32; // 20 s at 120 fps
     let bytes = arg(2, 52_000); // ~50 Mbit/s at 120 fps
     let fec = arg(3, 0) as u8;
@@ -230,4 +248,5 @@ async fn main() {
         .await
         .unwrap();
     report("udp", frames, bytes, fec, size, u);
+    Ok(())
 }

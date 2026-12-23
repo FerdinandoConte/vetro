@@ -43,7 +43,7 @@ use overlay::{Changes, Overlay};
 use pump::{EncodedFrame, Pump};
 use source::{Clock, MovingBars, VideoSource};
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -53,7 +53,7 @@ use telemetry::{FrameRecord, Record, Telemetry};
 use tokio::sync::{mpsc, watch};
 use vetro_display::{Error as DisplayError, Mode, Monitor, VirtualDisplay};
 use vetro_encode::backend;
-use vetro_encode::rate::RateController;
+use vetro_encode::rate::{CEILING_US, RateController};
 use vetro_ipc::{Device, PairingStarted, Settings, Status};
 use vetro_protocol::datagram::CursorPosition;
 use vetro_protocol::messages::{
@@ -105,6 +105,10 @@ fn mmcss() -> Option<()> {
 struct Stream {
     pump: Pump,
     rate: RateController,
+    /// The peer's address if it is on the USB tethering cable ([`discovery::over_tether`]).
+    usb_peer: Option<IpAddr>,
+    /// A report showed loss: until this host time the cable gets parity too.
+    lossy_until_us: Option<u64>,
     sent: Sent,
     /// The virtual monitor's name, for input mapping.
     monitor: Option<String>,
@@ -112,8 +116,64 @@ struct Stream {
     overlay: Option<Arc<Overlay>>,
     /// Sequence number of the last cursor position sent.
     cursor_seq: u32,
+    /// Media streaming mode is requested while this is held (#154).
+    #[cfg(windows)]
+    _wlan: Option<std::sync::mpsc::Sender<()>>,
     /// Last, so the source has stopped when the monitor's grace period starts.
     _monitor: Option<Lease>,
+}
+
+/// Asks for media streaming mode on the Wi-Fi adapter that carries the session, if `switch` is `1`,
+/// until the result is dropped. An error is logged and the stream runs without it. Every WLAN call
+/// is on a detached thread: a service that hangs delays neither the start nor the end of a stream.
+#[cfg(windows)]
+fn wlan_streaming(
+    switch: Option<&std::ffi::OsStr>,
+    local: Option<std::net::IpAddr>,
+) -> Option<std::sync::mpsc::Sender<()>> {
+    if switch.is_none_or(|v| v != "1") {
+        return None;
+    }
+    let (held, ended) = std::sync::mpsc::channel();
+    let run = move || {
+        let Some(adapter) = local.and_then(discovery::wifi_adapter) else {
+            log(format_args!(
+                "Wi-Fi media streaming mode: the session is not on Wi-Fi"
+            ));
+            return;
+        };
+        let request = match vetro_wlan::Streaming::start(&adapter) {
+            Ok(r) => r,
+            Err(e) => {
+                log(format_args!("Wi-Fi media streaming mode: {e}"));
+                return;
+            }
+        };
+        // Read back, so that a log proves the mode at both ends of the stream.
+        let state = || match request.is_on() {
+            Ok(true) => "on".into(),
+            Ok(false) => "off".into(),
+            Err(e) => format!("unknown ({e})"),
+        };
+        log(format_args!(
+            "Wi-Fi media streaming mode requested, reads back: {}",
+            state()
+        ));
+        // Nothing is ever sent: this returns when the stream drops its end.
+        let _ = ended.recv();
+        log(format_args!(
+            "Wi-Fi media streaming mode at the end of the stream: {}",
+            state()
+        ));
+    };
+    if let Err(e) = std::thread::Builder::new()
+        .name("vetro-wlan".into())
+        .spawn(run)
+    {
+        log(format_args!("Wi-Fi media streaming mode: {e}"));
+        return None;
+    }
+    Some(held)
 }
 
 impl Stream {
@@ -122,6 +182,23 @@ impl Stream {
         let sent_kbps = self.sent.kbps(now_us);
         if let Some(kbps) = self.rate.on_feedback(fb, now_us, sent_kbps).bitrate_kbps {
             self.pump.set_bitrate(kbps);
+        }
+        if fb.loss_permille > 0 {
+            self.lossy_until_us = Some(now_us.saturating_add(CEILING_US));
+        } else if self.lossy_until_us.is_some_and(|until| now_us >= until) {
+            self.lossy_until_us = None;
+        }
+    }
+
+    /// FEC share of the next frame, sent to `peer`: none on the cable while the client reports no
+    /// loss, else rate control's. After a report with loss the cable goes back to none once
+    /// [`CEILING_US`] passed without another: until then every lost datagram would cost a
+    /// keyframe. A session QUIC migrates off the cable has another address, so it gets parity.
+    fn fec_percent(&self, peer: IpAddr) -> u8 {
+        if self.usb_peer == Some(peer) && self.lossy_until_us.is_none() {
+            0
+        } else {
+            self.rate.fec_percent()
         }
     }
 }
@@ -237,6 +314,7 @@ impl Engine {
             pairing: false,
             session: None,
             problem: None,
+            stopping: false,
             devices: devices(&host.paired()),
         };
         let (kick, kick_rx) = mpsc::channel(1);
@@ -338,12 +416,14 @@ impl Engine {
                         Ok(s) => {
                             // Saved here, not in the session task, so the disk write never
                             // delays a running stream.
-                            if s.newly_paired {
-                                if let Err(e) = shared.persist().await {
-                                    log(format_args!(
-                                        "pairing not saved, it lasts until the engine stops: {e}"
-                                    ));
-                                }
+                            if s.newly_paired
+                                && let Err(e) = shared.persist().await
+                            {
+                                log(format_args!(
+                                    "pairing not saved, it lasts until the engine stops: {e}"
+                                ));
+                            }
+                            if s.token_used {
                                 shared.token_used();
                             }
                             let _ = tx.send(s).await;
@@ -364,16 +444,25 @@ impl Engine {
                     Some(s) = sessions.recv() => s,
                 },
             };
+            if let Some(a) = &advertiser {
+                a.session(true);
+            }
             match self
                 .serve(session, session_no, &mut sessions, &mut kick, &mut shutdown)
                 .await
             {
                 End::Replaced(s) => next = Some(*s),
-                End::Closed => {}
+                End::Closed => {
+                    if let Some(a) = &advertiser {
+                        a.session(false);
+                    }
+                }
                 End::Shutdown => break,
             }
         }
 
+        // First, so that it is out before the pipe goes: the tray does not start this engine again.
+        self.shared.publish(|st| st.stopping = true);
         acceptor.abort();
         self.with_monitor(Display::remove_now).await;
         if let Some(a) = advertiser {
@@ -392,33 +481,19 @@ impl Engine {
         Ok(())
     }
 
-    /// Publishes the service on the LAN addresses of the bound socket. Discovery is a
-    /// convenience (the tablet can always dial an address, section 6.2), so a failure is
-    /// logged and the engine serves anyway.
-    fn advertise(&self) -> Option<discovery::Advertiser> {
+    /// Publishes the service on the LAN addresses of the bound socket and follows the network
+    /// ([`discovery::Follower`]). Discovery is a convenience (the tablet can always dial an
+    /// address, section 6.2), so a failure is logged and the engine serves anyway.
+    fn advertise(&self) -> Option<discovery::Follower> {
         for line in
             discovery::tether_report(&discovery::interfaces(), discovery::default_route_ip())
         {
             log(format_args!("{line}"));
         }
         let bound = self.local_addr().ok()?;
-        let addrs = discovery::dial_addrs(bound, &discovery::lan_ipv4s());
-        if addrs.is_empty() {
-            log(format_args!(
-                "mDNS off: no suitable LAN IPv4 address for {bound}"
-            ));
-            return None;
-        }
-        match discovery::Advertiser::start(&addrs, bound.port(), self.shared.fingerprint) {
-            Ok(a) => {
-                log(format_args!("advertising _vetro._udp on {addrs:?}"));
-                Some(a)
-            }
-            Err(e) => {
-                log(format_args!("mDNS off: {e}"));
-                None
-            }
-        }
+        discovery::Follower::start(bound, self.shared.fingerprint)
+            .inspect_err(|e| log(format_args!("mDNS off: {e}")))
+            .ok()
     }
 
     async fn serve<F: Future<Output = ()>>(
@@ -720,13 +795,32 @@ impl Engine {
         };
         send_control(s, &ControlMessage::Configure(configure)).await?;
         let overlay = source.overlay();
+        let peer = s.peer_ip();
+        // Lists the adapters: off the async workers. A failure means Wi-Fi's behaviour.
+        let usb = tokio::task::spawn_blocking(move || {
+            discovery::over_tether(peer, &discovery::interfaces())
+        })
+        .await
+        .unwrap_or(false);
+        if usb {
+            log(format_args!("the session is on USB tethering: no FEC"));
+        }
+        #[cfg(windows)]
+        let wlan = wlan_streaming(
+            std::env::var_os("VETRO_WLAN_STREAMING").as_deref(),
+            s.local_ip(),
+        );
         Ok(Stream {
             pump: Pump::start(source, self.clock)?,
             rate: RateController::new(kbps, live_retarget),
+            usb_peer: usb.then_some(peer),
+            lossy_until_us: None,
             sent: Sent::new(self.clock.now_us()),
             monitor: monitor_name,
             overlay,
             cursor_seq: 0,
+            #[cfg(windows)]
+            _wlan: wlan,
             _monitor: lease,
         })
     }
@@ -742,7 +836,7 @@ impl Engine {
         frame: EncodedFrame,
         host_times: Option<&HostTimes>,
     ) -> Result<(), Error> {
-        let (pump, fec_percent) = (&stream.pump, stream.rate.fec_percent());
+        let (pump, fec_percent) = (&stream.pump, stream.fec_percent(s.peer_ip()));
         let res = s.send_frame(fragmenter, frame.info, &frame.data, fec_percent);
         let send_us = self.clock.now_us();
         let out = match res {
@@ -817,7 +911,7 @@ impl Shared {
         Ok((token, generation))
     }
 
-    /// A token was redeemed (its device is saved): the window it belonged to is over. A window
+    /// A token was used (a new device is saved): the window it belonged to is over. A window
     /// opened since, while the save ran, is a new one and stays; closing it here would leave
     /// its token live while no owner or UI sees a window.
     fn token_used(&self) {
@@ -1090,7 +1184,8 @@ fn open_source(
             true,
         )),
         #[cfg(windows)]
-        TestPattern::GpuBars => gpu_bars(
+        TestPattern::GpuBars | TestPattern::GpuNoise => gpu_bars(
+            pattern,
             candidates,
             adapter,
             width,
@@ -1100,6 +1195,7 @@ fn open_source(
         ),
         #[cfg(windows)]
         TestPattern::Scripted => gpu_bars(
+            pattern,
             candidates,
             adapter,
             width,
@@ -1124,9 +1220,14 @@ fn open_source(
             )
         }
         #[cfg(not(windows))]
-        TestPattern::GpuBars | TestPattern::Scripted | TestPattern::Desktop => {
+        TestPattern::GpuBars
+        | TestPattern::GpuNoise
+        | TestPattern::Scripted
+        | TestPattern::Desktop => {
             let _ = (adapter, width, height);
-            Err(Error::Protocol("gpu-bars and desktop capture need Windows"))
+            Err(Error::Protocol(
+                "GPU patterns and desktop capture need Windows",
+            ))
         }
     }
 }
@@ -1190,9 +1291,10 @@ fn desktop(
     Ok((Box::new(source::Desktop::new(capture, enc)), profile, live))
 }
 
-/// GPU bars into the render adapter's hardware encoder: the first candidate that opens.
+/// GPU bars (or noise) into the render adapter's hardware encoder: the first candidate that opens.
 #[cfg(windows)]
 fn gpu_bars(
+    pattern: TestPattern,
     candidates: &[Profile],
     adapter: Option<u64>,
     width: u32,
@@ -1204,7 +1306,11 @@ fn gpu_bars(
     use vetro_encode::ffmpeg::Surface;
 
     let device = Device::open(adapter).map_err(host_error)?;
-    let bars = Bars::new(&device, width, height).map_err(host_error)?;
+    let bars = match pattern {
+        TestPattern::GpuNoise => Bars::noise(&device, width, height),
+        _ => Bars::new(&device, width, height),
+    }
+    .map_err(host_error)?;
     let mode = (width, height, refresh_mhz, bitrate_kbps);
     let (enc, profile) = open_encoder(&device, candidates, mode)?;
     let paint: source::Painter<Surface> =
@@ -1233,6 +1339,20 @@ mod tests {
     use vetro_transport::Client;
 
     const WAIT: Duration = Duration::from_secs(10);
+
+    /// The address is not a Wi-Fi one, so no case here changes the PC's Wi-Fi.
+    #[cfg(windows)]
+    #[test]
+    fn media_streaming_mode_is_off_by_default() {
+        let local = Some(std::net::Ipv4Addr::LOCALHOST.into());
+        for switch in [None, Some(""), Some("0"), Some("true")] {
+            assert!(
+                wlan_streaming(switch.map(AsRef::as_ref), local).is_none(),
+                "{switch:?}"
+            );
+        }
+        assert!(wlan_streaming(Some("1".as_ref()), local).is_some());
+    }
 
     fn report(delay_gradient_us: i32) -> TelemetryMessage {
         TelemetryMessage::LinkFeedback(LinkFeedback {
@@ -1300,11 +1420,51 @@ mod tests {
         Stream {
             pump: Pump::start(Box::new(MovingBars::new(60_000, CAP)), clock).unwrap(),
             rate: RateController::new(CAP, true),
+            usb_peer: None,
+            lossy_until_us: None,
             sent: Sent::new(clock.now_us()),
             monitor: None,
             overlay: None,
             cursor_seq: 0,
+            #[cfg(windows)]
+            _wlan: None,
             _monitor: None,
+        }
+    }
+
+    /// #173: a busy PC's own delay swings by 10 ms while the link's queue grows by 11 ms per
+    /// report. The client's delay holds both, in windows aligned with the host's or one report
+    /// apart, and the queue must show through.
+    #[tokio::test]
+    async fn a_swinging_pc_delay_does_not_hide_a_congested_link() {
+        let cfg = Config {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            ..Config::default()
+        };
+        let engine = Engine::bind(&cfg, &Identity::generate().unwrap()).unwrap();
+        let ((_host, _client, h), _c, _rx) = telemetry_pair().await;
+        // Capture times lie up to 10 ms back.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let pc_us = |report: u64| (report % 2) * 10_000;
+        for apart in [0, 1] {
+            let mut st = moving_bars_stream(engine.clock);
+            st.sent = Sent::new(0);
+            for i in 1..=6 {
+                let mut f = st.pump.mailbox.take().await.unwrap();
+                f.meta.capture_us = engine.clock.now_us() - pc_us(i + apart);
+                // One interval at the cap, so the report is not app-limited.
+                f.data.resize(CAP as usize * 1_000 / 8 / 10, 0);
+                engine
+                    .send(&h, 0, &mut Fragmenter::new(), &mut st, f, None)
+                    .unwrap();
+                let report = LinkFeedback {
+                    delay_gradient_us: 11_000 + pc_us(i) as i32 - pc_us(i - 1) as i32,
+                    received_kbps: CAP * 9 / 10,
+                    ..calm()
+                };
+                st.on_feedback(&report, i * u64::from(LINK_FEEDBACK_INTERVAL_US));
+            }
+            assert!(st.rate.bitrate_kbps() < CAP, "windows {apart} report apart");
         }
     }
 
@@ -1347,6 +1507,127 @@ mod tests {
                 visible: true
             })
         );
+    }
+
+    /// #114, over a real connection: no parity on the cable, rate control's share on Wi-Fi and
+    /// after a migration off the cable. A datagram lost without parity costs its frame, and the
+    /// client's keyframe request brings a keyframe.
+    #[tokio::test]
+    async fn usb_frames_have_no_parity_and_a_lost_datagram_is_recovered_by_a_keyframe() {
+        use vetro_protocol::datagram::{Datagram, FrameFlags, decode_datagram};
+        use vetro_protocol::messages::KeyframeRequest;
+        use vetro_protocol::{PushOutcome, Reassembler, ReassemblerConfig};
+
+        let cfg = Config {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            ..Config::default()
+        };
+        let engine = Engine::bind(&cfg, &Identity::generate().unwrap()).unwrap();
+        let ((_host, _client, mut h), c, _rx) = telemetry_pair().await;
+        let peer = h.peer_ip();
+        assert!(peer.is_loopback());
+        let mut stream = Some(moving_bars_stream(engine.clock));
+        let mut fragmenter = Fragmenter::new();
+        let mut reassembler = Reassembler::new(ReassemblerConfig {
+            frame_timeout_us: 10_000_000,
+            ..ReassemblerConfig::for_refresh(60_000)
+        });
+        // Sends the next frame and returns its header, whether it completed on the client, and
+        // whether it is a keyframe; `lose` drops its first datagram on the way.
+        let mut one = async |stream: &mut Option<Stream>, h: &HostSession, lose: bool| {
+            let st = stream.as_mut().unwrap();
+            let frame = next_frame(Some(&st.pump)).await.unwrap();
+            engine.send(h, 0, &mut fragmenter, st, frame, None).unwrap();
+            let (mut got, mut complete) = (0, false);
+            loop {
+                let d = tokio::time::timeout(WAIT, c.read_datagram()).await;
+                let d = d.unwrap().unwrap();
+                let Ok(Datagram::Video { header, payload }) = decode_datagram(&d) else {
+                    panic!("expected a video fragment");
+                };
+                got += 1;
+                if !(lose && got == 1) {
+                    let out = reassembler.push(0, &header, payload).unwrap();
+                    complete |= matches!(out, PushOutcome::Complete(_));
+                }
+                if got == header.frag_count {
+                    let key = header.flags.contains(FrameFlags::KEYFRAME);
+                    break (header, complete, key);
+                }
+            }
+        };
+
+        let other: IpAddr = "10.42.0.129".parse().unwrap();
+        for wifi in [None, Some(other)] {
+            stream.as_mut().unwrap().usb_peer = wifi;
+            let share = stream.as_ref().unwrap().rate.fec_percent();
+            let (hd, complete, _) = one(&mut stream, &h, false).await;
+            let parity = (hd.data_count() * u16::from(share)).div_ceil(100);
+            assert!(parity > 0 && complete);
+            assert_eq!(u16::from(hd.fec_parity), parity, "unchanged on Wi-Fi");
+            assert!(one(&mut stream, &h, true).await.1, "parity rebuilds it");
+        }
+
+        stream.as_mut().unwrap().usb_peer = Some(peer);
+        let (hd, complete, _) = one(&mut stream, &h, false).await;
+        assert!(hd.frag_count > 1 && complete);
+        assert_eq!(hd.fec_parity, 0, "no parity on the cable");
+        let (lost, complete, _) = one(&mut stream, &h, true).await;
+        assert_eq!((lost.fec_parity, complete), (0, false), "the frame is lost");
+        // What the client sends then (vetro-client/tests/session.rs, an incomplete frame).
+        let ask = ControlMessage::KeyframeRequest(KeyframeRequest {
+            lost_frame_id: lost.frame_id,
+        });
+        assert!(engine.on_control(&mut h, ask, &mut stream).await.unwrap());
+        // The pump may have made one or two frames before the request.
+        let mut recovered = false;
+        for _ in 0..5 {
+            let (hd, complete, key) = one(&mut stream, &h, false).await;
+            assert_eq!(hd.fec_parity, 0);
+            recovered |= key && complete;
+        }
+        assert!(recovered, "a whole keyframe follows the request");
+
+        // The client reports that loss: the next frame has parity, and a lost datagram is rebuilt.
+        let loss = LinkFeedback {
+            loss_permille: 10,
+            ..calm()
+        };
+        let now_us = engine.clock.now_us();
+        stream.as_mut().unwrap().on_feedback(&loss, now_us);
+        let (hd, complete, _) = one(&mut stream, &h, true).await;
+        assert!(hd.fec_parity > 0 && complete, "{hd:?}");
+    }
+
+    /// Parity on the cable follows the reports: none without loss, rate control's share from the
+    /// first report with loss until `CEILING_US` after the last one, then none again.
+    #[tokio::test]
+    async fn loss_on_usb_brings_parity_back_until_the_link_was_quiet() {
+        let peer: IpAddr = "10.42.0.129".parse().unwrap();
+        let mut st = moving_bars_stream(Clock::new());
+        st.usb_peer = Some(peer);
+        let mut fec_after = |now_us, loss_permille| {
+            let fb = LinkFeedback {
+                loss_permille,
+                ..calm()
+            };
+            st.on_feedback(&fb, now_us);
+            assert_ne!(st.rate.fec_percent(), 0);
+            (st.fec_percent(peer), st.rate.fec_percent())
+        };
+        assert_eq!(fec_after(1_000_000, 0).0, 0, "no loss");
+        assert_eq!(fec_after(2_000_000, 80), (16, 16), "rate control's share");
+        // Quiet for less than the period, then one more loss: the period starts again.
+        assert_eq!(fec_after(2_000_000 + CEILING_US - 1, 0), (5, 5));
+        let last = 2_000_000 + CEILING_US;
+        assert_eq!(fec_after(last, 1), (5, 5));
+        assert_eq!(fec_after(last + CEILING_US - 1, 0), (5, 5), "not before");
+        assert_eq!(
+            fec_after(last + CEILING_US, 0),
+            (0, 5),
+            "quiet for long enough"
+        );
+        assert_eq!(fec_after(last + CEILING_US + 100_000, 1), (5, 5), "again");
     }
 
     fn calm() -> LinkFeedback {

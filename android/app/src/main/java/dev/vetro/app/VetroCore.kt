@@ -19,7 +19,10 @@ object VetroCore {
         System.loadLibrary("vetro_client")
     }
 
-    /** Returns a handle, or 0 when an argument is invalid. */
+    /**
+     * Returns a handle, or 0 when an argument is invalid. [reachedBefore]: [nativePaired] was true for this
+     * [host] and [port] in an earlier session, so a PC that does not answer is retried, not a failed connection.
+     */
     @JvmStatic
     external fun nativeStart(
         surface: Surface,
@@ -32,6 +35,7 @@ object VetroCore {
         height: Int,
         refreshMhz: Int,
         densityDpi: Int,
+        reachedBefore: Boolean,
     ): Long
 
     @JvmStatic external fun nativeState(handle: Long): Int

@@ -8,7 +8,7 @@
 //! (<https://learn.microsoft.com/en-us/windows/win32/api/wlanapi/ne-wlanapi-wlan_intf_opcode>).
 //! [`Request`] takes its request back when dropped. What a client's death does to its request is
 //! not documented; `examples/wlan_probe.rs revert` checks it. On the reference PC media streaming
-//! mode ended (2026-12-22); the background-scan block is not measured yet.
+//! mode ended (2026-12-22), and so did the background-scan block (2026-12-23).
 //!
 //! No profile, driver, service or registry setting is touched, and automatic configuration stays
 //! as it is. Nothing here returns or logs a network's name or address.

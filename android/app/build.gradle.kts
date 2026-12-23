@@ -1,7 +1,12 @@
+import dev.vetro.version.AppVersion
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
 }
+
+// One version for everything, written in Cargo.toml. The versionCode rule: android/buildSrc (AppVersion.java).
+val cargoVersion = AppVersion.workspaceVersion(rootProject.file("../Cargo.toml").readText())
 
 android {
     namespace = "dev.vetro.app"
@@ -12,8 +17,8 @@ android {
         applicationId = "dev.vetro.app"
         minSdk = 30
         targetSdk = 37
-        versionCode = 1
-        versionName = "0.0.0"
+        versionCode = AppVersion.versionCode(cargoVersion)
+        versionName = cargoVersion
         // x86_64 is for the emulator (ARCHITECTURE section 14); the tablet runs arm64-v8a.
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
     }
@@ -22,6 +27,9 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+
+    // The build's version rule, compiled into the unit tests too.
+    sourceSets { getByName("test") { java.srcDir("../buildSrc/src/main/java") } }
 }
 
 dependencies {

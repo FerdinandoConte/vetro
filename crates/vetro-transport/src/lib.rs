@@ -55,6 +55,8 @@ pub mod close_code {
     pub const VERSION_MISMATCH: u32 = 3;
     /// The host cannot go on streaming (e.g. its encoder kept failing after a GPU reset);
     /// reconnecting may succeed.
+    /// The host sends this and [`HOST_SETUP`] only to a paired client, on a first connection
+    /// after it redeemed the token: the client keeps the pairing on them.
     pub const HOST_ERROR: u32 = 4;
     /// The host is not set up to stream to this client (its virtual display driver is missing,
     /// or does not offer the client's mode): retrying cannot help until someone fixes the PC.

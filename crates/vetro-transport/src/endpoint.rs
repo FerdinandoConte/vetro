@@ -956,8 +956,9 @@ mod tests {
             // The host has checked the token, but cannot open its telemetry stream yet.
             let mut stingy = TransportConfig::default();
             stingy.max_concurrent_uni_streams(VarInt::from_u32(0));
-            let (setup, s) = tokio::join!(
-                async { tokio::spawn(r.host.accept().await.unwrap().establish()) },
+            let mut setup = None;
+            let ((), s) = tokio::join!(
+                async { setup = Some(tokio::spawn(r.host.accept().await.unwrap().establish())) },
                 slow.connect_with(r.addr, pin, Some(token.clone()), Arc::new(stingy)),
             );
             let s = s.unwrap();
@@ -970,7 +971,7 @@ mod tests {
             assert!(h.unwrap().token_used && c.is_ok());
 
             s.conn.set_max_concurrent_uni_streams(VarInt::from_u32(1));
-            let h = setup.await.unwrap();
+            let h = setup.unwrap().await.unwrap();
             if was_paired {
                 let h = h.unwrap();
                 assert!(!h.newly_paired && !h.token_used);

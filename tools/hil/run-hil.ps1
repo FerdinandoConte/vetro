@@ -533,12 +533,6 @@ function Invoke-SelfTest {
             while (-not (& $Done) -and $t.Elapsed.TotalSeconds -lt 60) { Start-Sleep -Milliseconds 20 }
             [math]::Round($t.Elapsed.TotalSeconds, 2)
         }
-        $hogs = 1..(3 * [Environment]::ProcessorCount) | ForEach-Object {
-            $h = [System.Diagnostics.Process]::Start((New-Object System.Diagnostics.ProcessStartInfo 'powershell', '-NoProfile -Command $t=[Diagnostics.Stopwatch]::StartNew(); while ($t.Elapsed.TotalSeconds -lt 90) {}' -Property @{ UseShellExecute = $false; CreateNoWindow = $true }))
-            $h
-        }
-        Start-Sleep -Seconds 3
-        Write-Host "TEMPORARY LOAD: $($hogs.Count) busy processes at normal priority"
         $child = Start-Sleeper
         try {
             [IO.File]::WriteAllText($file, (& $line 100) + '{"type":"host_fr')
@@ -572,7 +566,6 @@ function Invoke-SelfTest {
             Ok "it stops when the monitor under it is another one ($($m.Problem))" (-not $m.Running -and $m.Problem -and $m.Moves -eq 0)
         } finally {
             if (-not $child.HasExited) { $child.Kill() }
-            $hogs | Where-Object { -not $_.HasExited } | ForEach-Object { $_.Kill() }
             Remove-Item -Force $file -ErrorAction SilentlyContinue
         }
     }

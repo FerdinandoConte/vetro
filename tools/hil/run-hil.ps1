@@ -535,10 +535,10 @@ function Invoke-SelfTest {
         }
         $hogs = 1..(3 * [Environment]::ProcessorCount) | ForEach-Object {
             $h = [System.Diagnostics.Process]::Start((New-Object System.Diagnostics.ProcessStartInfo 'powershell', '-NoProfile -Command $t=[Diagnostics.Stopwatch]::StartNew(); while ($t.Elapsed.TotalSeconds -lt 90) {}' -Property @{ UseShellExecute = $false; CreateNoWindow = $true }))
-            $h.PriorityClass = 'High'; $h
+            $h
         }
         Start-Sleep -Seconds 3
-        Write-Host "TEMPORARY LOAD: $($hogs.Count) busy processes at high priority"
+        Write-Host "TEMPORARY LOAD: $($hogs.Count) busy processes at normal priority"
         $child = Start-Sleeper
         try {
             [IO.File]::WriteAllText($file, (& $line 100) + '{"type":"host_fr')

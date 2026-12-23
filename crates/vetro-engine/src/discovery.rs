@@ -129,6 +129,12 @@ pub fn interfaces() -> Vec<Nic> {
     out
 }
 
+/// [`suitable`] over one listing; `None` when the listing failed: `netdev` then gives no
+/// interface at all, while a working one always has the loopback.
+fn listed(nics: &[Nic]) -> Option<Vec<Ipv4Addr>> {
+    (!nics.is_empty()).then(|| suitable(nics))
+}
+
 /// [`suitable`] over the machine's interfaces now.
 pub fn lan_ipv4s() -> Vec<Ipv4Addr> {
     suitable(&interfaces())
@@ -282,26 +288,28 @@ impl Drop for Advertiser {
     }
 }
 
-/// How often [`Follower`] looks at the interfaces. `mdns-sd`'s own thread lists them as often,
-/// and a PC whose network comes up is on the tablet's list within about 6 s (one look, then
-/// about a second of mDNS probing). One look is a few milliseconds of one cold thread.
+/// How often [`Follower`] looks at the interfaces while no session runs: a PC whose network
+/// comes up is on the tablet's list within about 6 s (one look, then about a second of mDNS
+/// probing). One look is `netdev`'s `GetAdaptersAddresses` plus one `GetIfEntry2` per adapter,
+/// which may reach the Wi-Fi driver, so there is none during a session.
 const LOOK_EVERY: Duration = Duration::from_secs(5);
 
 /// The engine's advertisement for as long as it runs: it starts when the PC gets a suitable
-/// address and follows a change (section 5.5), on a thread of its own at normal priority, so
-/// neither the hot path nor the async workers wake for it.
+/// address and follows a change (section 5.5), on a thread of its own at normal priority that
+/// sleeps through every session.
 pub struct Follower {
-    stop: Option<mpsc::Sender<()>>,
+    /// Whether a session runs; dropped to stop the thread.
+    sessions: Option<mpsc::Sender<bool>>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Follower {
     /// Follows the network for a socket bound at `bound`.
     pub fn start(bound: SocketAddr, fingerprint: Fingerprint) -> std::io::Result<Self> {
-        let (stop, stopped) = mpsc::channel();
+        let (sessions, running) = mpsc::channel();
         let run = move || {
             let mut failure = String::new();
-            let lans = looks(stopped, LOOK_EVERY).map(|()| lan_ipv4s());
+            let lans = looks(running, LOOK_EVERY).map(|()| listed(&interfaces()));
             follow(bound, lans, |addrs| {
                 match Advertiser::start(addrs, bound.port(), fingerprint) {
                     Ok(a) => {
@@ -325,9 +333,17 @@ impl Follower {
             .name("vetro-mdns".into())
             .spawn(run)?;
         Ok(Self {
-            stop: Some(stop),
+            sessions: Some(sessions),
             thread: Some(thread),
         })
+    }
+
+    /// A session starts (`true`: no look until it ends) or has ended (`false`: one look now).
+    /// Never blocks.
+    pub fn session(&self, running: bool) {
+        if let Some(s) = &self.sessions {
+            let _ = s.send(running);
+        }
     }
 }
 
@@ -335,18 +351,34 @@ impl Drop for Follower {
     /// Withdraws the advertisement and ends the thread. Blocks like [`Advertiser`]'s drop: not
     /// on an async worker.
     fn drop(&mut self) {
-        drop(self.stop.take());
+        drop(self.sessions.take());
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
     }
 }
 
-/// When to look: now, then every `every` until the other end of `stopped` is dropped.
-fn looks(stopped: mpsc::Receiver<()>, every: Duration) -> impl Iterator<Item = ()> {
-    let wait = move || match stopped.recv_timeout(every) {
-        Err(mpsc::RecvTimeoutError::Timeout) => Some(()),
-        _ => None,
+/// When to look: now, then every `every` while no session runs (`running`, see
+/// [`Follower::session`]) and at once when one ends, until the other end is dropped.
+fn looks(running: mpsc::Receiver<bool>, every: Duration) -> impl Iterator<Item = ()> {
+    let mut session = false;
+    let wait = move || {
+        loop {
+            let news = if session {
+                running.recv().ok()?
+            } else {
+                match running.recv_timeout(every) {
+                    Ok(news) => news,
+                    Err(mpsc::RecvTimeoutError::Timeout) => return Some(()),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+                }
+            };
+            // Only the latest counts: another session may have started meanwhile.
+            session = running.try_iter().last().unwrap_or(news);
+            if !session {
+                return Some(());
+            }
+        }
     };
     std::iter::once(()).chain(std::iter::from_fn(wait))
 }
@@ -354,17 +386,18 @@ fn looks(stopped: mpsc::Receiver<()>, every: Duration) -> impl Iterator<Item = (
 /// Keeps one registration for the current set of addresses to advertise ([`dial_addrs`] of each
 /// look at the LAN addresses), none while there is no address, and withdraws the last one when
 /// `lans` ends. A changed set withdraws the old registration before it registers the new one, a
-/// failed registration is tried again at the next look, and an unchanged set does nothing.
+/// failed registration is tried again at the next look, and an unchanged set does nothing. A
+/// failed listing (`None`) says nothing about the network: the registration stays.
 /// shortcut: a change on one network withdraws the PC from all of them, so it leaves the
 /// tablet's list for a second or two; update the running `mdns-sd` service if that bothers.
 fn follow<A>(
     bound: SocketAddr,
-    lans: impl Iterator<Item = Vec<Ipv4Addr>>,
+    lans: impl Iterator<Item = Option<Vec<Ipv4Addr>>>,
     mut register: impl FnMut(&[Ipv4Addr]) -> Option<A>,
 ) {
     let mut current = None;
     let mut advert = None;
-    for lan in lans {
+    for lan in lans.flatten() {
         let addrs = dial_addrs(bound, &lan);
         let mut set = addrs.clone();
         set.sort_unstable(); // the system may list the same addresses in another order
@@ -557,7 +590,8 @@ mod tests {
     }
 
     /// What [`follow`] registers (`+`) and withdraws (`-`) for a socket bound at `bound`, one
-    /// entry of `lans` per look; the first `failures` registrations fail (`!`).
+    /// entry of `lans` per look (`FAILED`: a listing that failed); the first `failures`
+    /// registrations fail (`!`).
     fn followed(bound: &str, lans: &[&[&str]], mut failures: usize) -> Vec<String> {
         use std::cell::RefCell;
         struct Fake<'a>(&'a RefCell<Vec<String>>, String);
@@ -567,9 +601,13 @@ mod tests {
             }
         }
         let seen = RefCell::new(Vec::new());
-        let lans = lans
-            .iter()
-            .map(|lan| -> Vec<Ipv4Addr> { lan.iter().map(|ip| ip.parse().unwrap()).collect() });
+        let lans = lans.iter().map(|lan| {
+            (*lan != FAILED).then(|| {
+                lan.iter()
+                    .map(|ip| ip.parse().unwrap())
+                    .collect::<Vec<Ipv4Addr>>()
+            })
+        });
         follow(bound.parse().unwrap(), lans, |addrs| {
             let addrs: Vec<String> = addrs.iter().map(ToString::to_string).collect();
             let addrs = addrs.join(",");
@@ -585,6 +623,16 @@ mod tests {
     }
 
     const ANY: &str = "0.0.0.0:47800";
+    const FAILED: &[&str] = &["failed"];
+
+    #[test]
+    fn a_failed_listing_keeps_the_registration() {
+        assert_eq!(listed(&[]), None, "not even a loopback: the listing failed");
+        let lo = nic("Loopback Pseudo-Interface 1", "127.0.0.1", true);
+        assert_eq!(listed(&[lo]), Some(vec![]), "no network");
+        let lans: [&[&str]; 6] = [FAILED, &["10.0.0.5"], FAILED, &["10.0.0.5"], FAILED, &[]];
+        assert_eq!(followed(ANY, &lans, 0), ["+10.0.0.5", "-10.0.0.5"]);
+    }
 
     #[test]
     fn one_registration_per_set_of_addresses() {
@@ -643,8 +691,8 @@ mod tests {
 
     #[test]
     fn looks_at_once_then_until_stopped() {
-        let (stop, stopped) = mpsc::channel();
-        let mut hourly = looks(stopped, Duration::from_secs(3600));
+        let (stop, running) = mpsc::channel();
+        let mut hourly = looks(running, Duration::from_secs(3600));
         assert_eq!(hourly.next(), Some(()), "the first look does not wait");
         drop(stop);
         assert_eq!(
@@ -652,7 +700,37 @@ mod tests {
             None,
             "a stop does not wait for the next look"
         );
-        let (_stop, stopped) = mpsc::channel();
-        assert_eq!(looks(stopped, Duration::from_millis(1)).take(3).count(), 3);
+        let (_stop, running) = mpsc::channel();
+        assert_eq!(looks(running, Duration::from_millis(1)).take(3).count(), 3);
+    }
+
+    #[test]
+    fn no_look_during_a_session_and_one_when_it_ends() {
+        let long = Duration::from_millis(100);
+        let (sessions, running) = mpsc::channel();
+        let mut often = looks(running, Duration::from_millis(1));
+        often.next();
+        sessions.send(true).unwrap();
+        let start = std::time::Instant::now();
+        let session = std::thread::spawn(move || {
+            std::thread::sleep(long);
+            sessions.send(false).unwrap();
+            sessions
+        });
+        assert_eq!(often.next(), Some(()));
+        assert!(start.elapsed() >= long, "a look during the session");
+        drop(session.join().unwrap());
+
+        let (sessions, running) = mpsc::channel();
+        let mut hourly = looks(running, Duration::from_secs(3600));
+        hourly.next();
+        sessions.send(true).unwrap();
+        sessions.send(false).unwrap();
+        assert_eq!(hourly.next(), Some(()), "at once, not a period later");
+        for s in [true, false, true] {
+            sessions.send(s).unwrap();
+        }
+        drop(sessions);
+        assert_eq!(hourly.next(), None, "the next session has started");
     }
 }

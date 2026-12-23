@@ -363,12 +363,19 @@ impl Engine {
                     Some(s) = sessions.recv() => s,
                 },
             };
+            if let Some(a) = &advertiser {
+                a.session(true);
+            }
             match self
                 .serve(session, session_no, &mut sessions, &mut kick, &mut shutdown)
                 .await
             {
                 End::Replaced(s) => next = Some(*s),
-                End::Closed => {}
+                End::Closed => {
+                    if let Some(a) = &advertiser {
+                        a.session(false);
+                    }
+                }
                 End::Shutdown => break,
             }
         }

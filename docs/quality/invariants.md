@@ -43,6 +43,7 @@ The new tests live in `invariants` modules: `crates/vetro-*/src/invariants.rs`, 
 | T-2 | Pairing token: at most one is live; it works only before issue + 5 min, only once (a new client redeems it, a paired one uses it up without a change to the pins, #199), only until a newer one or a stop; a wrong or stale token changes nothing; the pin set changes only by a successful redeem or an unpair; an unknown certificate passes the handshake exactly while a token is live. | `pairing.rs:21`, `:61`, `:89`, `:100` | `t2_pairing_token_matches_its_model` (model-based) | tested (512 sequences of up to 60 operations) |
 | T-3 | The TTL edge holds to the nanosecond, and an expired token stays gone. | `pairing.rs:21` | `t3_token_expiry_edge` | tested (example) |
 | T-4 | A certificate passes only alone (no chain) and only if its SHA-256 is pinned: the host's pin on the client; a paired fingerprint, or any while a token is live, on the host. | `verify.rs:57`, `:131` | existing `host_pin_accepts_only_the_pinned_certificate`, `client_pins_*` | tested (examples) |
+| T-5 | However a stream is cut into chunks, the same messages come out in the same order; at most one largest message (`4 + MAX_BYTES`) is unread; decoding a message moves none of the bytes after it (#176). | `channel.rs` `Unread` | `t5_any_chunking_gives_the_same_messages` | tested (256; up to 599 telemetry messages, chunks of 1..2000 bytes) |
 
 ## Client core (`crates/vetro-client`)
 
@@ -72,7 +73,7 @@ Precondition of C-4, kept by the hardware and Android: one tool per pointer id, 
 
 | Id | Invariant | Where | Check | Status |
 |---|---|---|---|---|
-| IPC-1 | The pipe's label check passes exactly Medium integrity and above. | `pipe.rs:58` | `ipc1_label_check_every_rid_and_alias` | proved (every RID 0..=2¹⁷, every two-letter alias) |
+| IPC-1 | The pipe's label check passes exactly Medium integrity and above, and only without ACE flags (#176). | `pipe.rs:58` | `ipc1_label_check_every_rid_and_alias` | proved (every RID 0..=2¹⁷, every two-letter alias, every two-letter flag); other flag strings tested (`only_medium_or_higher_labels_pass`) |
 | IPC-2 | A fingerprint is exactly 64 lowercase hex digits, and `hex` is its inverse. | `lib.rs:209` | `ipc2_fingerprint_every_first_pair_and_length`; existing `fingerprint_hex_round_trips` | proved (every byte pair in one position, every length 0..=130) |
 | IPC-3 | `settings.set` accepts exactly 1000..=500 000 kbit/s. | `lib.rs:194` | `ipc3_bitrate_every_value` | proved (every value 0..=600 000, the u32 and u64 edges) |
 | IPC-4 | A request is accepted up to `MAX_MESSAGE` bytes, newline included, which is what the engine's reader passes on. | `lib.rs:149`, engine `ipc.rs:50` | `ipc4_request_length_edge` | tested (example: lengths `MAX_MESSAGE` − 1 to + 2 and one short request) |
@@ -110,7 +111,7 @@ Note on IPC-1: the RID is parsed with `u32::parse`, which also takes `+8192` or 
 
 ## Counts
 
-54 invariants: 19 proved (7 of them by Kani, 12 by an exhaustive check on their domain), 31 tested by property or example tests, 4 counterexamples, all fixed (#80 in PR #82; #136 and #137 in the PR that added this file; #174 in PR #177), 0 not checked.
+55 invariants: 19 proved (7 of them by Kani, 12 by an exhaustive check on their domain), 32 tested by property or example tests, 4 counterexamples, all fixed (#80 in PR #82; #136 and #137 in the PR that added this file; #174 in PR #177), 0 not checked.
 
 ## Kani
 

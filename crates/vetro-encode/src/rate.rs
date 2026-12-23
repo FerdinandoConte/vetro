@@ -17,7 +17,7 @@
 //!   probing stops at [`CEILING_MARGIN`] × that ceiling for [`CEILING_US`].
 //! - **No compounding:** the next cut waits until the last one is live in the encoder and one
 //!   report interval has been measured at it (or [`ACTUATOR_TIMEOUT_US`] passed), and inside
-//!   the hold it also needs the signal twice, with the delay growing all the time in between.
+//!   the hold it also needs the signal twice, and between the two the added-up growth stays above 0.
 //! - **Unclear** (delay moved by [`UNSTEADY_US`] or more, either way): hold. Either the queue is
 //!   draining, or the next report tells a new queue from noise.
 //! - **Calm**: after the hold, probe up by [`PROBE_PER_S`] × the interval, at most

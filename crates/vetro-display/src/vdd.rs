@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
     DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_0,
-    DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL,
+    DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED,
+    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED,
     DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_PIXELFORMAT_32BPP, DISPLAYCONFIG_RATIONAL,
     DISPLAYCONFIG_ROTATION_IDENTITY, DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE,
     DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_SOURCE_MODE, DISPLAYCONFIG_TARGET_DEVICE_NAME,
@@ -206,6 +207,16 @@ fn as_source(m: &DISPLAYCONFIG_MODE_INFO) -> Option<DISPLAYCONFIG_SOURCE_MODE> {
     }
     // SAFETY: `infoType` says this union member is the valid one.
     Some(unsafe { m.Anonymous.sourceMode })
+}
+
+/// Whether the monitor is the PC's own panel: Windows has three values for that.
+fn built_in(p: &DISPLAYCONFIG_PATH_INFO) -> bool {
+    [
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED,
+    ]
+    .contains(&p.targetInfo.outputTechnology)
 }
 
 fn overlap(a: &DISPLAYCONFIG_SOURCE_MODE, b: &DISPLAYCONFIG_SOURCE_MODE) -> bool {
@@ -1056,9 +1067,7 @@ fn put_back_on(
         // The last resort, so that the owner has a screen: Win+P's "PC screen only". It turns
         // every external monitor off, and the other presets may keep the virtual one: so not
         // while an external one is on.
-        let external = |p: &DISPLAYCONFIG_PATH_INFO| {
-            !is_vdd(p) && p.targetInfo.outputTechnology != DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL
-        };
+        let external = |p: &DISPLAYCONFIG_PATH_INFO| !is_vdd(p) && !built_in(p);
         return match d.active() {
             Ok(now) if !now.paths.iter().any(external) => d
                 .preset(Preset::PanelOnly)
@@ -1185,7 +1194,11 @@ impl VirtualDisplay for Vdd {
             Err(e) => Err(match put_back(&before) {
                 Ok(true) => e,
                 Ok(false) => Error::Os(format!("{e}; the previous layout came back only in part")),
-                Err(r) => Error::Os(format!("{e}; the previous layout was not restored: {r}")),
+                Err(r) => Error::Os(format!(
+                    "{e}; the previous layout was not restored: {r}. If the virtual monitor is \
+                     still on, select it in Windows Settings, System, Display and choose \
+                     \"Disconnect this display\""
+                )),
             }),
         }
     }
@@ -1979,6 +1992,25 @@ mod tests {
             assert!(put_back_on(&mut d, &layout(found), vdd).is_err());
             assert!(!d.presets.contains(&Preset::PanelOnly));
             assert_eq!(monitors(&d.now), now, "all still on");
+        }
+    }
+
+    #[test]
+    fn a_panel_is_built_in_whichever_way_the_pc_reports_it() {
+        let mut p = layout(&[PANEL]).paths[0];
+        // DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY: internal, embedded DisplayPort, embedded UDI;
+        // then VGA, HDMI, and the external DisplayPort and UDI.
+        for (value, own) in [
+            (i32::MIN, true),
+            (11, true),
+            (13, true),
+            (0, false),
+            (5, false),
+            (10, false),
+            (12, false),
+        ] {
+            p.targetInfo.outputTechnology.0 = value;
+            assert_eq!(built_in(&p), own, "{value}");
         }
     }
 

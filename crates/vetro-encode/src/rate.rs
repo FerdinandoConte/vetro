@@ -17,7 +17,7 @@
 //!   probing stops at [`CEILING_MARGIN`] × that ceiling for [`CEILING_US`].
 //! - **No compounding:** the next cut waits until the last one is live in the encoder and one
 //!   report interval has been measured at it (or [`ACTUATOR_TIMEOUT_US`] passed), and inside
-//!   the hold it also needs the signal in two reports in a row.
+//!   the hold it also needs the signal twice, with the delay growing all the time in between.
 //! - **Unclear** (delay moved by [`UNSTEADY_US`] or more, either way): hold. Either the queue is
 //!   draining, or the next report tells a new queue from noise.
 //! - **Calm**: after the hold, probe up by [`PROBE_PER_S`] × the interval, at most
@@ -197,7 +197,8 @@ impl RateController {
                 self.ceiling = Some((delivered, now_us.saturating_add(CEILING_US)));
             }
         } else {
-            self.last_overuse = false;
+            // A queue still growing after an overuse keeps the signal: the next 5 ms may cut.
+            self.last_overuse &= self.rise_us > 0;
             let steady = fb.delay_gradient_us.unsigned_abs() < UNSTEADY_US;
             if steady && now_us >= self.hold_until_us && interval > 0 {
                 let secs = f64::from(fb.interval_us.min(1_000_000)) / 1e6;

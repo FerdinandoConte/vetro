@@ -684,6 +684,18 @@ mod tests {
         }
     }
 
+    /// 45 Mbit/s, then 36.5 within the hold of the first cut. At the new bitrate the queue grows
+    /// by just under 5 ms per report; the second cut must not wait for the end of the hold.
+    #[test]
+    fn a_second_drop_inside_the_hold_is_cut_inside_the_hold() {
+        for (drop_us, bound_s) in [(200_000, 0.085), (400_000, 0.048)] {
+            let link = |now| if now <= drop_us { 45_000.0 } else { 36_500.0 };
+            let (.., peak) = simulate(false, 200_000, link, 20, 0);
+            eprintln!("second drop at {drop_us} us: {:.1} ms of queue", peak * 1e3);
+            assert!(peak <= bound_s, "second drop at {drop_us} us: {peak:.4} s");
+        }
+    }
+
     /// Two clocks 500 ppm apart (Android slewing its clock) are not a queue.
     #[test]
     fn clock_drift_never_cuts() {

@@ -5,6 +5,7 @@ use std::io::Write;
 use std::process::ExitCode;
 use vetro_engine::Engine;
 use vetro_engine::config::{self, USAGE};
+use vetro_ipc::ERROR_PREFIX;
 use vetro_transport::Identity;
 
 fn main() -> ExitCode {
@@ -19,6 +20,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let errors_on_stdout = cfg.errors_on_stdout;
     let result = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -27,7 +29,11 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("vetro-engine: {e}");
+            eprintln!("{ERROR_PREFIX}{e}");
+            if errors_on_stdout {
+                // Not `println!`, which panics when the tray that would read it is gone.
+                let _ = writeln!(std::io::stdout(), "{ERROR_PREFIX}{e}");
+            }
             ExitCode::FAILURE
         }
     }

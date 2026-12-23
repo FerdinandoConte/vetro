@@ -6,7 +6,7 @@ Tauri 2 tray UI (`Vetro.exe`, ADR-0011). The directory is reserved by ARCHITECTU
 
 ### Connecting
 - Depend on `crates/vetro-ipc` and open the pipe with `vetro_ipc::pipe::connect(vetro_ipc::PIPE_NAME)`. It waits while the pipe is busy and refuses a pipe that another user owns, that is labelled below Medium integrity, or that another logon session serves. Do not open the pipe by hand, or you lose that check.
-- `NotFound` means the engine is not running: show "engine stopped" and retry every couple of seconds. When the engine stops, the pipe hits EOF: reconnect the same way.
+- `NotFound` means the engine is not running: show "engine stopped" and retry every couple of seconds. A release build also starts the engine, with a limit, unless its last `Status` said `stopping: true` (ARCHITECTURE section 5.5). When the engine stops, the pipe hits EOF: reconnect the same way.
 - First call `subscribe`. A connection that has not subscribed is closed after 30 s without a request, and the engine serves at most 4 trays. Check `ipc_version == vetro_ipc::IPC_VERSION`. If it differs, show "update Vetro" and send nothing else.
 - Run the pipe on its own async task. Never block the UI thread on it.
 
@@ -54,6 +54,7 @@ Engine → tray:
 ```text
 src/core.rs   state machine, no I/O: replies and notifications in, requests and a View out
 src/conn.rs   the pipe task (generic over the stream), reconnect, request/reply queue
+src/engine_start.rs  starting the engine again, with a limit, and why it ended
 src/qr.rs     pairing URI to SVG        src/settings.rs  bitrate check     src/icon.rs  tray icon pixels
 src/app.rs    Tauri shell, Windows only (tray icon, window, commands)
 ui/           plain HTML/JS/CSS, no bundler; draws the View, forwards clicks

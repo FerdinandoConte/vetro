@@ -1,12 +1,14 @@
 //! The pipe task: connects, subscribes, feeds the engine's lines into [`Core`], writes the
-//! requests it answers with, and reconnects when the engine goes away. It is generic over the
-//! byte stream, so the tests run it against an in-memory fake engine; `app` passes
-//! `vetro_ipc::pipe::connect`, which is where the owner/label/session checks live.
+//! requests it answers with, and reconnects when the engine goes away, starting it again if need
+//! be (`engine_start`). It is generic over the byte stream, so the tests run it against an
+//! in-memory fake engine; `app` passes `vetro_ipc::pipe::connect`, which is where the
+//! owner/label/session checks live.
 //!
 //! Replies come in request order (README), so a queue of what was asked says what each reply
 //! answers. Status notifications can arrive between them.
 
 use crate::core::{Core, UserAction, View};
+use crate::engine_start::{Running, Supervisor};
 use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
@@ -36,7 +38,7 @@ pub fn retry_delay(failed: Option<io::ErrorKind>) -> Duration {
     }
 }
 
-/// What to tell the owner about a failed connect; `None` is the plain "engine stopped".
+/// What to tell the owner about a failed connect; `None`: there is no engine.
 pub fn describe(e: &io::Error) -> Option<String> {
     match e.kind() {
         io::ErrorKind::NotFound => None,
@@ -72,6 +74,7 @@ impl<F: Fn(&View)> Publisher<F> {
 /// Runs until the window side drops `cmds` or answers a [`Cmd::Quit`].
 pub async fn run<IO, C, Fut>(
     mut connect: C,
+    start: impl FnMut() -> Option<Running>,
     mut cmds: mpsc::UnboundedReceiver<Cmd>,
     publish: impl Fn(&View),
 ) where
@@ -80,6 +83,7 @@ pub async fn run<IO, C, Fut>(
     Fut: Future<Output = io::Result<IO>>,
 {
     let mut core = Core::new();
+    let mut engine = Supervisor::new(start);
     let mut view = Publisher {
         publish,
         last: None,
@@ -87,16 +91,21 @@ pub async fn run<IO, C, Fut>(
     view.show(&core);
     loop {
         let delay = match connect().await {
-            Ok(io) => match session(io, &mut core, &mut cmds, &mut view).await {
-                End::Quit => return,
-                End::UpdateNeeded => RETRY_SLOW,
-                End::Closed => {
-                    core.on_disconnect(None);
-                    RETRY
+            Ok(io) => {
+                engine.connected();
+                let since = Instant::now();
+                match session(io, &mut core, &mut cmds, &mut view).await {
+                    End::Quit => return,
+                    End::UpdateNeeded => RETRY_SLOW,
+                    End::Closed => {
+                        engine.disconnected(since.elapsed(), core.stopping());
+                        core.on_disconnect(None);
+                        RETRY
+                    }
                 }
-            },
+            }
             Err(e) => {
-                core.on_disconnect(describe(&e));
+                core.on_disconnect(describe(&e).or_else(|| engine.missing()));
                 retry_delay(Some(e.kind()))
             }
         };
@@ -268,6 +277,7 @@ impl Drop for AbortOnDrop {
 mod tests {
     use super::*;
     use crate::core::Mode;
+    use crate::engine_start::{MAX_STARTS, STABLE};
     use serde_json::{Value, json};
     use std::sync::Arc;
     use tokio::io::{DuplexStream, ReadHalf, WriteHalf};
@@ -284,6 +294,7 @@ mod tests {
             pairing,
             session: session.map(str::to_owned),
             problem: None,
+            stopping: false,
             devices: vec![Device {
                 fingerprint: FP.into(),
             }],
@@ -351,7 +362,24 @@ mod tests {
         views: mpsc::UnboundedReceiver<View>,
     }
 
+    /// A tray that starts no engine. `connect` waits for the test to say what happens.
     fn rig() -> Rig {
+        rig_with(false, || None)
+    }
+
+    /// A tray that starts engines: each start gives the test the sender of why that engine ended.
+    /// There is no pipe unless the test queued a connection.
+    fn supervised() -> (Rig, mpsc::UnboundedReceiver<oneshot::Sender<String>>) {
+        let (tx, started) = mpsc::unbounded_channel();
+        let start = move || {
+            let (end, engine) = oneshot::channel();
+            tx.send(end).ok()?;
+            Some(engine)
+        };
+        (rig_with(true, start), started)
+    }
+
+    fn rig_with(missing: bool, start: impl FnMut() -> Option<Running> + Send + 'static) -> Rig {
         let (conns, rx) = mpsc::unbounded_channel();
         let rx = Arc::new(tokio::sync::Mutex::new(rx));
         let (cmds, cmd_rx) = mpsc::unbounded_channel();
@@ -360,13 +388,16 @@ mod tests {
             move || {
                 let rx = rx.clone();
                 async move {
-                    rx.lock()
-                        .await
-                        .recv()
-                        .await
-                        .unwrap_or_else(|| Err(io::ErrorKind::NotFound.into()))
+                    let mut rx = rx.lock().await;
+                    let next = if missing {
+                        rx.try_recv().ok()
+                    } else {
+                        rx.recv().await
+                    };
+                    next.unwrap_or_else(|| Err(io::ErrorKind::NotFound.into()))
                 }
             },
+            start,
             cmd_rx,
             move |v: &View| {
                 let _ = vtx.send(v.clone());
@@ -506,6 +537,107 @@ mod tests {
         e.handshake(status(false, Some(FP))).await;
         rig.view(|v| v.mode == Mode::Streaming).await;
         assert!(t.elapsed() >= RETRY * 2, "{:?}", t.elapsed());
+    }
+
+    fn note_has(v: &View, text: &str) -> bool {
+        v.note.as_deref().is_some_and(|n| n.contains(text))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_engine_that_always_fails_shows_its_reason_and_is_not_started_for_ever() {
+        let (mut rig, mut started) = supervised();
+        let t = Instant::now();
+        for _ in 0..MAX_STARTS {
+            let end = started.recv().await.unwrap();
+            end.send("port 47800 is busy".into()).unwrap();
+        }
+        assert!(t.elapsed() >= RETRY * (1 + 3 + 7 + 15), "a backoff");
+        rig.view(|v| v.mode == Mode::Stopped && note_has(v, "Vetro is starting the engine"))
+            .await;
+        rig.view(|v| note_has(v, "port 47800 is busy. Vetro is starting it again"))
+            .await;
+        rig.view(|v| note_has(v, "port 47800 is busy. Fix that, then quit Vetro"))
+            .await;
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        assert!(started.is_empty(), "the limit holds");
+        // An engine started by hand is still found.
+        let mut e = rig.connect();
+        e.handshake(status(false, None)).await;
+        rig.view(|v| v.mode == Mode::Idle && v.note.is_none()).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn after_an_unexpected_end_the_engine_is_started_again() {
+        let (mut rig, mut started) = supervised();
+        // One this tray did not start: end of file, then no pipe.
+        let mut e = rig.connect();
+        e.handshake(status(false, None)).await;
+        assert!(started.is_empty(), "there is one already");
+        drop(e);
+        // More ends than the limit: a long good run starts the count again.
+        for _ in 0..=MAX_STARTS {
+            let t = Instant::now();
+            let end = started.recv().await.unwrap();
+            assert!(t.elapsed() <= RETRY * 2, "{:?}", t.elapsed());
+            let mut e = rig.connect();
+            e.handshake(status(false, None)).await;
+            tokio::time::sleep(STABLE).await;
+            end.send("it gave no reason (exit code: 1)".into()).unwrap();
+            drop(e);
+        }
+        rig.view(|v| note_has(v, "(exit code: 1). Vetro is starting it again"))
+            .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_engine_that_was_told_to_stop_is_not_started_again() {
+        let (mut rig, mut started) = supervised();
+        let mut e = rig.connect();
+        e.handshake(status(false, None)).await;
+        rig.view(|v| v.mode == Mode::Idle).await;
+        let mut s = status(false, None);
+        s["stopping"] = json!(true);
+        e.notify(s).await;
+        drop(e);
+        rig.view(|v| v.mode == Mode::Stopped).await;
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        assert!(started.is_empty());
+        // The owner starts one again, and that one crashes.
+        let mut e = rig.connect();
+        e.handshake(status(false, None)).await;
+        drop(e);
+        started.recv().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn never_a_second_engine() {
+        let (rig, mut started) = supervised();
+        // A refused pipe is somebody's engine.
+        for _ in 0..3 {
+            rig.conns
+                .send(Err(io::ErrorKind::PermissionDenied.into()))
+                .unwrap();
+        }
+        let t = Instant::now();
+        let _alive = started.recv().await.unwrap();
+        assert!(t.elapsed() >= RETRY_SLOW * 3, "{:?}", t.elapsed());
+        // The one it started is alive, although it has no pipe yet.
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        assert!(started.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_loser_of_two_trays_does_not_explain_a_later_crash() {
+        let (mut rig, mut started) = supervised();
+        let end = started.recv().await.unwrap();
+        end.send("is another vetro-engine running?".into()).unwrap();
+        let mut e = rig.connect();
+        e.handshake(status(false, None)).await;
+        rig.view(|v| v.mode == Mode::Idle).await;
+        drop(e);
+        let _alive = started.recv().await.unwrap();
+        let v = rig.view(|v| note_has(v, "Vetro is starting")).await;
+        assert!(!note_has(&v, "another"), "{:?}", v.note);
     }
 
     #[tokio::test(start_paused = true)]

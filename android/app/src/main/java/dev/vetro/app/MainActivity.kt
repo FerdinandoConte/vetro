@@ -14,6 +14,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -60,9 +61,7 @@ class MainActivity : ComponentActivity() {
     private var hosts by mutableStateOf(emptyList<PairedHost>())
     private var discovered by mutableStateOf(emptyList<BrowseEvent.Found>())
     private var timedOut by mutableStateOf(false)
-    private var pairing by mutableStateOf(false)
-    private var link by mutableStateOf("")
-    private var error by mutableStateOf<String?>(null)
+    private val pairing: PairingState by viewModels()
 
     // The QR is read many times a second: start the stream once.
     private var starting = false
@@ -111,7 +110,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             MaterialTheme(colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()) {
                 Surface(Modifier.fillMaxSize()) {
-                    if (pairing) PairScreen() else HomeScreen()
+                    if (pairing.open) PairScreen() else HomeScreen()
                 }
             }
         }
@@ -185,9 +184,9 @@ class MainActivity : ComponentActivity() {
     /** `vetro://pair?...` opened from outside (adb, a link) only fills the field: the owner confirms. */
     private fun takeLink(intent: Intent) {
         val data = intent.data?.toString() ?: return
-        link = data
-        error = null
-        pairing = true
+        pairing.show(data)
+        // Taken once: a recreation must not put it back over what the owner did since, nor the used token after Pair.
+        setIntent(Intent(intent).setData(null))
     }
 
     /** False (and nothing started) while the local-network permission is missing. */
@@ -208,18 +207,17 @@ class MainActivity : ComponentActivity() {
     private fun pair(text: String) {
         val uri = PairUri.parse(text)
         if (uri == null) {
-            error = "This is not a Vetro pairing code."
+            pairing.error = "This is not a Vetro pairing code."
             return
         }
         // shortcut: one address is tried, the best by PairUri.dialAddress; try the others in turn if it fails.
         if (!startStream(uri.dialAddress(localNetworks()), uri.port, uri.fingerprint, uri.token)) {
-            error = "Allow local network access first (see above), then tap Pair again."
+            pairing.error = "Allow local network access first (see above), then tap Pair again."
             return
         }
-        // The token is single-use: do not keep it in the field or in the intent that opened the app.
-        link = ""
-        pairing = false
-        setIntent(Intent(intent).setData(null))
+        // The token is single-use: do not keep it in the field.
+        pairing.link = ""
+        pairing.hide()
     }
 
     /** The tablet's IPv4 addresses with prefix length, USB tethering included (rndis0, ncm0). */
@@ -300,7 +298,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
-            Button(onClick = { error = null; pairing = true }) { Text("Pair a new PC") }
+            Button(onClick = { pairing.show() }) { Text("Pair a new PC") }
         }
     }
 
@@ -314,7 +312,12 @@ class MainActivity : ComponentActivity() {
         var noCamera by remember { mutableStateOf(false) }
         val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted = it }
         // One system dialog at a time: the camera waits for the local-network question.
-        LaunchedEffect(netAsking) { if (!granted && !netAsking) ask.launch(Manifest.permission.CAMERA) }
+        LaunchedEffect(netAsking) {
+            if (!granted && !netAsking && !pairing.cameraAsked) {
+                pairing.cameraAsked = true
+                ask.launch(Manifest.permission.CAMERA)
+            }
+        }
         Column(Modifier.safeDrawingPadding().padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("Pair a new PC", style = MaterialTheme.typography.headlineMedium)
             NetworkNotice()
@@ -326,15 +329,15 @@ class MainActivity : ComponentActivity() {
                 Text((if (granted) "No back camera found." else "The camera is off.") + " Type or paste the pairing link below instead.")
             }
             OutlinedTextField(
-                value = link,
-                onValueChange = { link = it; error = null },
+                value = pairing.link,
+                onValueChange = { pairing.link = it; pairing.error = null },
                 label = { Text("Pairing link (vetro://pair?...)") },
                 modifier = Modifier.fillMaxWidth(),
             )
-            error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            pairing.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Button(onClick = { pair(link) }) { Text("Pair") }
-                TextButton(onClick = { pairing = false }) { Text("Back") }
+                Button(onClick = { pair(pairing.link) }) { Text("Pair") }
+                TextButton(onClick = { pairing.hide() }) { Text("Back") }
             }
         }
     }

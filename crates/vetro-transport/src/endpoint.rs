@@ -701,8 +701,13 @@ impl Client {
     }
 }
 
+/// A connection that ended before its handshake was done. A close code in it is not the pinned
+/// host's: the first packets are not authenticated, so anyone on the path can forge one.
 fn before_handshake(e: quinn::ConnectionError) -> Error {
-    e.into()
+    match e {
+        quinn::ConnectionError::ApplicationClosed(_) => Error::Connection(e),
+        e => e.into(),
+    }
 }
 
 /// The client's side of a session.

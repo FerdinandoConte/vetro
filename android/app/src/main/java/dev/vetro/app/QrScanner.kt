@@ -20,13 +20,18 @@ import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.ReaderException
 import com.google.zxing.common.HybridBinarizer
 import com.google.zxing.qrcode.QRCodeReader
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** Runs [open]; false when the device has no back camera to open, so only the typed link is left. */
-internal fun cameraOpens(open: () -> Unit): Boolean {
+internal fun cameraOpens(open: () -> Unit): Boolean = try {
     open()
-    return true
+    true
+} catch (e: ExecutionException) {
+    false // CameraX did not start: no camera at all
+} catch (e: IllegalArgumentException) {
+    false // no camera for DEFAULT_BACK_CAMERA
 }
 
 /**

@@ -108,6 +108,10 @@ impl Stats {
         }
     }
 
+    pub(crate) fn set_accepted(&self) {
+        self.accepted.store(true, Relaxed);
+    }
+
     pub(crate) fn alive(&self, now_us: u64) {
         self.alive_us.store(now_us, Relaxed);
     }

@@ -565,10 +565,12 @@ impl Video {
 /// decoder dropped a frame (its id), and when the first complete frame after `Configure` is not a
 /// keyframe (its id − 1: the keyframe before it never arrived).
 ///
-/// Requests are suppressed for one RTT (at least one frame interval) after the previous one: a
-/// frame lost in that time left the host before the request arrived, so the keyframe that
-/// answers it repairs that loss too. A request that does not fit the control queue stays wanted
-/// and is retried on the next check.
+/// At most one request per RTT (at least one frame interval). A frame lost in that time should
+/// have left the host before the request arrived, so the keyframe that answers it repairs that
+/// loss too. But the RTT estimate can be too high and the lost frame can be that very keyframe
+/// (#174), so the loss stays wanted until a newer keyframe completes, and is asked for
+/// [`ANSWER_INTERVALS`] after the window. A request that does not fit the control queue stays
+/// wanted and is retried on the next check.
 struct Keys {
     interval_us: u64,
     seen_lost: u64,
@@ -576,8 +578,14 @@ struct Keys {
     need_key: bool,
     /// Frame id to request; the newest wins.
     want: Option<u32>,
+    /// `want` was lost inside the window: the keyframe on its way probably repairs it.
+    covered: bool,
     last_sent_us: Option<u64>,
 }
+
+/// How long past the RTT a covered loss waits for its keyframe, in frame intervals: the next
+/// frame's turn, its encoding, a large frame's transfer, and one to spare.
+const ANSWER_INTERVALS: u64 = 4;
 
 impl Keys {
     fn new(interval_us: u64) -> Self {
@@ -586,12 +594,16 @@ impl Keys {
             seen_lost: 0,
             need_key: true,
             want: None,
+            covered: false,
             last_sent_us: None,
         }
     }
 
     fn want(&mut self, id: u32) {
-        self.want = Some(id);
+        if self.want.is_none_or(|w| newer(id, w)) {
+            self.want = Some(id);
+        }
+        self.covered = false;
     }
 
     /// Turns the reassembler's loss counter into a wanted request.
@@ -607,9 +619,13 @@ impl Keys {
         self.seen_lost = lost;
     }
 
-    /// A frame completed: the first one of a stream must be a keyframe.
+    /// A frame completed. A keyframe repairs every older loss; the first frame of a stream must
+    /// be one.
     fn completed(&mut self, info: &FrameInfo) {
-        if std::mem::take(&mut self.need_key) && !info.flags.contains(FrameFlags::KEYFRAME) {
+        let first = std::mem::take(&mut self.need_key);
+        if info.flags.contains(FrameFlags::KEYFRAME) {
+            self.want = self.want.filter(|&w| !newer(info.frame_id, w));
+        } else if first {
             self.want(info.frame_id.wrapping_sub(1));
         }
     }
@@ -619,17 +635,23 @@ impl Keys {
     fn flush(&mut self, now_us: u64, rtt_us: u64, request: &impl Fn(u32) -> bool) {
         let Some(id) = self.want else { return };
         let window = rtt_us.max(self.interval_us);
-        let ready = self
-            .last_sent_us
-            .is_none_or(|t| now_us.saturating_sub(t) >= window);
-        if !ready {
-            // A request went out within the window: its keyframe covers this one.
-            self.want = None;
-        } else if request(id) {
+        let since = self.last_sent_us.map(|t| now_us.saturating_sub(t));
+        self.covered |= since.is_some_and(|s| s < window);
+        let grace = if self.covered {
+            self.interval_us.saturating_mul(ANSWER_INTERVALS)
+        } else {
+            0
+        };
+        if since.is_none_or(|s| s >= window.saturating_add(grace)) && request(id) {
             self.last_sent_us = Some(now_us);
             self.want = None;
         }
     }
+}
+
+/// Frame `a` is newer than `b` (wrapping ids).
+fn newer(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) > 0
 }
 
 /// Writes queued messages to a stream until the queue closes or the stream fails.
@@ -681,7 +703,9 @@ mod tests {
         queue_tel(&tel, m(), &drops);
         assert_eq!(drops.load(Relaxed), 1);
     }
-    use std::cell::RefCell;
+    use proptest::prelude::*;
+    use std::cell::{Cell, RefCell};
+    use vetro_protocol::Fragmenter;
 
     /// A `request` that records what it was asked and answers `queued`.
     fn recorder(queued: bool, log: &RefCell<Vec<u32>>) -> impl Fn(u32) -> bool + '_ {
@@ -717,20 +741,40 @@ mod tests {
     }
 
     #[test]
-    fn requests_inside_the_window_are_suppressed() {
+    fn a_loss_inside_the_window_waits_for_the_keyframe_on_its_way() {
         let log = RefCell::new(Vec::new());
+        let ask = recorder(true, &log);
         let mut k = Keys::new(1_000);
         k.want(1);
-        k.flush(0, 0, &recorder(true, &log));
+        k.flush(0, 0, &ask);
         k.want(2);
-        k.flush(500, 0, &recorder(true, &log));
-        assert_eq!(k.want, None, "covered by the pending keyframe");
-        k.want(3);
-        k.flush(900, 2_000, &recorder(true, &log));
-        assert_eq!(k.want, None, "the window is at least one RTT");
+        k.flush(900, 0, &ask);
+        k.flush(4_999, 0, &ask);
+        assert_eq!(*log.borrow(), [1], "the window, then four intervals");
+        k.completed(&info(3, true));
+        k.flush(5_000, 0, &ask);
+        assert_eq!(*log.borrow(), [1], "keyframe 3 repaired it");
+
         k.want(4);
-        k.flush(2_000, 2_000, &recorder(true, &log));
-        assert_eq!(*log.borrow(), [1, 4]);
+        k.flush(5_000, 0, &ask);
+        k.want(5);
+        k.flush(5_900, 2_000, &ask);
+        k.completed(&info(6, false));
+        k.flush(10_999, 2_000, &ask);
+        assert_eq!(*log.borrow(), [1, 4], "the window is at least one RTT");
+        k.flush(11_000, 2_000, &ask);
+        assert_eq!(*log.borrow(), [1, 4, 5], "no keyframe came: asked again");
+
+        // A new loss after the window is asked for at once.
+        k.want(7);
+        k.flush(13_000, 2_000, &ask);
+        assert_eq!(*log.borrow(), [1, 4, 5, 7]);
+        // A keyframe repairs only what is older.
+        k.want(9);
+        k.flush(13_500, 2_000, &ask);
+        k.completed(&info(8, true));
+        k.flush(19_000, 2_000, &ask);
+        assert_eq!(*log.borrow(), [1, 4, 5, 7, 9]);
     }
 
     #[test]
@@ -743,6 +787,68 @@ mod tests {
         let mut k = Keys::new(1_000);
         k.completed(&info(7, false));
         assert_eq!(k.want, Some(6));
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 512, ..ProptestConfig::default() })]
+
+        /// C-8 (#174): whatever is lost or refused by the decoder, and however wrong the RTT
+        /// estimate is, once the losses stop the decoder has a keyframe newer than all of them.
+        /// Two requests are never closer than max(RTT estimate, one frame interval).
+        #[test]
+        fn c8_every_loss_ends_in_a_keyframe(
+            // Per frame: 0 and 1 lost, 2 refused by the decoder; the RTT estimate in intervals.
+            fates in proptest::collection::vec((0u8..8, 0u64..60), 1..120),
+            delay in 0u64..6, // one way, in intervals
+        ) {
+            const T: u64 = 1_000; // one frame interval at 1000 Hz
+            let calm = (7, fates.last().unwrap().1);
+            // The longest wait for a request, then its keyframe's way back.
+            let frames = fates.into_iter().chain(std::iter::repeat_n(calm, 90));
+            let (now, sent) = (Cell::new((0, 0)), RefCell::new(Vec::new()));
+            let request = |_: u32| {
+                sent.borrow_mut().push(now.get());
+                true
+            };
+            let mut keys = Keys::new(T);
+            let mut reassembler = Reassembler::new(ReassemblerConfig::for_refresh(1_000_000));
+            let (mut fragmenter, stats) = (Fragmenter::new(), Stats::default());
+            let (mut answered, mut decodable) = (0, false);
+            for (id, (fate, rtt)) in (0u32..).zip(frames) {
+                let at = u64::from(id) * T;
+                now.set((at, rtt * T));
+                // The host makes one keyframe for all requests that reached it since the last.
+                let reached = sent.borrow().iter().filter(|s| s.0 + 2 * delay * T < at).count();
+                let key = id == 0 || reached > answered;
+                answered = reached;
+                if fate > 1 {
+                    let info = info(id, key);
+                    let d = fragmenter.fragment(info, &[7], 1200, 0).unwrap().next().unwrap();
+                    let Ok(Datagram::Video { header, payload }) = decode_datagram(d) else {
+                        panic!("a video fragment");
+                    };
+                    let whole = reassembler.push(at, &header, payload).unwrap();
+                    prop_assert!(matches!(whole, PushOutcome::Complete(_)));
+                    if fate == 2 {
+                        keys.want(id);
+                    }
+                    keys.observe(&reassembler, &stats);
+                    keys.completed(&info);
+                    keys.flush(at, rtt * T, &request);
+                }
+                decodable = fate > 2 && (decodable || key);
+                // The expire tick, between two frames.
+                let tick = at + T / 2;
+                now.set((tick, rtt * T));
+                reassembler.expire(tick);
+                keys.observe(&reassembler, &stats);
+                keys.flush(tick, rtt * T, &request);
+            }
+            prop_assert!(decodable, "requests (µs, RTT): {:?}", sent.borrow());
+            for w in sent.borrow().windows(2) {
+                prop_assert!(w[1].0 - w[0].0 >= w[1].1.max(T), "{w:?}");
+            }
+        }
     }
 
     #[test]

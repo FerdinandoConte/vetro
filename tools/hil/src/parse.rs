@@ -159,6 +159,20 @@ pub struct Setup {
     pub info: BTreeMap<String, String>,
 }
 
+/// The harness's own window on the virtual monitor (`run-hil.ps1 -MoveWindow`, #103): it moves on
+/// the schedule of `--test-pattern scripted`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Motion {
+    pub session: u32,
+    /// `capture_us` of the first frame after the window began to move: the schedule's zero.
+    pub start_us: u64,
+    /// How long the schedule ran.
+    pub seconds: f64,
+    pub refresh_hz: u32,
+    /// What moving the window cost, of one logical processor.
+    pub cpu_percent: f64,
+}
+
 /// `run.json`, written by `run-hil.ps1` into each run folder.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct RunInfo {
@@ -170,6 +184,8 @@ pub struct RunInfo {
     pub device: String,
     #[serde(default)]
     pub setup: Setup,
+    #[serde(default)]
+    pub motion: Option<Motion>,
 }
 
 /// Most entries in each setup group, and the longest value.
@@ -281,6 +297,7 @@ mod tests {
         .unwrap();
         assert_eq!(r.setup.keys["windows_build"], "10.0.26300");
         assert_eq!(r.setup.info["gpu_driver"], "31.0.101.5592");
+        assert_eq!(r.motion, None);
         let bad = |setup: &str| {
             run_info(&format!(
                 "{{\"date\":\"d\",\"commit\":\"c\",\"transport\":\"wifi\",\"pattern\":\"gpu-bars\",\"setup\":{setup}}}"
@@ -294,6 +311,23 @@ mod tests {
         assert!(bad(&format!(r#"{{"info":{{"a":"{}"}}}}"#, "x".repeat(200))));
         assert!(bad(r#"{"other":{}}"#));
         assert!(!bad(r#"{}"#));
+    }
+
+    #[test]
+    fn the_automatic_motion_is_read_as_powershell_writes_it() {
+        let run = |motion: &str| {
+            run_info(&format!(
+                "\u{feff}{{\r\n    \"motion\":  {motion},\r\n    \"date\":  \"d\",\"commit\":\"c\",\"transport\":\"wifi\",\"pattern\":\"desktop\"}}"
+            ))
+        };
+        let m = run(
+            r#"{ "session": 1, "start_us": 7000000, "seconds": 120.0031, "refresh_hz": 120, "cpu_percent": 0.42 }"#,
+        );
+        let m = m.unwrap().motion.unwrap();
+        assert_eq!((m.session, m.start_us, m.refresh_hz), (1, 7_000_000, 120));
+        assert_eq!((m.seconds, m.cpu_percent), (120.0031, 0.42));
+        assert_eq!(run("null").unwrap().motion, None, "no -MoveWindow");
+        assert!(run(r#"{ "session": 1 }"#).is_err());
     }
 
     #[test]

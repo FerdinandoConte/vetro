@@ -109,7 +109,8 @@ pub struct RateController {
     hold_until_us: u64,
     ceiling: Option<(f64, u64)>,
     last_overuse: bool,
-    /// Delay growth added up since the last overuse or app-limited report, never below 0.
+    /// Delay growth added up since the last overuse, app-limited report or silence cut, never
+    /// below 0.
     rise_us: i64,
     fec_percent: u8,
     /// When the last report arrived (or the last silence back-off); `None` before the first.
@@ -252,6 +253,7 @@ impl RateController {
             return None;
         }
         self.last_report_us = Some(now_us);
+        self.rise_us = 0;
         self.hold_until_us = now_us.saturating_add(HOLD_US);
         let base = self.target.min(f64::from(self.applied));
         self.target = (base * BACKOFF).max(f64::from(self.min));
@@ -729,7 +731,7 @@ mod tests {
 
     /// #184: the reports around the 13 cuts without a queue, of the 17 in two tablet runs with a
     /// moving window (2026-12-23, Wi-Fi, no loss). The fourth report cut in each: a rise of
-    /// 2.0–3.6 ms that the next report took back.
+    /// 2.0–3.6 ms that did not go on.
     #[test]
     fn recorded_delay_noise_does_not_cut() {
         #[rustfmt::skip]

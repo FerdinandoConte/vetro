@@ -53,7 +53,7 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
     private lateinit var store: HostStore
     private lateinit var host: PairedHost
     private var token: ByteArray? = null // first connection only; dropped once the pairing is confirmed
-    private var addressChecked = false // the pinned PC answered at this address in this activity
+    private var addressChecked = false
     private var handle = 0L
     private var hudVisible = true
     private var vsyncCount = 0
@@ -293,7 +293,7 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
             streamH,
             (mode.refreshRate * 1000).roundToInt(),
             resources.displayMetrics.densityDpi,
-            addressChecked,
+            addressChecked, // the pinned PC already answered at this address in this activity
         )
         input.reset() // the new session's host has no pointers
         showPicture = true

@@ -35,6 +35,11 @@ pub const IPC_VERSION: u32 = 1;
 /// The engine's pipe (ARCHITECTURE section 5.5).
 pub const PIPE_NAME: &str = r"\\.\pipe\vetro-engine";
 
+/// The tray starts the engine with this flag: an engine that fails writes why as its last line on
+/// stdout, after [`ERROR_PREFIX`]. The line never contains the pairing URI.
+pub const ERRORS_FLAG: &str = "--errors-on-stdout";
+pub const ERROR_PREFIX: &str = "vetro-engine: ";
+
 /// Longest line, newline included, either way. A longer request is answered with
 /// [`INVALID_REQUEST`] and the connection is closed.
 pub const MAX_MESSAGE: usize = 64 * 1024;
@@ -238,6 +243,9 @@ pub struct Status {
     /// virtual monitor.
     #[serde(default)]
     pub problem: Option<String>,
+    /// The engine was told to stop and is about to: its end is not a crash.
+    #[serde(default)]
+    pub stopping: bool,
     /// Paired devices, sorted by fingerprint.
     pub devices: Vec<Device>,
 }
@@ -506,6 +514,7 @@ mod tests {
             pairing: false,
             session: None,
             problem: Some("no driver".into()),
+            stopping: true,
             devices: vec![Device {
                 fingerprint: "cd".repeat(32),
             }],

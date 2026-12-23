@@ -267,6 +267,16 @@ fn stored(path: &Path) -> Vec<Fingerprint> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_clean_stop_is_announced_to_the_tray() {
+    let e = start("stopping", None);
+    let mut t = e.tray().await;
+    let s = t.call(Request::Subscribe).await.unwrap();
+    assert_eq!(s["stopping"], false);
+    e.stop().await;
+    t.event_until(|s| s.stopping).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn contract_status_settings_and_errors() {
     let e = start("contract", None);
     let mut t = e.tray().await;

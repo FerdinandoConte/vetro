@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use vetro_hil::analyze::{self, BaselineFile, BaselineRun, Context, Transport, Verdict};
 use vetro_hil::parse::{self, Guard, MAX_FILE_BYTES, RunInfo};
+use vetro_hil::probe;
 use vetro_hil::report::{self, Run};
 
 const USAGE: &str = "\
@@ -13,7 +14,8 @@ usage: vetro-hil --run <dir> [--baseline <baseline.json>] [--confirm <failing.js
        [--warmup-ms <n>]
 
   --run             a run folder of run-hil.ps1: run.json, telemetry.jsonl, guard-start.json,
-                    guard-end.json, and bench-pc.txt / bench-tablet.txt if the benches ran.
+                    guard-end.json, and bench-pc.txt / bench-tablet.txt / bench-probe.txt
+                    if the benches ran.
                     Writes <dir>/summary.md (also printed) and, on a first failure,
                     <dir>/failing.json
   --baseline        the current baseline (schema 2); left out, only the SLO cap gates
@@ -89,7 +91,7 @@ struct Loaded {
     info: RunInfo,
     transport: Transport,
     guards: Vec<Guard>,
-    benches: Vec<parse::Bench>,
+    quic: analyze::QuicOverhead,
     telemetry: parse::Telemetry,
     analysis: analyze::Analysis,
 }
@@ -113,6 +115,10 @@ fn load(dir: &Path, warmup_us: u64) -> Result<Loaded, String> {
             benches.extend(parse::bench(&read(&at(f))?));
         }
     }
+    let mut quic = analyze::quic_overhead(&benches);
+    if at("bench-probe.txt").exists() {
+        quic.probe = Some(probe::read(&read(&at("bench-probe.txt"))?));
+    }
     let telemetry = parse::telemetry(&read(&at("telemetry.jsonl"))?);
     let analysis = analyze::analyze(&telemetry, warmup_us);
     Ok(Loaded {
@@ -122,7 +128,7 @@ fn load(dir: &Path, warmup_us: u64) -> Result<Loaded, String> {
         info,
         transport,
         guards,
-        benches,
+        quic,
         telemetry,
         analysis,
     })
@@ -171,8 +177,9 @@ fn one_run(a: &Args) -> Result<u8, String> {
             confirm: confirm.as_deref(),
         },
     );
-    let scripted =
-        (r.info.pattern == "scripted").then(|| analyze::scripted(&r.telemetry, a.warmup_ms * 1000));
+    let motion = r.info.motion.as_ref();
+    let scripted = (r.info.pattern == "scripted" || motion.is_some())
+        .then(|| analyze::scripted(&r.telemetry, a.warmup_ms.saturating_mul(1000), motion));
     let info = Run {
         transport: r.transport,
         date: &r.info.date,
@@ -180,6 +187,7 @@ fn one_run(a: &Args) -> Result<u8, String> {
         device: &r.info.device,
         pattern: &r.info.pattern,
         setup: &r.info.setup,
+        motion,
     };
     let md = report::render(
         &info,
@@ -187,7 +195,7 @@ fn one_run(a: &Args) -> Result<u8, String> {
         &r.analysis,
         scripted.as_ref(),
         &g,
-        &analyze::quic_overhead(&r.benches),
+        &r.quic,
     );
     write(&dir.join("summary.md"), &md)?;
     print!("{md}");

@@ -8,6 +8,10 @@ license.workspace = true
 authors.workspace = true
 publish.workspace = true
 
+[build-dependencies]
+# The exe's version resource (build.rs); already in the tree through tauri-build.
+tauri-winres = "0.3.7"
+
 [dependencies]
 vetro-display = { path = "../vetro-display" }
 vetro-encode = { path = "../vetro-encode" }
@@ -22,6 +26,9 @@ mdns-sd = { version = "0.22.0", default-features = false }
 netdev = { version = "0.48.1", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.145"
+
+[target.'cfg(windows)'.dependencies]
+vetro-wlan = { path = "../vetro-wlan" }
 
 [dev-dependencies]
 proptest = { version = "1.11.0", default-features = false, features = ["std"] }

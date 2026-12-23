@@ -36,7 +36,7 @@ mod spike {
     use std::sync::{Mutex, TryLockError};
     use std::time::{Duration, Instant};
     use vetro_display::vdd::{DisplayLock, Layout, Preset, Vdd, put_back};
-    use vetro_display::{Mode, Monitor, Snapshot, VirtualDisplay};
+    use vetro_display::{Mode, Monitor, VirtualDisplay};
     use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
     use windows::Win32::Graphics::Direct3D11::{
@@ -148,6 +148,12 @@ mod spike {
         let _lock = lock()?;
         status()?;
         print_validate(&Layout::active()?);
+        for (what, r) in Vdd::detect()?.validate(mode(120))? {
+            println!(
+                "  {what}: {}",
+                r.map_or_else(|e| e.to_string(), |()| "yes".into())
+            );
+        }
         Ok(())
     }
 
@@ -212,19 +218,20 @@ mod spike {
         }
         print("saved by Windows before", saved);
         print("saved by Windows now", &now);
-        Err(format!(
-            "WINDOWS SAVED ANOTHER LAYOUT: {}, then check the panel's mode in Settings",
-            win_p(before)
-        )
-        .into())
+        Err(format!("WINDOWS SAVED ANOTHER LAYOUT: {}", by_hand(before)).into())
     }
 
-    fn win_p(before: &Layout) -> &'static str {
-        match before.preset() {
-            Preset::PanelOnly => "press Win+P and choose 'PC screen only' (Solo schermo PC)",
-            Preset::Duplicate => "press Win+P and choose 'Duplicate' (Duplica)",
-            Preset::Extend => "press Win+P and choose 'Extend' (Estendi)",
-        }
+    /// Not Win+P: its choices are for all the monitors, and can turn an external one off.
+    fn by_hand(before: &Layout) -> String {
+        let choose = match before.preset() {
+            Preset::PanelOnly => "Disconnect this display",
+            Preset::Duplicate => "Duplicate desktop",
+            Preset::Extend => "Extend desktop to this display",
+        };
+        format!(
+            "in Windows Settings, System, Display, select the virtual monitor and choose \
+             '{choose}'; then check the size and place of the others"
+        )
     }
 
     fn restore(before: &Layout) -> Res<()> {
@@ -241,7 +248,7 @@ mod spike {
         }
         Err(format!(
             "STARTING LAYOUT NOT RESTORED EXACTLY ({why}): {}",
-            win_p(before)
+            by_hand(before)
         )
         .into())
     }
@@ -296,7 +303,7 @@ mod spike {
             let _ = writeln!(
                 std::io::stdout(),
                 "the main process is gone; starting layout restored exactly: {exact}. If not, {}",
-                win_p(&before)
+                by_hand(&before)
             );
         };
         guarded(std::io::stdin(), restore, || {
@@ -369,17 +376,20 @@ mod spike {
         println!("layout text 5 s later:              {}", later.layout);
         let on = Layout::active()?;
         print("with the virtual monitor", &on);
+        let kept = others_kept("with the virtual one", start, &on);
         // What the removal below will ask for, while there is something to remove.
         print_validate(&on);
         report_saved("create", &saved)?;
         // Said now, in case a later step fails; returned only after the restore.
         let checks = engine_checks(&noted.layout, &later.layout);
         println!("{}", checks.err().unwrap_or("engine checks passed"));
-        take_off()?;
+        let removed = take_off(start);
         print("without it", &Layout::active()?);
         report_saved("remove", &saved)?;
         back_to(start)?;
         report_saved("restore", &saved)?;
+        kept?;
+        removed?;
         Ok(checks?)
     }
 
@@ -404,10 +414,27 @@ mod spike {
         Ok(v)
     }
 
-    /// Off, as after a session that found the monitor off.
-    fn take_off() -> Res<()> {
-        let off = Snapshot::new(Preset::PanelOnly, "");
-        timed("remove", || Vdd::detect()?.remove(&off))
+    /// Compares with `start` before a restore can hide a change.
+    fn others_kept(when: &str, start: &Layout, now: &Layout) -> Res<()> {
+        match start.others_kept(now) {
+            Some(true) => println!("the other monitors, {when}: as before"),
+            None => println!("the other monitors, {when}: not compared, one was copied"),
+            Some(false) => {
+                let (was, is) = (start.describe_others(), now.describe_others());
+                let e = format!("THE OTHER MONITORS CHANGED, {when}: {was:?} -> {is:?}");
+                println!("{e}");
+                return Err(e.into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Off, as after a session that found the monitor off and the others as in `start`.
+    fn take_off(start: &Layout) -> Res<()> {
+        let mut off = start.clone().snapshot();
+        off.preset = Preset::PanelOnly;
+        timed("remove", || Vdd::detect()?.remove(&off))?;
+        others_kept("after the removal", start, &Layout::active()?)
     }
 
     /// The other monitors' modes next to the virtual monitor and alone, reached from `start`.
@@ -417,7 +444,7 @@ mod spike {
             Vdd::detect()?.create(mode(120))
         })?;
         let extended = Layout::active()?.describe_others();
-        take_off()?;
+        take_off(start)?;
         Ok([extended, Layout::active()?.describe_others()])
     }
 
@@ -429,7 +456,7 @@ mod spike {
         );
         for _ in 0..RUNS {
             timed("create @120", || Vdd::detect()?.create(mode(120)))?;
-            take_off()?;
+            take_off(start)?;
         }
         let mut vdd = Vdd::detect()?;
         let m = timed("create @120", || vdd.create(mode(120)))?;

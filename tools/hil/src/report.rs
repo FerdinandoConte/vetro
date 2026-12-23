@@ -4,9 +4,11 @@
 use crate::analyze::{
     Analysis, BASELINE_RUNS, Check, ENCODER_SWAP_US, EPISODE_FRAMES, EPISODE_GAP_US, Gate,
     MOTION_START_US, Pct, QUIC_BUDGET_MS, QuicOverhead, SCRIPT_PHASE_US, SILENCE_US, SLOW_MS,
-    Scripted, Transport, TransportBaseline, Verdict, budget_p50_ms, threshold,
+    Scripted, TRAIL_US, Transport, TransportBaseline, Verdict, budget_p50_ms, expected_repeats,
+    threshold,
 };
-use crate::parse::{Guard, Setup};
+use crate::parse::{Guard, Motion, Setup};
+use crate::probe::{self, Probe};
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
@@ -18,6 +20,7 @@ pub struct Run<'a> {
     pub device: &'a str,
     pub pattern: &'a str,
     pub setup: &'a Setup,
+    pub motion: Option<&'a Motion>,
 }
 
 /// Short free text from the command line, reduced to characters that cannot break the Markdown.
@@ -332,6 +335,38 @@ pub fn render(
                     .map_or("–".into(), |x| format!("{x:.1}")),
                 r.frames_lost,
             );
+            let mbit = |kbps: f64| format!("{:.1}", kbps / 1000.0);
+            let _ = writeln!(
+                m,
+                "- Reports that were not app-limited (over half of the bitrate was sent, so rate control could act on them): {} of {} ({})\n- Video sent {} Mbit/s against a bitrate of {} Mbit/s ({}), means over time\n- Bitrate over time: mean {} of the cap, lowest {} Mbit/s, under half of the cap for {:.1} of {:.1} s ({})\n- Cuts:{}\n",
+                r.busy_reports,
+                r.reports,
+                ratio(r.busy_reports as f64, r.reports as f64),
+                mbit(r.sent_kbps),
+                mbit(r.mean_kbps),
+                ratio(r.sent_kbps, r.mean_kbps),
+                ratio(r.mean_kbps, f64::from(r.cap_kbps)),
+                mbit(f64::from(r.lowest_kbps)),
+                r.under_half_s,
+                r.seconds,
+                ratio(r.under_half_s, r.seconds),
+                if r.cut_list.is_empty() {
+                    " none".into()
+                } else {
+                    r.cut_list
+                        .iter()
+                        .map(|c| {
+                            format!(
+                                "\n  - session {}, at {:.1} s: {} to {} Mbit/s",
+                                c.session,
+                                c.at_s,
+                                mbit(f64::from(c.from_kbps)),
+                                mbit(f64::from(c.to_kbps))
+                            )
+                        })
+                        .collect::<String>()
+                },
+            );
         }
     }
 
@@ -351,7 +386,11 @@ pub fn render(
         let secs = SCRIPT_PHASE_US / 1_000_000;
         let _ = writeln!(
             m,
-            "### Scripted pattern (moving {secs} s, still {secs} s, after warm-up)\n\n| Stage (ms) | moving n | moving p50 | moving p99 | still n | still p50 | still p99 |\n|---|---|---|---|---|---|---|"
+            "### {} (moving {secs} s, still {secs} s, after warm-up)\n\n| Stage (ms) | moving n | moving p50 | moving p99 | still n | still p50 | still p99 |\n|---|---|---|---|---|---|---|",
+            match run.motion {
+                Some(_) => "Automatic motion on the real desktop",
+                None => "Scripted pattern",
+            }
         );
         for ((name, mv), (_, st)) in s.moving.stages.iter().zip(&s.still.stages) {
             let _ = writeln!(
@@ -369,41 +408,113 @@ pub fn render(
         for (name, p) in [("Moving", &s.moving), ("Still", &s.still)] {
             let _ = writeln!(
                 m,
-                "- {name}: {:.0} s, keyframes {:.1}/min, bitrate changes {:.1}/min",
+                "- {name}: {:.0} s, {} frames ({:.1} fps), keyframes {:.1}/min, bitrate changes {:.1}/min",
                 p.seconds,
+                p.frames,
+                p.per_minute(p.frames) / 60.0,
                 p.per_minute(p.keyframes),
                 p.per_minute(p.bitrate_changes),
             );
         }
         let _ = writeln!(
             m,
-            "- Still→moving transitions {}, bitrate cuts within {} s after one {} (false overuse at motion start; frames up to {} ms later count, a replacement encoder's lag)\n\nA still phase sends no frames (as a still desktop), so its stages hold forced keyframes only and its bitrate changes are zero by construction: a decision taken while still shows on the next moving frame.\n",
+            "- Still→moving transitions {}, bitrate cuts within {} s after one {} (false overuse at motion start; frames up to {} ms later count, a replacement encoder's lag)\n\n{}\n",
             s.motion_starts,
             MOTION_START_US / 1_000_000,
             s.motion_start_cuts,
             ENCODER_SWAP_US / 1000,
+            match run.motion {
+                Some(m) => format!(
+                    "The motion was automatic: the harness moved a window of its own on the virtual monitor ({} Hz), nobody dragged one. Moving it took {:.2} % of one logical processor, without the work of the Windows desktop compositor. The window stands still in a still phase.\n\n**Expected while still: {} frames**, one per still phase, because the engine repeats the last picture once, {} ms after it, in case the last datagram was lost. They are counted above, not subtracted. More than that is a forced keyframe or something else that changed on that monitor (the taskbar clock, for example), each with a repeat of its own.",
+                    m.refresh_hz,
+                    m.cpu_percent,
+                    expected_repeats(m),
+                    TRAIL_US / 1000,
+                ),
+                None => "A still phase sends no frames (as a still desktop), so its stages hold forced keyframes only and its bitrate changes are zero by construction: a decision taken while still shows on the next moving frame.".into(),
+            },
         );
     }
 
     let _ = writeln!(
         m,
-        "### ADR-0006 exit check (QUIC vs raw UDP, loopback on each device)\n"
+        "### ADR-0006 exit check (QUIC vs raw UDP)\n\nLoopback on each device:\n"
     );
     for (os, d) in &quic.per_os {
         let _ = writeln!(m, "- {}: QUIC p99 − UDP p99 = {d:.2} ms", label(os));
     }
+    let decided = quic
+        .probe
+        .as_ref()
+        .is_some_and(|p| matches!(p.check, probe::Check::Pass | probe::Check::Over));
     let _ = writeln!(
         m,
         "- **{}** (sum {} ms, limit {QUIC_BUDGET_MS:.0} ms; conservative, each loopback pays send and receive on one device)",
         match quic.check {
+            _ if decided => "For information: the cross-device probe below decides",
             Check::Pass => "PASS",
             Check::Fail =>
-                "OVER LIMIT: run a cross-device probe (PC send, tablet receive) before the ADR-0006 exit plan",
+                "OVER LIMIT: run a cross-device probe (PC send, tablet receive: run-hil.ps1 -TransportProbe 120) before the ADR-0006 exit plan",
             Check::Incomplete => "INCOMPLETE: PC or tablet bench missing",
         },
         f2(quic.total_ms)
     );
+    if let Some(p) = &quic.probe {
+        cross_device(&mut m, p);
+    }
     m
+}
+
+fn cross_device(m: &mut String, p: &Probe) {
+    let _ = writeln!(
+        m,
+        "\nCross-device probe (the PC sends, the tablet receives, blocks A B B A), ms from frame sent to frame complete:\n\n| | p50 | p95 | p99 | Frames | Lost |\n|---|---|---|---|---|---|"
+    );
+    for (name, s) in [("QUIC", &p.quic), ("raw UDP", &p.udp)] {
+        let _ = writeln!(
+            m,
+            "| {name} | {} | {} | {} | {} | {:.2} % |",
+            f2(s.time.map(|t| t.p50)),
+            f2(s.time.map(|t| t.p95)),
+            f2(s.time.map(|t| t.p99)),
+            s.sent,
+            s.loss() * 100.0
+        );
+    }
+    let all = |of: fn(Pct) -> f64| f2(p.quic.time.zip(p.udp.time).map(|(q, u)| of(q) - of(u)));
+    let _ = writeln!(
+        m,
+        "| QUIC − UDP, all frames together | {} | {} | {} | | |",
+        all(|t| t.p50),
+        all(|t| t.p95),
+        all(|t| t.p99)
+    );
+    let pairs = p.difference.map(|d| {
+        d.map_or("–".into(), |d| {
+            format!("{:.2} [{:.2}, {:.2}]", d.median, d.low, d.high)
+        })
+    });
+    let _ = writeln!(
+        m,
+        "| QUIC − UDP, median block pair [95 % interval] | {} | | |\n\n- {} of {} block pairs compared; the p99 difference is over {QUIC_BUDGET_MS:.0} ms against QUIC in {} and against raw UDP in {}\n- **{}** (median pair at p99, limit {QUIC_BUDGET_MS:.0} ms)",
+        pairs.join(" | "),
+        p.compared,
+        p.pairs,
+        p.pairs_over,
+        p.pairs_under,
+        match p.check {
+            probe::Check::Pass => "PASS: QUIC stays",
+            probe::Check::Over => "OVER LIMIT: QUIC costs more than ADR-0006 allows on this link",
+            probe::Check::Unclear =>
+                "NOT DECIDED: the limit is inside the interval; repeat with a longer probe",
+            probe::Check::Stalls =>
+                "NOT DECIDED: the median pair is within the limit, but the pairs over it are against QUIC more often than chance explains (sign test, 5 %): QUIC may stall on its own",
+            probe::Check::Short =>
+                "NOT DECIDED: within the limit so far, but fewer than 20 pairs cannot show stalls of QUIC alone; repeat with -TransportProbe 120",
+            probe::Check::Incomplete =>
+                "INCOMPLETE: the probe failed, could not send everything, had a pair without frames, or was too short (six pairs at least)",
+        }
+    );
 }
 
 /// The summary of a new baseline: per stage the medians, n and spread S, against the previous
@@ -504,7 +615,7 @@ mod tests {
     use super::*;
     use crate::analyze::tests::base;
     use crate::analyze::{
-        BaseRun, BaseStage, CapRow, Drops, Episode, GateRow, Keyframes, Phase, Silence,
+        BaseRun, BaseStage, CapRow, Cut, Drops, Episode, GateRow, Keyframes, Phase, Rate, Silence,
         quic_overhead,
     };
     use crate::parse::Policy;
@@ -631,6 +742,7 @@ mod tests {
             device: "SM-X906B",
             pattern: "gpu-bars",
             setup,
+            motion: None,
         }
     }
 
@@ -729,6 +841,61 @@ mod tests {
     }
 
     #[test]
+    fn rate_control_lists_the_cuts_and_the_reports_it_could_act_on() {
+        let s = setup();
+        let mut a = analysis();
+        let mut md = |rate: Rate| {
+            a.rate = Some(rate);
+            render(
+                &run(&s),
+                &[],
+                &a,
+                None,
+                &gate(Verdict::Noisy),
+                &quic_overhead(&[]),
+            )
+        };
+        let cut = |at_s, from_kbps, to_kbps| Cut {
+            session: 1,
+            at_s,
+            from_kbps,
+            to_kbps,
+        };
+        let r = Rate {
+            cap_kbps: 50_000,
+            settled_kbps: 25_000.0,
+            cuts: 2,
+            received_max_kbps: None,
+            mean_loss_permille: None,
+            frames_lost: 0,
+            cut_list: vec![cut(4.02, 50_000, 25_000), cut(5.5, 25_000, 21_300)],
+            mean_kbps: 40_000.0,
+            lowest_kbps: 21_300,
+            under_half_s: 30.0,
+            seconds: 120.0,
+            sent_kbps: 38_000.0,
+            reports: 1200,
+            busy_reports: 900,
+        };
+        let text = md(r.clone());
+        for want in [
+            "could act on them): 900 of 1200 (75 %)\n",
+            "- Video sent 38.0 Mbit/s against a bitrate of 40.0 Mbit/s (95 %), means over time\n",
+            "mean 80 % of the cap, lowest 21.3 Mbit/s, under half of the cap for 30.0 of 120.0 s (25 %)\n",
+            "- Cuts:\n  - session 1, at 4.0 s: 50.0 to 25.0 Mbit/s\n  - session 1, at 5.5 s: 25.0 to 21.3 Mbit/s\n",
+        ] {
+            assert!(text.contains(want), "{want} in {text}");
+        }
+        let text = md(Rate {
+            cut_list: Vec::new(),
+            reports: 0,
+            busy_reports: 0,
+            ..r
+        });
+        assert!(text.contains("0 of 0 (–)") && text.contains("- Cuts: none\n"));
+    }
+
+    #[test]
     fn every_rerun_verdict_says_what_to_do() {
         for (v, want) in [
             (
@@ -781,6 +948,7 @@ mod tests {
         let a = analysis();
         let phase = |seconds, keyframes| Phase {
             seconds,
+            frames: 3 * keyframes,
             stages: a.stages.clone(),
             keyframes,
             bitrate_changes: 6,
@@ -810,12 +978,107 @@ mod tests {
             "{md}"
         );
         assert!(
-            md.contains("- Moving: 30 s, keyframes 6.0/min, bitrate changes 12.0/min\n- Still: 20 s, keyframes 0.0/min, bitrate changes 18.0/min\n"),
+            md.contains("- Moving: 30 s, 9 frames (0.3 fps), keyframes 6.0/min, bitrate changes 12.0/min\n- Still: 20 s, 0 frames (0.0 fps), keyframes 0.0/min, bitrate changes 18.0/min\n"),
             "{md}"
         );
         assert!(md.contains("transitions 2, bitrate cuts within 1 s after one 1 "));
+        assert!(md.contains("### Scripted pattern (moving 10 s") && !md.contains("automatic"));
+        let motion = Motion {
+            session: 0,
+            start_us: 0,
+            seconds: 50.0,
+            refresh_hz: 120,
+            cpu_percent: 0.42,
+        };
+        let desktop = Run {
+            pattern: "desktop",
+            motion: Some(&motion),
+            ..run(&st)
+        };
+        let md = render(&desktop, &[], &a, Some(&s), &g, &q);
+        assert!(md.contains("### Automatic motion on the real desktop (moving 10 s, still 10 s"));
+        assert!(
+            md.contains("The motion was automatic")
+                && md.contains("(120 Hz)")
+                && md.contains("0.42 %"),
+            "{md}"
+        );
+        assert!(md.contains("- Still: 20 s, 0 frames (0.0 fps)") && !md.contains("Scripted"));
+        assert!(
+            md.contains("**Expected while still: 2 frames**, one per still phase")
+                && md.contains("once, 100 ms after it"),
+            "{md}"
+        );
         let plain = render(&run(&st), &[], &a, None, &gate(Verdict::Noisy), &q);
         assert!(plain.contains("### Feedback silence") && !plain.contains("Scripted"));
+    }
+
+    #[test]
+    fn the_cross_device_probe_decides_only_with_a_verdict() {
+        let a = analysis();
+        let g = gate(Verdict::Pass);
+        let side = |p99| probe::Side {
+            sent: 6240,
+            received: 6235,
+            time: Some(Pct {
+                n: 6235,
+                p50: 5.0,
+                p95: 7.0,
+                p99,
+                max: 90.0,
+            }),
+        };
+        let d = |median| {
+            Some(probe::Difference {
+                median,
+                low: median - 0.25,
+                high: median + 0.25,
+            })
+        };
+        let mut q = quic_overhead(&[]);
+        q.check = Check::Fail;
+        q.total_ms = Some(1.42);
+        let st = setup();
+        let md = render(&run(&st), &[], &a, None, &g, &q);
+        assert!(md.contains("OVER LIMIT: run a cross-device probe"), "{md}");
+        assert!(!md.contains("Cross-device probe"), "{md}");
+
+        let mut with = |check, difference| {
+            q.probe = Some(Probe {
+                quic: side(12.5),
+                udp: side(11.0),
+                pairs: 26,
+                compared: 26,
+                difference,
+                pairs_over: 4,
+                pairs_under: 2,
+                check,
+            });
+            render(&run(&st), &[], &a, None, &g, &q)
+        };
+        let md = with(probe::Check::Pass, [d(0.25), d(0.25), d(0.5)]);
+        assert!(
+            md.contains("| QUIC | 5.00 | 7.00 | 12.50 | 6240 | 0.08 % |")
+                && md.contains("all frames together | 0.00 | 0.00 | 1.50 |")
+                && md.contains("| 0.25 [0.00, 0.50] | 0.25 [0.00, 0.50] | 0.50 [0.25, 0.75] |")
+                && md.contains("is over 1 ms against QUIC in 4 and against raw UDP in 2\n")
+                && md.contains("- **PASS: QUIC stays**")
+                && md.contains(
+                    "- **For information: the cross-device probe below decides** (sum 1.42 ms"
+                ),
+            "{md}"
+        );
+        assert!(with(probe::Check::Over, [d(2.0); 3]).contains("- **OVER LIMIT: QUIC costs"));
+        assert!(
+            with(probe::Check::Stalls, [d(0.5); 3]).contains("- **NOT DECIDED: the median pair")
+        );
+        // Without a verdict the loopback check keeps its own.
+        let md = with(probe::Check::Incomplete, [None; 3]);
+        assert!(
+            md.contains("OVER LIMIT: run a cross-device probe")
+                && md.contains("- **INCOMPLETE: the probe failed"),
+            "{md}"
+        );
     }
 
     #[test]

@@ -24,6 +24,15 @@ impl State {
         }
         self.pending.as_ref().map(|(t, _)| t)
     }
+
+    /// Consumes the live token if `token` equals it (constant-time `==`).
+    fn use_up(&mut self, token: &PairToken, now: Instant) -> bool {
+        let live = self.live_token(now) == Some(token);
+        if live {
+            self.pending = None;
+        }
+        live
+    }
 }
 
 /// Shared by the TLS verifier (handshake) and the session setup (`Hello`).
@@ -79,12 +88,17 @@ impl Trust {
     /// the owner's pairing; 128 random bits make guessing hopeless anyway.
     pub(crate) fn redeem(&self, token: &PairToken, fp: Fingerprint, now: Instant) -> bool {
         let mut state = self.lock();
-        if state.live_token(now) != Some(token) {
-            return false;
+        let used = state.use_up(token, now);
+        if used {
+            state.paired.insert(fp);
         }
-        state.pending = None;
-        state.paired.insert(fp);
-        true
+        used
+    }
+
+    /// [`Trust::redeem`] for a client that is already paired (#199). It pins nothing, so an
+    /// unpair during the client's setup stays.
+    pub(crate) fn use_up(&self, token: &PairToken, now: Instant) -> bool {
+        self.lock().use_up(token, now)
     }
 
     pub(crate) fn unpair(&self, fp: &Fingerprint) -> bool {

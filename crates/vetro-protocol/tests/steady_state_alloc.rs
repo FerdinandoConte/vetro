@@ -5,6 +5,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use vetro_protocol::datagram::{Datagram, FrameFlags, FrameInfo, decode_datagram};
+use vetro_protocol::fec::FecDecoder;
 use vetro_protocol::{Fragmenter, PushOutcome, Reassembler, ReassemblerConfig, warm_up_fec};
 
 struct Counting;
@@ -102,5 +103,32 @@ fn steady_state_fragmenting_and_reassembly_allocate_nothing() {
             n, 0,
             "{bytes} B, fec {fec} %, lose 1/{lose}: {n} allocations in 20 frames"
         );
+    }
+
+    // The decoder on its own, over each of its methods: 1 and 2 missing shards, 5, then 30.
+    let (data, parity, shard) = (85, 32, 1178);
+    let mut frame: Vec<u8> = (0..data * shard).map(|i| (i * 31) as u8).collect();
+    let made = reed_solomon_simd::encode(data, parity, frame.chunks_exact(shard)).unwrap();
+    frame.extend(made.iter().flatten());
+    let mut decoder = FecDecoder::new();
+    let mut received = frame.clone();
+    let mut have = vec![true; data + parity];
+    for counted in [false, true] {
+        for missing in [1, 2, 5, 30] {
+            received.copy_from_slice(&frame);
+            have.fill(true);
+            for i in (0..missing).map(|k| k * data / missing) {
+                have[i] = false;
+                received[i * shard..][..shard].fill(0);
+            }
+            ALLOCS.store(0, Ordering::Relaxed);
+            COUNTING.store(counted, Ordering::Relaxed);
+            let done = decoder.recover(&mut received, &have, data, shard);
+            COUNTING.store(false, Ordering::Relaxed);
+            done.unwrap();
+            assert!(received[..data * shard] == frame[..data * shard]);
+            let n = ALLOCS.load(Ordering::Relaxed);
+            assert_eq!(n, 0, "{missing} missing shards: {n} allocations");
+        }
     }
 }

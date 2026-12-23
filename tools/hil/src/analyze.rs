@@ -788,6 +788,8 @@ pub struct QuicOverhead {
     /// so the sum over PC and tablet over-counts the real path (conservative).
     pub total_ms: Option<f64>,
     pub check: Check,
+    /// The cross-device probe, when the run has one: it decides instead of the loopback sum.
+    pub probe: Option<crate::probe::Probe>,
 }
 
 pub fn quic_overhead(benches: &[Bench]) -> QuicOverhead {
@@ -819,6 +821,7 @@ pub fn quic_overhead(benches: &[Bench]) -> QuicOverhead {
         per_os,
         total_ms,
         check,
+        probe: None,
     }
 }
 

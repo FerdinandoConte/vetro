@@ -35,6 +35,10 @@ pub struct Config {
     pub host_fingerprint: vetro_transport::Fingerprint,
     /// First connection only: the QR's one-time token.
     pub pair_token: Option<PairToken>,
+    /// An earlier session got an answer from this host at this address
+    /// ([`crate::telemetry::StatsSnapshot::paired`]): [`run_reconnecting`] takes a first
+    /// connection that finds nobody for a lost network, not for a wrong address.
+    pub reached_before: bool,
     /// The panel's native mode, sent in `Capabilities`.
     pub display: Display,
     /// The clock telemetry and decoder events are measured on.
@@ -187,9 +191,9 @@ impl Reconnect {
 /// ends before `Configure` with a connection error counts as one more failure; a rejected TLS
 /// handshake (unpaired) or another protocol version (close code 3 too) does not, and ends it
 /// with that error. [`Error::HostSetup`] (code 5) ends it at once, also during the retries: the
-/// PC needs fixing first. Gives
-/// [`Error::HostError`] once it gives up; a lost network is retried until it is back. While
-/// waiting and until the next `Configure`, `stats` reads as reconnecting.
+/// PC needs fixing first. Gives [`Error::HostError`] once it gives up; a lost network is retried
+/// until it is back, from the first connection on if the host was [`Config::reached_before`].
+/// While waiting and until the next `Configure`, `stats` reads as reconnecting.
 pub async fn run_reconnecting<D: Decoder>(
     client: &Client,
     cfg: &Config,
@@ -200,12 +204,18 @@ pub async fn run_reconnecting<D: Decoder>(
     tokio::pin!(stop);
     let mut policy = Reconnect::default();
     let mut cfg = cfg.clone();
-    let mut cause = None;
+    let mut cause = cfg.reached_before.then_some(Cause::NetworkLost);
     loop {
         let mut configured = None;
         let r = run_session(client, &cfg, decoder, stats, &mut stop, &mut configured).await;
         cause = match &r {
-            Err(e) => retry(e, configured.is_some(), cause),
+            Err(e) => {
+                // The host closes with these codes only once it has redeemed the token.
+                if matches!(e, Error::HostError | Error::HostSetup) {
+                    stats.set_accepted();
+                }
+                retry(e, configured.is_some(), cause)
+            }
             Ok(_) => None,
         };
         let wait = match cause {

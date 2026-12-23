@@ -299,6 +299,7 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
             streamH,
             (mode.refreshRate * 1000).roundToInt(),
             resources.displayMetrics.densityDpi,
+            addressChecked, // the pinned PC already answered at this address in this activity
         )
         input.reset() // the new session's host has no pointers
         showPicture = true

@@ -4253,6 +4253,7 @@ dependencies = [
  "quinn",
  "serde",
  "serde_json",
+ "tauri-winres",
  "tokio",
  "vetro-client",
  "vetro-display",
@@ -4261,6 +4262,7 @@ dependencies = [
  "vetro-ipc",
  "vetro-protocol",
  "vetro-transport",
+ "vetro-wlan",
  "windows",
 ]
 
@@ -4321,6 +4323,7 @@ dependencies = [
  "rustls",
  "socket2",
  "tokio",
+ "vetro-hil",
  "vetro-protocol",
 ]
 
@@ -4335,6 +4338,13 @@ dependencies = [
  "tauri-build",
  "tokio",
  "vetro-ipc",
+]
+
+[[package]]
+name = "vetro-wlan"
+version = "0.0.0"
+dependencies = [
+ "windows",
 ]
 
 [[package]]

@@ -490,6 +490,7 @@ async fn a_lost_network_brings_the_session_back_by_itself() {
         host,
         host_fingerprint: e.fp,
         pair_token: Some(e.token.clone()),
+        reached_before: false,
         display: Display {
             width: 2960,
             height: 1848,

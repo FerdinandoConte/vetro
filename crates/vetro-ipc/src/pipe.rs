@@ -54,14 +54,15 @@ pub fn sddl(user_sid: &str) -> String {
 }
 
 /// Whether the label part of an SDDL string (`S:(ML;;NWNR;;;ME)`) is Medium or higher. No
-/// label, an unknown level or Low/Untrusted is `false`.
+/// label, an unknown level or Low/Untrusted is `false`. So is any ACE flag: an inherit-only entry
+/// labels what is made inside the object, not the object, and Windows gives our pipe none.
 pub fn label_at_least_medium(sddl: &str) -> bool {
     let Some(start) = sddl.find("(ML;") else {
         return false;
     };
     let ace = sddl[start + 1..].split(')').next().unwrap_or("");
     let fields: Vec<&str> = ace.split(';').collect();
-    if fields.len() != 6 {
+    if fields.len() != 6 || !fields[1].is_empty() {
         return false;
     }
     match fields[5] {
@@ -392,6 +393,11 @@ mod tests {
             "S:(ML;;NW;;;S-1-16-x)",
             "S:(ML;;NW;;ME)",
             "S:(AU;;FA;;;ME)",
+            "S:(ML;IO;NW;;;ME)",
+            "S:AI(ML;OICIIO;NWNR;;;HI)",
+            "S:(ML;ID;NW;;;ME)",
+            "S:(ML;ZZ;NW;;;ME)",
+            "S:(ML; ;NW;;;ME)",
         ] {
             assert!(!label_at_least_medium(bad), "{bad}");
         }

@@ -1,8 +1,9 @@
 //! Client core against a real `vetro-transport` host over 127.0.0.1, with a mock decoder.
 
-use std::net::SocketAddr;
-use std::sync::Arc;
-use std::time::Duration;
+use std::net::{SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use vetro_client::clock::Clock;
@@ -112,6 +113,7 @@ impl Rig {
             host: self.addr,
             host_fingerprint: self.host_id.fingerprint(),
             pair_token,
+            reached_before: false,
             display: DISPLAY,
             clock: self.clock,
             input: None,
@@ -614,6 +616,24 @@ async fn a_code_5_close_ends_at_once_without_a_retry() {
 #[tokio::test]
 async fn a_code_5_close_during_the_retries_ends_them() {
     // Code 4, then the retry finds the driver gone: no more attempts.
+    let r = closed_at_the_first_retry(close_code::HOST_SETUP).await;
+    assert!(matches!(r, Err(Error::HostSetup)), "{r:?}");
+}
+
+#[tokio::test]
+async fn another_version_during_the_retries_ends_them() {
+    // Code 4, then the engine is replaced by one of another version (#176): not 5 retries and a
+    // host error, but the failed connection it is.
+    let r = closed_at_the_first_retry(close_code::VERSION_MISMATCH).await;
+    assert!(
+        matches!(&r, Err(Error::Transport(e)) if e.is_version_mismatch()),
+        "{r:?}"
+    );
+}
+
+/// The host closes a running session with code 4 and the first retry with `code`; then it
+/// accepts nothing more. The client's result.
+async fn closed_at_the_first_retry(code: u32) -> Result<End, Error> {
     let rig = Rig::new(true);
     let run = spawn(&rig, rig.config(None), vec![], None, true);
     let h = configured(&rig, &run).await;
@@ -625,9 +645,8 @@ async fn a_code_5_close_during_the_retries_ends_them() {
         within(h.control_rx.recv()).await.unwrap(),
         Some(ControlMessage::Capabilities(_))
     ));
-    h.close(close_code::HOST_SETUP);
-    let r = within(run.task).await.unwrap();
-    assert!(matches!(r, Err(Error::HostSetup)), "{r:?}");
+    h.close(code);
+    within(run.task).await.unwrap()
 }
 
 #[tokio::test]
@@ -696,6 +715,74 @@ async fn a_lost_frame_is_requested_as_a_keyframe_with_its_id() {
     assert_eq!(keyframe_request(&rig, &mut h).await, 5);
     let s = run.stats.snapshot();
     assert_eq!((s.frames_lost, s.keyframe_requests), (1, 1));
+}
+
+/// A UDP relay to `host` that holds each packet for `delay_ms`, in order, both ways. Its threads
+/// end with the process.
+fn slow_link(host: SocketAddr, delay_ms: Arc<AtomicU64>) -> SocketAddr {
+    let front = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let back = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = front.local_addr().unwrap();
+    let client = Arc::new(Mutex::new(None));
+    for up in [true, false] {
+        let (from, to) = if up { (&front, &back) } else { (&back, &front) };
+        let (from, to) = (from.try_clone().unwrap(), to.try_clone().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel::<(Instant, Vec<u8>)>();
+        let (seen, dest, delay_ms) = (client.clone(), client.clone(), delay_ms.clone());
+        std::thread::spawn(move || {
+            let mut buf = vec![0; 65_536];
+            loop {
+                // Windows reports a closed peer port as an error on the next receive.
+                if let Ok((n, peer)) = from.recv_from(&mut buf) {
+                    if up {
+                        *seen.lock().unwrap() = Some(peer);
+                    }
+                    let _ = tx.send((Instant::now(), buf[..n].to_vec()));
+                }
+            }
+        });
+        std::thread::spawn(move || {
+            for (at, packet) in rx {
+                let due = at + Duration::from_millis(delay_ms.load(Relaxed));
+                std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                let dest = if up {
+                    Some(host)
+                } else {
+                    *dest.lock().unwrap()
+                };
+                if let Some(dest) = dest {
+                    let _ = to.send_to(&packet, dest);
+                }
+            }
+        });
+    }
+    addr
+}
+
+/// #174: the link was slow and no longer is, so the RTT estimate is still far too high when the
+/// keyframe that answers a request is lost. Nothing else is lost, so only the client's memory of
+/// that loss can bring another request.
+#[tokio::test]
+async fn a_lost_answer_is_asked_for_again_when_the_rtt_estimate_is_too_high() {
+    let rig = Rig::new(true);
+    let delay_ms = Arc::new(AtomicU64::new(150));
+    let cfg = Config {
+        host: slow_link(rig.addr, delay_ms.clone()),
+        ..rig.config(None)
+    };
+    let mut run = spawn(&rig, cfg, vec![], None, false);
+    let mut h = configured_at(&rig, &run, 120_000).await;
+    delay_ms.store(0, Relaxed);
+
+    let mut frag = Fragmenter::new();
+    send(&h, &mut frag, 0, 0);
+    send(&h, &mut frag, 9, 0);
+    expect_frames(&mut run, [0, 9]).await;
+    assert_eq!(keyframe_request(&rig, &mut h).await, 8);
+    // Keyframe 10, the answer, never arrives.
+    send(&h, &mut frag, 11, 0);
+    expect_frames(&mut run, [11]).await;
+    assert_eq!(keyframe_request(&rig, &mut h).await, 10);
 }
 
 #[tokio::test]
@@ -867,6 +954,97 @@ async fn a_code_2_close_right_after_connect_is_a_failed_pairing() {
         Err(Error::NotPaired)
     ));
     assert!(!run.stats.snapshot().streaming);
+}
+
+#[tokio::test]
+async fn a_pairing_is_kept_when_the_host_is_not_ready_to_stream() {
+    // The host redeems the token, then its virtual monitor (code 5) or its encoder (code 4) is
+    // not there (#194): no `Configure`, but both sides are paired.
+    for code in [close_code::HOST_SETUP, close_code::HOST_ERROR] {
+        let rig = Rig::new(false);
+        let token = rig.host.start_pairing().unwrap();
+        let run = spawn(&rig, rig.config(Some(token)), vec![], None, true);
+        let h = within(async { rig.host.accept().await.unwrap().establish().await })
+            .await
+            .unwrap();
+        assert_eq!(rig.host.paired(), [rig.client_fp]);
+        h.close(code);
+        within(async {
+            while !run.stats.snapshot().paired() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        assert!(!run.stats.snapshot().streaming);
+    }
+}
+
+#[tokio::test]
+async fn a_host_that_did_not_take_the_token_is_never_paired() {
+    // The pinned host refuses the token, or closes without a word on it.
+    for (right_token, code) in [
+        (false, None),
+        (true, Some(close_code::NOT_PAIRED)),
+        (true, Some(close_code::NORMAL)),
+    ] {
+        let rig = Rig::new(false);
+        let live = rig.host.start_pairing().unwrap();
+        let token = if right_token {
+            live
+        } else {
+            PairToken([7; 16])
+        };
+        let run = spawn(&rig, rig.config(Some(token)), vec![], None, true);
+        let h = within(async { rig.host.accept().await.unwrap().establish().await }).await;
+        if let Some(code) = code {
+            h.unwrap().close(code);
+        }
+        assert!(within(run.task).await.unwrap().is_err());
+        assert!(!run.stats.snapshot().paired(), "{code:?}");
+    }
+
+    // Another PC at that address: its certificate is not the pinned one.
+    let rig = Rig::new(false);
+    let token = rig.host.start_pairing().unwrap();
+    let cfg = Config {
+        host_fingerprint: Fingerprint([7; 32]),
+        ..rig.config(Some(token))
+    };
+    let run = spawn(&rig, cfg, vec![], None, true);
+    let host = within(async { rig.host.accept().await.unwrap().establish().await }).await;
+    assert!(host.is_err());
+    assert!(matches!(
+        within(run.task).await.unwrap(),
+        Err(Error::Transport(TransportError::Handshake(_)))
+    ));
+    assert!(!run.stats.snapshot().paired());
+}
+
+#[tokio::test]
+async fn a_host_reached_before_is_retried_from_the_first_attempt() {
+    // The tablet's screen went off and on while the PC sleeps (#194): a new session, and nobody
+    // answers. Only a host that never answered ends as a failed connection.
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let rig = Rig::new(true);
+    let start = |reached_before| {
+        let cfg = Config {
+            host: silent.local_addr().unwrap(),
+            reached_before,
+            ..rig.config(None)
+        };
+        spawn(&rig, cfg, vec![], None, true)
+    };
+    let (again, first) = (start(true), start(false));
+    assert!(matches!(
+        within(first.task).await.unwrap(),
+        Err(Error::Transport(TransportError::Timeout))
+    ));
+    reconnecting(&again.stats, true).await;
+    let s = again.stats.snapshot();
+    assert!(s.network_lost && !s.paired(), "{s:?}");
+    // Leaving the screen still ends it.
+    again.stop.send(()).unwrap();
+    assert_eq!(within(again.task).await.unwrap().unwrap(), End::Stopped);
 }
 
 /// The application close code the client used, as the host sees it.

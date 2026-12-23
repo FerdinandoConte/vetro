@@ -230,11 +230,20 @@ impl Host {
         identity: &Identity,
         paired: impl IntoIterator<Item = Fingerprint>,
     ) -> Result<Self, Error> {
+        Self::bind_with(addr, identity, paired, transport_config(true))
+    }
+
+    fn bind_with(
+        addr: SocketAddr,
+        identity: &Identity,
+        paired: impl IntoIterator<Item = Fingerprint>,
+        transport: Arc<TransportConfig>,
+    ) -> Result<Self, Error> {
         let trust = Arc::new(Trust::new(paired));
         let crypto = QuicServerConfig::try_from(host_tls(identity, trust.clone())?)
             .map_err(|_| Error::Identity("no QUIC cipher suite"))?;
         let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(crypto));
-        cfg.transport_config(transport_config(true));
+        cfg.transport_config(transport);
         Ok(Self {
             endpoint: endpoint(addr, Some(cfg))?,
             trust,
@@ -392,8 +401,9 @@ pub struct Connecting {
 
 impl Connecting {
     /// TLS handshake (client certificate pinned, or provisional during a pairing window), then
-    /// `Hello` (version negotiated; for a new client, the pairing token checked first and
-    /// redeemed last, so a setup that fails midway neither burns the token nor pins the client).
+    /// `Hello` (version negotiated; the pairing token checked first and redeemed last, so a setup
+    /// that fails midway neither burns the token nor pins the client). A paired client needs no
+    /// token, but the live one is used up if it brings it.
     ///
     /// `Err(Error::Evicted)` when a newer connection needed the slot while the host was full.
     pub async fn establish(self) -> Result<HostSession, Error> {
@@ -421,26 +431,27 @@ impl Connecting {
 
         // The verifier let an unknown certificate through only because a pairing window was
         // open; now the token decides, before the host sends anything.
-        let token = if trust.is_paired(&peer) {
-            None
-        } else {
-            match hello.pair_token {
-                Some(t) if trust.token_matches(&t, Instant::now()) => Some(t),
-                _ => {
-                    close(&conn, close_code::NOT_PAIRED);
-                    return Err(Error::NotPaired);
-                }
-            }
-        };
+        let paired = trust.is_paired(&peer);
+        let token = hello
+            .pair_token
+            .filter(|t| trust.token_matches(t, Instant::now()));
+        if !paired && token.is_none() {
+            close(&conn, close_code::NOT_PAIRED);
+            return Err(Error::NotPaired);
+        }
 
         control_tx.send(&our_hello()).await?;
         let version = agree(&conn, &mut control_tx, hello.version).await?;
         let telemetry_tx = MsgSender::new(conn.open_uni().await?, PRIORITY_TELEMETRY);
 
-        let newly_paired = token.is_some();
-        if let Some(t) = token
-            && !trust.redeem(&t, peer, Instant::now())
-        {
+        let token_used = token.is_some_and(|t| {
+            if paired {
+                trust.use_up(&t, Instant::now())
+            } else {
+                trust.redeem(&t, peer, Instant::now())
+            }
+        });
+        if !paired && !token_used {
             // Another device used the token, or it expired, while this setup ran.
             close(&conn, close_code::NOT_PAIRED);
             return Err(Error::NotPaired);
@@ -448,7 +459,8 @@ impl Connecting {
         Ok(HostSession {
             peer,
             version,
-            newly_paired,
+            newly_paired: !paired,
+            token_used,
             control_tx,
             control_rx,
             telemetry_tx,
@@ -483,6 +495,9 @@ pub struct HostSession {
     pub version: Version,
     /// The client paired on this connection: persist [`Host::paired`].
     pub newly_paired: bool,
+    /// The client brought the live pairing token, which is now used up: the pairing window is
+    /// over. Also true for a client that was already paired.
+    pub token_used: bool,
     pub control_tx: MsgSender<ControlMessage>,
     pub control_rx: MsgReceiver<ControlMessage>,
     pub telemetry_tx: MsgSender<TelemetryMessage>,
@@ -526,9 +541,19 @@ impl HostSession {
         StreamAcceptor(self.conn.clone())
     }
 
+    /// The client's address now; it changes when QUIC migrates the session to another path.
+    pub fn peer_ip(&self) -> std::net::IpAddr {
+        self.conn.remote_address().ip()
+    }
+
     /// Largest datagram the path takes right now (grows with MTU discovery).
     pub fn max_datagram_size(&self) -> Option<usize> {
         self.conn.max_datagram_size()
+    }
+
+    /// The host's own address the client dialled, also when the host listens on every address.
+    pub fn local_ip(&self) -> Option<std::net::IpAddr> {
+        self.conn.local_ip()
     }
 
     /// Fragments `frame` (with `fec_percent` parity) to the current datagram size and queues
@@ -661,7 +686,7 @@ impl Client {
     ) -> Result<ClientSession, Error> {
         let connecting = self.dial(addr, host, transport)?;
         with_timeout(async move {
-            let conn = connecting.await?;
+            let conn = connecting.await.map_err(before_handshake)?;
             let (send, recv) = conn.open_bi().await?;
             let mut control_tx = MsgSender::new(send, PRIORITY_CONTROL);
             let mut control_rx = MsgReceiver::new(recv);
@@ -698,6 +723,15 @@ impl Client {
         self.endpoint()
             .connect_with(cfg, addr, SERVER_NAME)
             .map_err(|e| Error::Io(std::io::Error::other(e)))
+    }
+}
+
+/// A connection that ended before its handshake was done. A close code in it is not the pinned
+/// host's: the first packets are not authenticated, so anyone on the path can forge one.
+fn before_handshake(e: quinn::ConnectionError) -> Error {
+    match e {
+        quinn::ConnectionError::ApplicationClosed(_) => Error::Connection(e),
+        e => e.into(),
     }
 }
 
@@ -765,6 +799,58 @@ impl ClientLink {
     }
 }
 
+/// Video from the connecting side to the accepting one, for the cross-device probe of ADR-0006
+/// (`examples/loopback_bench.rs`): there the PC has to dial, because its firewall lets only the
+/// engine accept. Sending and receiving stay the product's own code.
+#[cfg(feature = "test-util")]
+mod swapped {
+    use super::*;
+
+    /// quinn's default, which the product's client keeps.
+    const CLIENT_DATAGRAM_RECEIVE_BYTES: usize = 1_250_000;
+
+    impl Host {
+        /// [`Host::bind`] with the client's datagram receive buffer, so video fits in it.
+        pub fn bind_video_receiver(
+            addr: SocketAddr,
+            identity: &Identity,
+            paired: impl IntoIterator<Item = Fingerprint>,
+        ) -> Result<Self, Error> {
+            let mut transport = transport_config(true);
+            Arc::get_mut(&mut transport)
+                .expect("not shared yet")
+                .datagram_receive_buffer_size(Some(CLIENT_DATAGRAM_RECEIVE_BYTES));
+            Self::bind_with(addr, identity, paired, transport)
+        }
+    }
+
+    impl HostSession {
+        /// Reads the connecting side's datagrams as the tablet does.
+        pub fn video_receiver(&self) -> ClientLink {
+            ClientLink {
+                conn: self.conn.clone(),
+            }
+        }
+    }
+
+    impl ClientSession {
+        /// Sends frames as the engine does.
+        pub fn into_video_sender(self) -> Result<HostSession, Error> {
+            Ok(HostSession {
+                peer: peer_fingerprint(&self.link.conn)?,
+                version: self.version,
+                newly_paired: false,
+                token_used: false,
+                control_tx: self.control_tx,
+                control_rx: self.control_rx,
+                telemetry_tx: self.telemetry_tx,
+                conn: self.link.conn,
+                bufs: Mutex::default(),
+            })
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! Misbehaving peers, built from the crate's own client config.
@@ -805,6 +891,24 @@ mod tests {
         assert!(!tls.session_storage.can_cache());
         assert_eq!(tls.max_early_data_size, 0);
         assert_eq!(tls.alpn_protocols, vec![ALPN.to_vec()]);
+    }
+
+    /// Anyone who sees the first packet can forge such a close, and codes 4 and 5 tell the
+    /// client that the pinned host redeemed its token (#194).
+    #[test]
+    fn a_close_code_before_the_handshake_is_done_says_nothing_about_the_host() {
+        use quinn::ConnectionError as C;
+        for code in 0..=6u32 {
+            let e = before_handshake(C::ApplicationClosed(quinn::ApplicationClose {
+                error_code: code.into(),
+                reason: Bytes::new(),
+            }));
+            assert!(
+                matches!(e, Error::Connection(C::ApplicationClosed(_))),
+                "{e:?}"
+            );
+        }
+        assert!(before_handshake(C::TimedOut).is_lost());
     }
 
     #[tokio::test]
@@ -875,6 +979,47 @@ mod tests {
         );
         assert!(h.unwrap().newly_paired && c.is_ok());
         assert_eq!(r.host.paired(), vec![good_id.fingerprint()]);
+    }
+
+    /// Two clients bring the same token and the other one is faster. A paired client connects all
+    /// the same, a new one is refused (#199).
+    #[tokio::test]
+    async fn losing_the_race_for_a_token_only_stops_a_new_client() {
+        for was_paired in [true, false] {
+            let (id, slow) = client();
+            let known = [id.fingerprint()];
+            let r = rig(if was_paired { &known } else { &[] });
+            let pin = r.host_id.fingerprint();
+            let token = r.host.start_pairing().unwrap();
+
+            // The host has checked the token, but cannot open its telemetry stream yet.
+            let mut stingy = TransportConfig::default();
+            stingy.max_concurrent_uni_streams(VarInt::from_u32(0));
+            let mut setup = None;
+            let ((), s) = tokio::join!(
+                async { setup = Some(tokio::spawn(r.host.accept().await.unwrap().establish())) },
+                slow.connect_with(r.addr, pin, Some(token.clone()), Arc::new(stingy)),
+            );
+            let s = s.unwrap();
+
+            let (_, fast) = client();
+            let (h, c) = tokio::join!(
+                async { r.host.accept().await.unwrap().establish().await },
+                fast.connect(r.addr, pin, Some(token)),
+            );
+            assert!(h.unwrap().token_used && c.is_ok());
+
+            s.conn.set_max_concurrent_uni_streams(VarInt::from_u32(1));
+            let h = setup.unwrap().await.unwrap();
+            if was_paired {
+                let h = h.unwrap();
+                assert!(!h.newly_paired && !h.token_used);
+                assert_eq!(r.host.paired().len(), 2);
+            } else {
+                assert!(matches!(h, Err(Error::NotPaired)), "{:?}", h.err());
+                assert_eq!(r.host.paired().len(), 1);
+            }
+        }
     }
 
     /// Closing the host tells every client, and `wait_idle` waits for them: the process may exit

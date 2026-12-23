@@ -249,7 +249,7 @@ impl RateController {
 }
 
 /// Reed–Solomon parity for the measured loss: twice the loss, within [`FEC_MIN`]..=[`FEC_MAX`].
-/// shortcut: Wi-Fi bounds always; USB wants 0 % (section 7), set when M1-14 knows the path.
+/// On USB tethering the engine sends none while no loss is reported (section 7).
 pub fn fec_percent(loss_permille: u16) -> u8 {
     let twice_percent = u32::from(loss_permille).div_ceil(5);
     // Clamped to FEC_MAX, so it fits a u8.
@@ -567,19 +567,19 @@ mod tests {
     /// A link of `capacity` kbit/s with a FIFO queue, reports every 100 ms, and an encoder
     /// whose retarget takes `delay_us` (one replacement in flight, the newest target next, as
     /// `FfmpegEncoder` does). Returns (applied changes, lowest live rate after `settle_us`,
-    /// live rate at the end).
+    /// live rate at the end, longest queue in seconds).
     fn simulate(
         live_retarget: bool,
         delay_us: u64,
         capacity: impl Fn(u64) -> f64,
         secs: u64,
         settle_us: u64,
-    ) -> (usize, f64, f64) {
+    ) -> (usize, f64, f64, f64) {
         let mut rc = RateController::new(MAX, live_retarget);
         let (mut live, mut queue_bits, mut delay_s) = (f64::from(MAX), 0.0f64, 0.0f64);
         let mut pending: Option<(u64, u32)> = None;
         let mut want: Option<u32> = None;
-        let (mut changes, mut lowest) = (0, f64::MAX);
+        let (mut changes, mut lowest, mut peak) = (0, f64::MAX, 0.0f64);
         let dt = f64::from(TICK) / 1e6;
         for i in 1..=secs * 10 {
             let now = i * u64::from(TICK);
@@ -589,6 +589,7 @@ mod tests {
             let new_delay = queue_bits / (c * 1000.0);
             let g = ((new_delay - delay_s) * 1e6) as i32;
             delay_s = new_delay;
+            peak = peak.max(delay_s);
             let report = LinkFeedback {
                 interval_us: TICK,
                 delay_gradient_us: g,
@@ -617,13 +618,13 @@ mod tests {
                 lowest = lowest.min(live / c);
             }
         }
-        (changes, lowest, live)
+        (changes, lowest, live, peak)
     }
 
     #[test]
     fn a_slow_actuator_on_a_capped_link_neither_undershoots_nor_thrashes() {
         // QSV-like: 200 ms per retarget, each one an IDR. 30 Mbit/s link, 2 minutes.
-        let (idrs, lowest, _) = simulate(false, 200_000, |_| 30_000.0, 120, 3_000_000);
+        let (idrs, lowest, ..) = simulate(false, 200_000, |_| 30_000.0, 120, 3_000_000);
         eprintln!("slow actuator: {idrs} IDRs in 2 min, lowest live {lowest:.3} × capacity");
         assert!(
             lowest >= BACKOFF * 0.99,
@@ -631,18 +632,34 @@ mod tests {
         );
         assert!(idrs <= 2 * 10, "{idrs} IDRs in 2 minutes");
         // A live actuator (NVENC, 20 ms) on the same link.
-        let (_, lowest, _) = simulate(true, 20_000, |_| 30_000.0, 120, 3_000_000);
+        let (_, lowest, ..) = simulate(true, 20_000, |_| 30_000.0, 120, 3_000_000);
         assert!(
             lowest >= BACKOFF * 0.99,
             "live fell to {lowest:.2} × capacity"
         );
     }
 
+    /// The queue when the first report of a delay rise cuts. Waiting for a second one (tried for
+    /// #173) costs up to 43 ms more, worst just above 0.7 × the target.
+    #[test]
+    fn a_congested_link_is_cut_at_the_first_report() {
+        for (kbps, bound_s) in [
+            (10_000.0, 1.726),
+            (30_000.0, 0.201),
+            (36_000.0, 0.118),
+            (45_000.0, 0.034),
+        ] {
+            let (.., peak) = simulate(false, 200_000, |_| kbps, 20, 0);
+            eprintln!("{kbps} kbit/s link: {:.0} ms of queue", peak * 1e3);
+            assert!(peak <= bound_s, "{kbps} kbit/s: {peak:.3} s");
+        }
+    }
+
     #[test]
     fn recovery_after_the_link_widens_is_bounded() {
         // 10 Mbit/s for 10 s, then 40 Mbit/s: back near the new capacity within 45 s.
         let cap = |now: u64| if now < 10_000_000 { 10_000.0 } else { 40_000.0 };
-        let (_, _, end) = simulate(false, 200_000, cap, 55, u64::MAX);
+        let (_, _, end, _) = simulate(false, 200_000, cap, 55, u64::MAX);
         assert!(end >= 0.8 * 40_000.0, "ended at {end}");
     }
 

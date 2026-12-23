@@ -63,6 +63,9 @@ pub struct Snapshot {
     pub layout: String,
     /// The virtual monitor is the only active one, as with the laptop's lid closed.
     pub only: bool,
+    /// Where the owner's monitors are: `(target id, x, y)`, in a fixed order. Turning the virtual
+    /// monitor on or off can move them (#162). Unlike `exact`, another process can use it.
+    pub places: Vec<(u32, i32, i32)>,
     /// To go back to exactly this. Only within the process that took the snapshot.
     #[cfg(windows)]
     exact: Option<vdd::Layout>,
@@ -75,6 +78,7 @@ impl Snapshot {
             preset,
             layout: layout.into(),
             only: false,
+            places: Vec::new(),
             #[cfg(windows)]
             exact: None,
         }

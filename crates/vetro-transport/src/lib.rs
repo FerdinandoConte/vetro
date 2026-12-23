@@ -55,6 +55,8 @@ pub mod close_code {
     pub const VERSION_MISMATCH: u32 = 3;
     /// The host cannot go on streaming (e.g. its encoder kept failing after a GPU reset);
     /// reconnecting may succeed.
+    /// The host sends this and [`HOST_SETUP`] only to a paired client, on a first connection
+    /// after it redeemed the token: the client keeps the pairing on them.
     pub const HOST_ERROR: u32 = 4;
     /// The host is not set up to stream to this client (its virtual display driver is missing,
     /// or does not offer the client's mode): retrying cannot help until someone fixes the PC.
@@ -110,6 +112,18 @@ impl Error {
                 e,
                 C::ApplicationClosed(_) | C::LocallyClosed | C::VersionMismatch
             ),
+            _ => false,
+        }
+    }
+
+    /// The two sides speak different protocol versions: found here, or by the peer (close code
+    /// 3). Trying again cannot help.
+    pub fn is_version_mismatch(&self) -> bool {
+        match self {
+            Self::VersionMismatch(_) => true,
+            Self::Connection(quinn::ConnectionError::ApplicationClosed(c)) => {
+                c.error_code == close_code::VERSION_MISMATCH.into()
+            }
             _ => false,
         }
     }
@@ -294,6 +308,14 @@ mod tests {
                 ),
             }
         }
+    }
+
+    #[test]
+    fn only_close_code_3_is_a_version_mismatch() {
+        for code in (0..=6).chain([(1 << 32) | 3]) {
+            assert_eq!(closed_with(code).is_version_mismatch(), code == 3, "{code}");
+        }
+        assert!(!Error::Timeout.is_version_mismatch());
     }
 
     #[test]

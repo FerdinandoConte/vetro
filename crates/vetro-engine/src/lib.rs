@@ -390,33 +390,19 @@ impl Engine {
         Ok(())
     }
 
-    /// Publishes the service on the LAN addresses of the bound socket. Discovery is a
-    /// convenience (the tablet can always dial an address, section 6.2), so a failure is
-    /// logged and the engine serves anyway.
-    fn advertise(&self) -> Option<discovery::Advertiser> {
+    /// Publishes the service on the LAN addresses of the bound socket and follows the network
+    /// ([`discovery::Follower`]). Discovery is a convenience (the tablet can always dial an
+    /// address, section 6.2), so a failure is logged and the engine serves anyway.
+    fn advertise(&self) -> Option<discovery::Follower> {
         for line in
             discovery::tether_report(&discovery::interfaces(), discovery::default_route_ip())
         {
             log(format_args!("{line}"));
         }
         let bound = self.local_addr().ok()?;
-        let addrs = discovery::dial_addrs(bound, &discovery::lan_ipv4s());
-        if addrs.is_empty() {
-            log(format_args!(
-                "mDNS off: no suitable LAN IPv4 address for {bound}"
-            ));
-            return None;
-        }
-        match discovery::Advertiser::start(&addrs, bound.port(), self.shared.fingerprint) {
-            Ok(a) => {
-                log(format_args!("advertising _vetro._udp on {addrs:?}"));
-                Some(a)
-            }
-            Err(e) => {
-                log(format_args!("mDNS off: {e}"));
-                None
-            }
-        }
+        discovery::Follower::start(bound, self.shared.fingerprint)
+            .inspect_err(|e| log(format_args!("mDNS off: {e}")))
+            .ok()
     }
 
     async fn serve<F: Future<Output = ()>>(

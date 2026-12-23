@@ -291,6 +291,7 @@ impl Engine {
             pairing: false,
             session: None,
             problem: None,
+            stopping: false,
             devices: devices(&host.paired()),
         };
         let (kick, kick_rx) = mpsc::channel(1);
@@ -418,16 +419,25 @@ impl Engine {
                     Some(s) = sessions.recv() => s,
                 },
             };
+            if let Some(a) = &advertiser {
+                a.session(true);
+            }
             match self
                 .serve(session, session_no, &mut sessions, &mut kick, &mut shutdown)
                 .await
             {
                 End::Replaced(s) => next = Some(*s),
-                End::Closed => {}
+                End::Closed => {
+                    if let Some(a) = &advertiser {
+                        a.session(false);
+                    }
+                }
                 End::Shutdown => break,
             }
         }
 
+        // First, so that it is out before the pipe goes: the tray does not start this engine again.
+        self.shared.publish(|st| st.stopping = true);
         acceptor.abort();
         self.with_monitor(Display::remove_now).await;
         if let Some(a) = advertiser {
@@ -446,33 +456,19 @@ impl Engine {
         Ok(())
     }
 
-    /// Publishes the service on the LAN addresses of the bound socket. Discovery is a
-    /// convenience (the tablet can always dial an address, section 6.2), so a failure is
-    /// logged and the engine serves anyway.
-    fn advertise(&self) -> Option<discovery::Advertiser> {
+    /// Publishes the service on the LAN addresses of the bound socket and follows the network
+    /// ([`discovery::Follower`]). Discovery is a convenience (the tablet can always dial an
+    /// address, section 6.2), so a failure is logged and the engine serves anyway.
+    fn advertise(&self) -> Option<discovery::Follower> {
         for line in
             discovery::tether_report(&discovery::interfaces(), discovery::default_route_ip())
         {
             log(format_args!("{line}"));
         }
         let bound = self.local_addr().ok()?;
-        let addrs = discovery::dial_addrs(bound, &discovery::lan_ipv4s());
-        if addrs.is_empty() {
-            log(format_args!(
-                "mDNS off: no suitable LAN IPv4 address for {bound}"
-            ));
-            return None;
-        }
-        match discovery::Advertiser::start(&addrs, bound.port(), self.shared.fingerprint) {
-            Ok(a) => {
-                log(format_args!("advertising _vetro._udp on {addrs:?}"));
-                Some(a)
-            }
-            Err(e) => {
-                log(format_args!("mDNS off: {e}"));
-                None
-            }
-        }
+        discovery::Follower::start(bound, self.shared.fingerprint)
+            .inspect_err(|e| log(format_args!("mDNS off: {e}")))
+            .ok()
     }
 
     async fn serve<F: Future<Output = ()>>(
@@ -1133,7 +1129,8 @@ fn open_source(
             true,
         )),
         #[cfg(windows)]
-        TestPattern::GpuBars => gpu_bars(
+        TestPattern::GpuBars | TestPattern::GpuNoise => gpu_bars(
+            pattern,
             candidates,
             adapter,
             width,
@@ -1143,6 +1140,7 @@ fn open_source(
         ),
         #[cfg(windows)]
         TestPattern::Scripted => gpu_bars(
+            pattern,
             candidates,
             adapter,
             width,
@@ -1167,9 +1165,14 @@ fn open_source(
             )
         }
         #[cfg(not(windows))]
-        TestPattern::GpuBars | TestPattern::Scripted | TestPattern::Desktop => {
+        TestPattern::GpuBars
+        | TestPattern::GpuNoise
+        | TestPattern::Scripted
+        | TestPattern::Desktop => {
             let _ = (adapter, width, height);
-            Err(Error::Protocol("gpu-bars and desktop capture need Windows"))
+            Err(Error::Protocol(
+                "GPU patterns and desktop capture need Windows",
+            ))
         }
     }
 }
@@ -1233,9 +1236,10 @@ fn desktop(
     Ok((Box::new(source::Desktop::new(capture, enc)), profile, live))
 }
 
-/// GPU bars into the render adapter's hardware encoder: the first candidate that opens.
+/// GPU bars (or noise) into the render adapter's hardware encoder: the first candidate that opens.
 #[cfg(windows)]
 fn gpu_bars(
+    pattern: TestPattern,
     candidates: &[Profile],
     adapter: Option<u64>,
     width: u32,
@@ -1247,7 +1251,11 @@ fn gpu_bars(
     use vetro_encode::ffmpeg::Surface;
 
     let device = Device::open(adapter).map_err(host_error)?;
-    let bars = Bars::new(&device, width, height).map_err(host_error)?;
+    let bars = match pattern {
+        TestPattern::GpuNoise => Bars::noise(&device, width, height),
+        _ => Bars::new(&device, width, height),
+    }
+    .map_err(host_error)?;
     let mode = (width, height, refresh_mhz, bitrate_kbps);
     let (enc, profile) = open_encoder(&device, candidates, mode)?;
     let paint: source::Painter<Surface> =
@@ -1364,6 +1372,42 @@ mod tests {
             #[cfg(windows)]
             _wlan: None,
             _monitor: None,
+        }
+    }
+
+    /// #173: a busy PC's own delay swings by 10 ms while the link's queue grows by 11 ms per
+    /// report. The client's delay holds both, in windows aligned with the host's or one report
+    /// apart, and the queue must show through.
+    #[tokio::test]
+    async fn a_swinging_pc_delay_does_not_hide_a_congested_link() {
+        let cfg = Config {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            ..Config::default()
+        };
+        let engine = Engine::bind(&cfg, &Identity::generate().unwrap()).unwrap();
+        let ((_host, _client, h), _c, _rx) = telemetry_pair().await;
+        // Capture times lie up to 10 ms back.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let pc_us = |report: u64| (report % 2) * 10_000;
+        for apart in [0, 1] {
+            let mut st = moving_bars_stream(engine.clock);
+            st.sent = Sent::new(0);
+            for i in 1..=6 {
+                let mut f = st.pump.mailbox.take().await.unwrap();
+                f.meta.capture_us = engine.clock.now_us() - pc_us(i + apart);
+                // One interval at the cap, so the report is not app-limited.
+                f.data.resize(CAP as usize * 1_000 / 8 / 10, 0);
+                engine
+                    .send(&h, 0, &mut Fragmenter::new(), &mut st, f)
+                    .unwrap();
+                let report = LinkFeedback {
+                    delay_gradient_us: 11_000 + pc_us(i) as i32 - pc_us(i - 1) as i32,
+                    received_kbps: CAP * 9 / 10,
+                    ..calm()
+                };
+                st.on_feedback(&report, i * u64::from(LINK_FEEDBACK_INTERVAL_US));
+            }
+            assert!(st.rate.bitrate_kbps() < CAP, "windows {apart} report apart");
         }
     }
 

@@ -15,6 +15,8 @@ use vetro_client::clock::Clock;
 use vetro_client::session::{self, Config as ClientConfig};
 use vetro_client::telemetry::Stats;
 use vetro_client::{Decoder, DecoderError, DecoderEvents};
+#[cfg(windows)]
+use vetro_encode::mmcss::{Mmcss, TASK};
 use vetro_engine::{Config, Engine};
 use vetro_protocol::datagram::FrameInfo;
 use vetro_protocol::messages::{Configure, Display, Profile};
@@ -25,7 +27,7 @@ const CAP_KBPS: u32 = 8_000;
 /// Link capacity during the drop, on the wire (video + FEC + headers).
 const DROP_KBPS: u32 = 4_000;
 const OPEN_KBPS: u32 = 1_000_000;
-/// When the capacity drops and comes back (test clock).
+/// When the capacity drops and comes back, after the first frame.
 const DROP_AT: Duration = Duration::from_secs(3);
 const BACK_AT: Duration = Duration::from_secs(8);
 /// The run ends once the bitrate has recovered, or at this deadline. Recovery takes about 35 s
@@ -51,6 +53,10 @@ impl Decoder for NullDecoder {
 /// A relay between one client and the host. Client → host passes at once; host → client goes
 /// through a FIFO drained at `kbps` (token bucket, 10 ms burst) and dropped at the tail beyond
 /// 250 ms of queue, like a congested Wi-Fi hop.
+///
+/// Its threads stand in for the network, which a busy PC does not slow down, so on Windows they
+/// run above normal-priority programs. Otherwise they pause for 70 ms and more under load
+/// and, with 10 ms of burst, carry a tenth of the capacity: the bitrate rightly went to the floor (#173).
 struct Relay {
     addr: SocketAddr,
     kbps: Arc<AtomicU32>,
@@ -77,6 +83,8 @@ impl Relay {
         // Client → host.
         let (f, u, c, st) = (front.clone(), up.clone(), client.clone(), stop.clone());
         threads.push(std::thread::spawn(move || {
+            #[cfg(windows)]
+            let _hot = Mmcss::register(TASK);
             let mut buf = vec![0; 65_536];
             while !st.load(Relaxed) {
                 if let Ok((n, from)) = f.recv_from(&mut buf) {
@@ -88,6 +96,8 @@ impl Relay {
         // Host → queue.
         let (u, q, k, st) = (up.clone(), queue.clone(), kbps.clone(), stop.clone());
         threads.push(std::thread::spawn(move || {
+            #[cfg(windows)]
+            let _hot = Mmcss::register(TASK);
             let mut buf = vec![0; 65_536];
             while !st.load(Relaxed) {
                 if let Ok(n) = u.recv(&mut buf) {
@@ -103,6 +113,8 @@ impl Relay {
         // Queue → client, at the capacity.
         let (f, q, k, st) = (front, queue, kbps.clone(), stop.clone());
         threads.push(std::thread::spawn(move || {
+            #[cfg(windows)]
+            let _hot = Mmcss::register(TASK);
             let (mut credit, mut last) = (0.0f64, Instant::now());
             while !st.load(Relaxed) {
                 std::thread::sleep(Duration::from_millis(1));
@@ -142,10 +154,11 @@ impl Relay {
     }
 }
 
-/// `(send time, bitrate)` of every complete host frame line of the engine's JSONL (it is flushed
-/// every 10 ms, so it can be read while the engine runs; client reports are skipped).
+/// `(time since the first frame, bitrate)` of every complete host frame line of the engine's
+/// JSONL (it is flushed every 10 ms, so it can be read while the engine runs; client reports are
+/// skipped).
 fn rates(path: &std::path::Path) -> Vec<(Duration, u32)> {
-    std::fs::read_to_string(path)
+    let mut rates: Vec<_> = std::fs::read_to_string(path)
         .unwrap_or_default()
         .lines()
         .filter(|l| l.contains("\"host_frame\"") && l.ends_with('}'))
@@ -153,7 +166,10 @@ fn rates(path: &std::path::Path) -> Vec<(Duration, u32)> {
             let at = Duration::from_micros(field(l, "send_us"));
             (at, u32::try_from(field(l, "bitrate_kbps")).unwrap())
         })
-        .collect()
+        .collect();
+    let first = rates.first().map_or(Duration::ZERO, |r| r.0);
+    rates.iter_mut().for_each(|r| r.0 -= first);
+    rates
 }
 
 /// The bitrates once settled at the dropped capacity.
@@ -182,8 +198,6 @@ async fn bitrate_follows_a_capacity_drop_and_recovery() {
         ..Config::default()
     };
     let engine = Engine::bind(&cfg, &Identity::generate().unwrap()).unwrap();
-    // The engine's clock starts in `bind`: host µs ≈ time since `t0`.
-    let t0 = Instant::now();
     let (addr, fp) = (engine.local_addr().unwrap(), engine.fingerprint());
     let token = engine.start_pairing().unwrap();
     let (stop_engine, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -220,6 +234,13 @@ async fn bitrate_follows_a_capacity_drop_and_recovery() {
         (r, stats.snapshot())
     });
 
+    // From the first frame, not from `bind`: on a loaded machine the connection takes seconds.
+    let waited = Instant::now();
+    while rates(&tele).is_empty() {
+        assert!(waited.elapsed() < DEADLINE, "no frame");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let t0 = Instant::now();
     for (at, kbps) in [(DROP_AT, DROP_KBPS), (BACK_AT, OPEN_KBPS)] {
         tokio::time::sleep_until((t0 + at).into()).await;
         relay.kbps.store(kbps, Relaxed);

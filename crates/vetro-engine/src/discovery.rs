@@ -6,6 +6,8 @@
 
 use mdns_sd::{IfKind, ServiceDaemon, ServiceInfo};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::sync::mpsc;
+use std::thread::JoinHandle;
 use std::time::Duration;
 use vetro_protocol::discovery::{HostAdvert, SERVICE_TYPE};
 use vetro_protocol::version::PROTOCOL_VERSION;
@@ -146,6 +148,12 @@ fn wifi_among(interfaces: Vec<netdev::Interface>, ip: IpAddr) -> Option<String> 
         .map(|i| i.name)
 }
 
+/// [`suitable`] over one listing; `None` when the listing failed: `netdev` then gives no
+/// interface at all, while a working one always has the loopback.
+fn listed(nics: &[Nic]) -> Option<Vec<Ipv4Addr>> {
+    (!nics.is_empty()).then(|| suitable(nics))
+}
+
 /// [`suitable`] over the machine's interfaces now.
 pub fn lan_ipv4s() -> Vec<Ipv4Addr> {
     suitable(&interfaces())
@@ -248,9 +256,7 @@ pub struct Advertiser {
 impl Advertiser {
     /// Publishes `_vetro._udp.local.` on `port` with an A record per address of `addrs`,
     /// only on the interfaces that own them. TXT: the protocol major and `fingerprint`, never
-    /// a secret. `addrs` must not be empty.
-    /// shortcut: the address list is fixed at start; a network change (Wi-Fi roam, tethering
-    /// plugged in) needs a restart until the tray re-registers on change (M1-12).
+    /// a secret. `addrs` must not be empty. [`Follower`] replaces it when they change.
     pub fn start(
         addrs: &[Ipv4Addr],
         port: u16,
@@ -298,6 +304,134 @@ impl Drop for Advertiser {
         if let Ok(rx) = self.daemon.shutdown() {
             let _ = rx.recv_timeout(wait);
         }
+    }
+}
+
+/// How often [`Follower`] looks at the interfaces while no session runs: a PC whose network
+/// comes up is on the tablet's list within about 6 s (one look, then about a second of mDNS
+/// probing). One look is `netdev`'s `GetAdaptersAddresses` plus one `GetIfEntry2` per adapter,
+/// which may reach the Wi-Fi driver, so there is none during a session.
+const LOOK_EVERY: Duration = Duration::from_secs(5);
+
+/// The engine's advertisement for as long as it runs: it starts when the PC gets a suitable
+/// address and follows a change (section 5.5), on a thread of its own at normal priority that
+/// sleeps through every session.
+pub struct Follower {
+    /// Whether a session runs; dropped to stop the thread.
+    sessions: Option<mpsc::Sender<bool>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Follower {
+    /// Follows the network for a socket bound at `bound`.
+    pub fn start(bound: SocketAddr, fingerprint: Fingerprint) -> std::io::Result<Self> {
+        let (sessions, running) = mpsc::channel();
+        let run = move || {
+            let mut failure = String::new();
+            let lans = looks(running, LOOK_EVERY).map(|()| listed(&interfaces()));
+            follow(bound, lans, |addrs| {
+                match Advertiser::start(addrs, bound.port(), fingerprint) {
+                    Ok(a) => {
+                        crate::log(format_args!("advertising _vetro._udp on {addrs:?}"));
+                        failure.clear();
+                        Some(a)
+                    }
+                    Err(e) => {
+                        // Tried again at every look: logged once, not every 5 s.
+                        let e = e.to_string();
+                        if e != failure {
+                            crate::log(format_args!("mDNS off, trying again: {e}"));
+                            failure = e;
+                        }
+                        None
+                    }
+                }
+            });
+        };
+        let thread = std::thread::Builder::new()
+            .name("vetro-mdns".into())
+            .spawn(run)?;
+        Ok(Self {
+            sessions: Some(sessions),
+            thread: Some(thread),
+        })
+    }
+
+    /// A session starts (`true`: no look until it ends) or has ended (`false`: one look now).
+    /// Never blocks.
+    pub fn session(&self, running: bool) {
+        if let Some(s) = &self.sessions {
+            let _ = s.send(running);
+        }
+    }
+}
+
+impl Drop for Follower {
+    /// Withdraws the advertisement and ends the thread. Blocks like [`Advertiser`]'s drop: not
+    /// on an async worker.
+    fn drop(&mut self) {
+        drop(self.sessions.take());
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// When to look: now, then every `every` while no session runs (`running`, see
+/// [`Follower::session`]) and at once when one ends, until the other end is dropped.
+fn looks(running: mpsc::Receiver<bool>, every: Duration) -> impl Iterator<Item = ()> {
+    let mut session = false;
+    let wait = move || {
+        loop {
+            let news = if session {
+                running.recv().ok()?
+            } else {
+                match running.recv_timeout(every) {
+                    Ok(news) => news,
+                    Err(mpsc::RecvTimeoutError::Timeout) => return Some(()),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+                }
+            };
+            // Only the latest counts: another session may have started meanwhile.
+            session = running.try_iter().last().unwrap_or(news);
+            if !session {
+                return Some(());
+            }
+        }
+    };
+    std::iter::once(()).chain(std::iter::from_fn(wait))
+}
+
+/// Keeps one registration for the current set of addresses to advertise ([`dial_addrs`] of each
+/// look at the LAN addresses), none while there is no address, and withdraws the last one when
+/// `lans` ends. A changed set withdraws the old registration before it registers the new one, a
+/// failed registration is tried again at the next look, and an unchanged set does nothing. A
+/// failed listing (`None`) says nothing about the network: the registration stays.
+/// shortcut: a change on one network withdraws the PC from all of them, so it leaves the
+/// tablet's list for a second or two; update the running `mdns-sd` service if that bothers.
+fn follow<A>(
+    bound: SocketAddr,
+    lans: impl Iterator<Item = Option<Vec<Ipv4Addr>>>,
+    mut register: impl FnMut(&[Ipv4Addr]) -> Option<A>,
+) {
+    let mut current = None;
+    let mut advert = None;
+    for lan in lans.flatten() {
+        let addrs = dial_addrs(bound, &lan);
+        let mut set = addrs.clone();
+        set.sort_unstable(); // the system may list the same addresses in another order
+        if current.as_ref() == Some(&set) && (set.is_empty() || advert.is_some()) {
+            continue;
+        }
+        drop(advert.take());
+        if addrs.is_empty() {
+            crate::log(format_args!(
+                "mDNS off: no suitable LAN IPv4 address for {bound}"
+            ));
+        } else {
+            advert = register(&addrs);
+        }
+        current = Some(set);
     }
 }
 
@@ -495,5 +629,150 @@ mod tests {
         assert_eq!(host_label("My PC (2)"), "My-PC--2");
         assert_eq!(host_label("---"), "vetro");
         assert_eq!(host_label(&"a".repeat(100)).len(), 63);
+    }
+
+    /// What [`follow`] registers (`+`) and withdraws (`-`) for a socket bound at `bound`, one
+    /// entry of `lans` per look (`FAILED`: a listing that failed); the first `failures`
+    /// registrations fail (`!`).
+    fn followed(bound: &str, lans: &[&[&str]], mut failures: usize) -> Vec<String> {
+        use std::cell::RefCell;
+        struct Fake<'a>(&'a RefCell<Vec<String>>, String);
+        impl Drop for Fake<'_> {
+            fn drop(&mut self) {
+                self.0.borrow_mut().push(format!("-{}", self.1));
+            }
+        }
+        let seen = RefCell::new(Vec::new());
+        let lans = lans.iter().map(|lan| {
+            (*lan != FAILED).then(|| {
+                lan.iter()
+                    .map(|ip| ip.parse().unwrap())
+                    .collect::<Vec<Ipv4Addr>>()
+            })
+        });
+        follow(bound.parse().unwrap(), lans, |addrs| {
+            let addrs: Vec<String> = addrs.iter().map(ToString::to_string).collect();
+            let addrs = addrs.join(",");
+            if failures > 0 {
+                failures -= 1;
+                seen.borrow_mut().push(format!("!{addrs}"));
+                return None;
+            }
+            seen.borrow_mut().push(format!("+{addrs}"));
+            Some(Fake(&seen, addrs))
+        });
+        seen.into_inner()
+    }
+
+    const ANY: &str = "0.0.0.0:47800";
+    const FAILED: &[&str] = &["failed"];
+
+    #[test]
+    fn a_failed_listing_keeps_the_registration() {
+        assert_eq!(listed(&[]), None, "not even a loopback: the listing failed");
+        let lo = nic("Loopback Pseudo-Interface 1", "127.0.0.1", true);
+        assert_eq!(listed(&[lo]), Some(vec![]), "no network");
+        let lans: [&[&str]; 6] = [FAILED, &["10.0.0.5"], FAILED, &["10.0.0.5"], FAILED, &[]];
+        assert_eq!(followed(ANY, &lans, 0), ["+10.0.0.5", "-10.0.0.5"]);
+    }
+
+    #[test]
+    fn one_registration_per_set_of_addresses() {
+        let (wifi, cable, new) = ("192.168.1.20", "10.42.0.7", "192.168.1.31");
+        let lans: [&[&str]; 10] = [
+            &[], // engine started before the network
+            &[],
+            &[wifi],
+            &[wifi],
+            &[cable, wifi], // cable plugged in
+            &[wifi, cable], // same set, listed in another order
+            &[new],         // DHCP gave another address, cable out
+            &[],            // network gone
+            &[],
+            &[wifi],
+        ];
+        assert_eq!(
+            followed(ANY, &lans, 0),
+            [
+                "+192.168.1.20",
+                "-192.168.1.20", // the old one goes before the new one comes
+                "+10.42.0.7,192.168.1.20",
+                "-10.42.0.7,192.168.1.20",
+                "+192.168.1.31",
+                "-192.168.1.31",
+                "+192.168.1.20",
+                "-192.168.1.20", // the engine stops
+            ]
+        );
+        assert!(followed(ANY, &[&[], &[]], 0).is_empty());
+    }
+
+    #[test]
+    fn a_failed_registration_is_tried_again() {
+        let lans: [&[&str]; 4] = [&["10.0.0.5"]; 4];
+        assert_eq!(
+            followed(ANY, &lans, 2),
+            ["!10.0.0.5", "!10.0.0.5", "+10.0.0.5", "-10.0.0.5"]
+        );
+    }
+
+    #[test]
+    fn an_explicit_bind_is_advertised_only_while_its_address_exists() {
+        let lans: [&[&str]; 4] = [
+            &["10.0.0.5", "192.168.1.20"],
+            &["10.0.0.5"],     // another network changed
+            &["192.168.1.31"], // a new address, where this socket does not listen
+            &["10.0.0.5"],
+        ];
+        assert_eq!(
+            followed("10.0.0.5:47800", &lans, 0),
+            ["+10.0.0.5", "-10.0.0.5", "+10.0.0.5", "-10.0.0.5"]
+        );
+        assert!(followed("127.0.0.1:47800", &lans, 0).is_empty());
+    }
+
+    #[test]
+    fn looks_at_once_then_until_stopped() {
+        let (stop, running) = mpsc::channel();
+        let mut hourly = looks(running, Duration::from_secs(3600));
+        assert_eq!(hourly.next(), Some(()), "the first look does not wait");
+        drop(stop);
+        assert_eq!(
+            hourly.next(),
+            None,
+            "a stop does not wait for the next look"
+        );
+        let (_stop, running) = mpsc::channel();
+        assert_eq!(looks(running, Duration::from_millis(1)).take(3).count(), 3);
+    }
+
+    #[test]
+    fn no_look_during_a_session_and_one_when_it_ends() {
+        let long = Duration::from_millis(100);
+        let (sessions, running) = mpsc::channel();
+        let mut often = looks(running, Duration::from_millis(1));
+        often.next();
+        sessions.send(true).unwrap();
+        let start = std::time::Instant::now();
+        let session = std::thread::spawn(move || {
+            std::thread::sleep(long);
+            sessions.send(false).unwrap();
+            sessions
+        });
+        assert_eq!(often.next(), Some(()));
+        assert!(start.elapsed() >= long, "a look during the session");
+        drop(session.join().unwrap());
+
+        let (sessions, running) = mpsc::channel();
+        let mut hourly = looks(running, Duration::from_secs(3600));
+        hourly.next();
+        sessions.send(true).unwrap();
+        sessions.send(false).unwrap();
+        assert_eq!(hourly.next(), Some(()), "at once, not a period later");
+        for s in [true, false, true] {
+            sessions.send(s).unwrap();
+        }
+        drop(sessions);
+        assert_eq!(hourly.next(), None, "the next session has started");
     }
 }

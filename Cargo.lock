@@ -4321,6 +4321,7 @@ dependencies = [
  "rustls",
  "socket2",
  "tokio",
+ "vetro-hil",
  "vetro-protocol",
 ]
 

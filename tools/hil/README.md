@@ -10,6 +10,7 @@ tracking issue. Rules: [ARCHITECTURE §11](../../ARCHITECTURE.md#11-telemetry-an
 - `run-hil.ps1`: the driver (build, install, wait for an idle PC, benches, engine session, post).
 - `vetro-hil` (this crate): reads the files and writes the summary. Unit- and property-tested,
   no device needed: `cargo test -p vetro-hil`.
+- `DeskMover.cs`: the window of `-MoveWindow`, compiled by the driver.
 
 ## How to run
 
@@ -22,16 +23,20 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\hil\run-hil.ps1 -Trans
 | Parameter | Meaning |
 |---|---|
 | `-Transport usb\|wifi` | Which link the tablet uses; picks the baseline and the §4 budgets. Required. |
+| `-Device <model>` | The tablet's model (default `SM-X906B`). No other model is ever used (see "Other Android devices"). |
 | `-Issue <n>` | Tracking issue to comment on (M1: 14). Required unless `-NoPost`. |
 | `-NoPost` | Write the summary locally only. |
 | `-Seconds <n>` | Measured time after the tablet connects (default 120, ADR-0018; the first 2 s are warm-up). |
-| `-Pattern gpu-bars\|scripted\|desktop` | Engine test pattern (default `gpu-bars`, always moving). `scripted`: moving 10 s, then still 10 s (no frames, as a still desktop), repeated from the session's first frame; adds the per-phase section. Use it with `-Seconds 120` (six motion starts). `desktop` (M1-9): no pattern, the engine creates the virtual monitor and streams its real desktop, so frames come only while something on it moves (play a video or drag a window there); never gated. |
+| `-TransportProbe <n>` | Also run the cross-device probe of ADR-0006 for about n seconds, 0 to 1200 (default 0: not run; see "Cross-device transport probe"). |
+| `-Pattern gpu-bars\|scripted\|desktop` | Engine test pattern (default `gpu-bars`, always moving). `scripted`: moving 10 s, then still 10 s (no frames, as a still desktop), repeated from the session's first frame; adds the per-phase section. Use it with `-Seconds 120` (six motion starts). `desktop` (M1-9): no pattern, the engine creates the virtual monitor and streams its real desktop, so frames come only while something on it moves (add `-MoveWindow`, or play a video or drag a window there); never gated. |
+| `-Pattern gpu-noise` | Like `gpu-bars`, but so detailed that the encoder needs the whole bitrate (see "A stream that fills the bitrate"). Never gated, never a baseline. |
+| `-MoveWindow` | With `-Pattern desktop` only: the harness moves a window of its own on the virtual monitor, moving 10 s, then still 10 s, and the summary splits the run by phase (see "Automatic motion"). |
 | `-WaitIdleMinutes <n>` | How long to wait for `bench_ok` before measuring anyway as NOISY (default 30). |
 | `-Bind <ip:port>` | Engine address. Wi-Fi: optional. USB: must be the tethering adapter's IPv4; left out, the driver finds it and uses port 47800. |
 | `-SkipBuild` | Use the binaries already in `target/`. |
 | `-UpdateBaseline` | Measure five `gpu-bars` runs on this clean commit (one Pair tap each; a run that does not qualify is repeated, at most 8 sessions) and write `bench/baseline.json` from them; merge by PR. The benches run before the first session only. |
 | `-Confirm` | Rerun the newest first failure (`bench/hil/raw/*/failing.json`) once, on the same commit. |
-| `-SelfTest` | Check the toolchain and USB tethering logic, then print what a run would pick on this PC. No tablet, no build; CI runs it. |
+| `-SelfTest` | Check the toolchain, USB tethering and device choice logic, then print what a run would pick on this PC. No tablet, no build; CI runs it. |
 
 Exit code: 0 done (gate passed or flaky, noisy, not gated, or baseline written), 10 performance
 gate failed and confirmed by the rerun, 11 rerun needed (a first failure: run again with
@@ -51,7 +56,7 @@ One time (the driver checks each and prints the missing command; it never instal
    GPU encoder), if `third_party\ffmpeg` is missing.
 3. `gh auth login`, if `gh` is not signed in (only for posting).
 4. If the tablet has an APK from CI, a local build is signed with a different debug key and the
-   install fails once: `adb uninstall dev.vetro.app` (this forgets the tablet's pairings).
+   install fails once: `adb -s model:SM_X906B uninstall dev.vetro.app` (this forgets the tablet's pairings).
 
 Every run (physical steps):
 1. Tablet on the USB cable, USB debugging allowed for this PC (GUIDA section 14), screen on and
@@ -67,6 +72,17 @@ Every run (physical steps):
    `-UpdateBaseline` the PC beeps again for each of the five runs: one tap each.
 4. After exit 11 with "Prima prova fallita", run the same command again with `-Confirm` (one more
    tap): only the same stage or cap failing again blocks the PR.
+
+**Other Android devices** may stay attached; the run never touches them. It uses only the device whose
+model is `-Device` (default `SM-X906B`, the test tablet): the whole name as `adb devices -l` shows it,
+with `-` or `_`, in any case. If that model is not attached, the run stops (exit 3), also when another
+device is the only one there. Two of the model stop it too (the tablet both on the cable and on wireless
+debugging counts twice), unless the environment variable `ANDROID_SERIAL` names one of them; an
+`ANDROID_SERIAL` that names any other device stops the run. The messages list the models, never the
+serial numbers. Every adb command names the device (`-s`); the
+APK build ends with its own Gradle process (`--no-daemon`) and stops no shared daemon. The driver never
+stops the adb server, but adb itself replaces a running server of another version: use one
+platform-tools for all the work on the PC.
 
 Close any running `vetro-engine` (or the tray's engine) first: the run starts its own on port
 47800 and the tray pipe.
@@ -122,7 +138,13 @@ the error is constant within a session and differs between sessions. The summary
 - **keyframes** (after the warm-up, so not the opening IDR): per minute, bitrate changes per minute (each one an IDR on QSV), keyframe size,
   transport of keyframes versus other frames;
 - **rate control**: cap, settled bitrate (median of the second half) against the cap and against
-  the highest rate the client reported receiving, cuts, loss;
+  the highest rate the client reported receiving, cuts, loss; the share of the client's reports
+  that were **not app-limited** (the engine sent over half of the bitrate since the report before;
+  on the others rate control holds, whatever the link does), video sent against the bitrate, the
+  bitrate over time (mean, lowest, time under half of the cap) and each cut with its time. The
+  share is replayed from the engine's own frame records with the engine's rule; for up to about
+  200 ms after a bitrate change the engine already compares with the new bitrate, the replay not yet.
+  These lines cover the whole run, the warm-up included;
 - **feedback silence** (every pattern): windows with no `link_feedback` line for over 500 ms
   (from 500 ms after a report to the next one, or to the session's last frame; none before the
   first report), their total time, and the keyframes and bitrate cuts captured inside them: the
@@ -138,10 +160,13 @@ the error is constant within a session and differs between sessions. The summary
   after the first second of a moving phase still count, because a replacement encoder's IDR
   (QSV/AMF/MF) comes about 200 ms after the decision. A scripted run is never gated and
   `-UpdateBaseline` refuses it: the baseline is gpu-bars only;
+- **automatic motion** (`-MoveWindow` only): the same per-phase table and lines, on the window's own
+  schedule, with the frames and the frame rate of each phase;
 - **ADR-0006 exit check**: `loopback_bench` (`crates/vetro-transport/examples`) runs QUIC and then
   raw UDP with the same fragments on the PC and, cross-compiled, on the tablet; the sum of the two
   p99 differences must be ≤ 1 ms. Each loopback pays send and receive on one device, so the sum
-  over-counts the real path: over the limit means a cross-device probe comes before the exit plan.
+  over-counts the real path: over the limit means the cross-device probe (`-TransportProbe`) comes
+  before the exit plan. When that probe has a verdict, it is the one that counts.
 
 **Gate** ([ADR-0018](../../docs/adr/0018-hil-gate-rule.md), in this order; the exit codes are
 `vetro-hil`'s, which `run-hil.ps1` maps 1 → 10 and 3 → 11):
@@ -225,6 +250,131 @@ Per stage: p50, p95 and p99 are each the median of the five runs, n the smallest
 the spread S (max − min) of the five p99s; a stage missing in any run is `null` and never gates.
 Per transport: the median frame rate and R_base (the largest per-session min RTT of the runs).
 Times are ms.
+
+## A stream that fills the bitrate (`-Pattern gpu-noise`, #184)
+
+`gpu-bars` needs about 14 of the 50 Mbit/s cap, so every report is app-limited and a run cannot show
+what rate control does with a video or a game. `gpu-noise` draws the same way, at the same size and
+rate: eight pictures uploaded once, one GPU copy per frame. The copy costs the same; encoding,
+sending and decoding cost more, because there is more to encode. Each picture is noise of 16 grey levels around mid-grey, fixed by
+the frame number, so every run shows the same pictures and no picture helps to predict the next. On
+the tablet it looks like flickering grey.
+
+**First, without a tablet** (PC idle; it needs the hardware encoder, which CI does not have):
+
+```powershell
+$env:FFMPEG_DIR = "$PWD\third_party\ffmpeg"; $env:VETRO_BENCH_HZ = 120
+cargo +stable-x86_64-pc-windows-msvc test --release -p vetro-engine --test encoded -- --ignored --nocapture bench_host_stages
+```
+
+| `gpu-noise` row, last column | Meaning |
+|---|---|
+| About 40 to 60 Mbit/s | The pattern fills the cap. Go on to the tablet. |
+| Under 25 | Still app-limited: it needs more grey levels (`noise_luma`). |
+| Well over 60 | The encoder cannot get down to the target: it needs fewer. |
+
+**Then two tablet runs,** `-Pattern gpu-noise` with the PC idle and with it busy, on the same commit.
+Read the rate control section:
+
+| Not app-limited | Cuts, time under half of the cap | Meaning for #184 |
+|---|---|---|
+| Most reports, both runs | Many more in the busy run, and `transport` about the same | The fall is real: a busy PC lowers the bitrate with no queue on the link. |
+| Most reports, both runs | About the same | It does not happen on a live stream; the numbers close #184. |
+| Most reports, both runs | More, and `transport` grew too | Not decided: the link may have been congested. Repeat. |
+| Few in the busy run | – | Not decided: too few frames were sent (at half the frame rate, frames sized for the full rate fill only half of the bitrate), so rate control held. |
+
+`transport` starts when the whole frame is queued for sending, so the PC's delay before that is not in it. Cuts in
+the idle run are the link's own: compare the two runs, never the busy one alone.
+
+## Automatic motion (`-Pattern desktop -MoveWindow`, #103)
+
+Five seconds after the tablet connects, the driver opens one window on the virtual monitor and
+moves it for `-Seconds`: half the monitor's width and height, 600 and 400 pixels a second, bouncing
+between the edges.
+
+- **Which monitor:** the one whose adapter has the driver's hardware id (`Root\MttVDD`), as
+  `vetro-display` finds it. None, more than one, or one that copies another monitor (Duplicate): a
+  message, exit 3 and no window. Before every step the window checks that this monitor is still
+  under it, at the same place and size; if not, it closes and the run stops with exit 3. When
+  Windows itself moves windows (a monitor that goes away), this one stays where it is. If the
+  layout changes while it is open, it can show for one step (under 10 ms) at its old coordinates.
+- **What it never does:** take the focus, show a taskbar button, touch another window, send input,
+  change a display setting. It is above the other windows of the virtual monitor, so a maximised
+  program there does not hide it.
+- **When it goes away:** after `-Seconds`, when the engine exits, on Ctrl+C or an error, and with
+  the driver's process if that is killed (it is a thread of it).
+- **The engine:** the driver also stops it on Ctrl+C or an error during the measurement. A driver
+  that is killed cannot: its engine keeps running, so end `vetro-engine.exe` in Task Manager. The
+  driver stops the engine by killing it, so after any run the virtual monitor stays on until the
+  next engine start removes it (ADR-0021).
+- **Pace:** a high-resolution waitable timer, at 1.25 steps per refresh: the timer and the monitor
+  do not run in step, and one step per refresh would leave some refreshes with nothing new. The
+  summary gives the CPU cost of the thread; the work of the desktop window manager is not in it.
+- **Phases:** they start at the first frame the engine wrote after the first move. The window stops
+  40 ms before the end of a moving phase and starts 40 ms late (the first one on time), so none of
+  its moves counts as still; the frame rate while moving reads up to 0.8 % low for it.
+- **Frames while still:** expect one per still phase, six in 120 s, not 0. The engine repeats the
+  last picture once, 100 ms after it, in case its last datagram was lost (ARCHITECTURE §5.2). The
+  summary names the expected number and subtracts nothing. More frames are forced keyframes or
+  something else that changed there, such as the taskbar clock, each with its own repeat.
+- **The PC's screen must be on and unlocked:** Windows composes no desktop otherwise. No frame after
+  the first move stops the run with exit 3.
+
+## Cross-device transport probe (`-TransportProbe <n>`, ADR-0006)
+
+ADR-0006 lets the video path leave QUIC if QUIC adds more than 1 ms at p99 over raw UDP. The probe
+measures that on the real link: the PC sends the frames of the loopback bench (52 kB at 120 fps, the
+same fragments and datagram size) and the tablet notes when each is complete.
+
+- **Blocks:** 2 s of one transport, then 2 s of the other, in the order A B B A. The first pair is a
+  warm-up and does not count. 60 s give 12 pairs, 91 s give 20, 120 s give 26.
+- **Result:** per transport p50, p95, p99 and loss over all frames; and QUIC − UDP twice, over all
+  frames together and as the median of the pairs' differences with an interval that holds the true
+  median with at least 95 % confidence (sign test: no assumption on the distribution, pairs taken as
+  independent).
+- **Verdict**, from the interval of the p99 difference: **PASS** when all of it is at most 1 ms,
+  **OVER LIMIT** when all of it is above, else **NOT DECIDED** (repeat with a longer probe). Like
+  every figure of a run, it counts only when the run is not NOISY.
+- **Stalls of QUIC alone** can sit in pairs that the median ignores. So the pairs in which QUIC is
+  more than 1 ms worse are counted against those in which raw UDP is; when chance would give QUIC
+  that many with a probability of at most 5 % (one-sided exact sign test: 5 to 0, 7 to 1), PASS
+  becomes NOT DECIDED. Up to 4 to 0 it stays PASS, because that can be chance (6 %; one 2.3 s Wi-Fi
+  episode alone spoils at most two pairs): read the two counts, which the summary always gives.
+- **Short runs never PASS:** below 20 pairs this test cannot fire (with five bad pairs the interval
+  is already over the limit), so four stalls in few pairs would go unseen. Such a run can be OVER
+  LIMIT; otherwise it is NOT DECIDED. Use 91 s or more, better 120.
+- **Lost frames** count in their pair as frames that never arrive, slower than any other. A block
+  that loses more than 1 % of its frames therefore has an infinite p99 (`inf`), and its pair is one
+  bad pair like any other: one Wi-Fi episode neither decides nor blocks the verdict, whatever it
+  loses, while loss in many pairs does count. When both blocks of a pair lose that much, the pair
+  is taken as the worst case at both ends of the interval, and in the stall test it counts against
+  the transport that lost more. The per-transport lines and "all frames
+  together" cover complete frames only, with the loss beside them.
+- **INCOMPLETE**, whatever the numbers: the probe failed, a frame could not be sent (QUIC died), a
+  planned pair has a block without a single frame, or there are fewer than six pairs.
+- **Wi-Fi episodes** (#154, about every 65 s) fall in a few pairs, which cannot move the median, but
+  they can decide "all frames together".
+- **Clocks:** between blocks the PC does five NTP-style exchanges with the tablet, and the same fit
+  as for the stages (`fit_clock`) puts both times on one clock and removes the drift. An error that
+  stays is the same for both transports and cancels in the difference; the absolute times are off by
+  up to half the round trip. The spread over each block's fastest frame would need no clocks, but
+  it hides a cost that every QUIC frame pays, which is part of the question.
+- **Direction and firewall:** the PC's firewall lets only the engine receive, and the probe neither
+  adds nor works around a rule: the tablet listens and the PC starts both flows, so all that reaches
+  the PC is answers. The PC is therefore the QUIC client, the opposite of the product. After the
+  handshake QUIC is symmetric (same packets, encryption and acknowledgements), and the probe sends
+  with the engine's own code, congestion controller and queue, and receives with the app's code and
+  buffer sizes; only who dials is swapped.
+- **Security:** the listener is part of the bench program (`crates/vetro-transport/examples`), never
+  of the engine or the app; the QUIC hooks it needs are behind the `test-util` feature. It carries
+  test bytes only, accepts one PC by its certificate (QUIC) or by a ping that holds the certificate's
+  fingerprint (UDP), and ends with the probe, or by itself when nobody comes.
+- **Not like the product:** no app is open, so nothing holds the low-latency Wi-Fi lock: absolute
+  times can be higher than the `transport` stage. Keep the tablet's screen on. The rest of the run
+  goes on after a probe that failed.
+
+The raw lines are in `bench-probe.txt` in the run folder, without the tablet's serial number. The tablet's address, read with
+`adb shell ip`, goes only to the probe.
 
 ## Limits
 

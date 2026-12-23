@@ -2,7 +2,7 @@
 
 **Your Android tablet as a real extended monitor for your Windows PC — native resolution, up to 120 Hz, touch and pen, over Wi-Fi or USB tethering, with measured latency.**
 
-> Status: **pre-release, milestone M1** (the first usable version). It works end to end on the reference hardware, but there is **no signed installer yet** (see [Install](#install-and-run-m1-the-development-flow)). USB tethering is in review.
+> Status: **pre-release, milestone M1** (the first usable version). It works end to end on the reference hardware, but there is **no signed installer yet** (see [Install](#install-and-run-m1-the-development-flow)).
 
 ## What it is
 Vetro makes Windows see your tablet as a second monitor. The PC creates a virtual monitor in the tablet's native mode (2960×1848 at 120 Hz on the reference tablet), captures only what changes, encodes it with the PC's GPU and sends it to the tablet, which decodes it in hardware. Touch (up to 10 fingers) and pen (pressure, tilt, hover, barrel button, eraser) go back and drive the PC. A still desktop sends no frames at all.
@@ -85,6 +85,25 @@ Also measured live on the real desktop (2026-12-20, [#23](https://github.com/Fer
 ## Docs
 - [Architecture](ARCHITECTURE.md) · [Decisions (ADRs)](docs/adr/README.md) · [Roadmap](ROADMAP.md) · [Milestones](docs/milestones/) · [Manual tests](docs/manual-tests/m1.md)
 - Contributors working with AI agents: [CLAUDE.md](CLAUDE.md)
+
+## Code signing policy
+**Releases are not signed today.** The project intends to apply to the SignPath Foundation code signing program for open source. Until an application is accepted, every Windows installer built from this repository is unsigned and every APK is debug-signed.
+
+- **What would be signed:** only the programs that GitHub Actions builds from the source in this repository. Third-party files (the FFmpeg libraries, the Virtual Display Driver) ship as they are and are not signed in Vetro's name.
+- **Team and roles:** one maintainer, the repository owner, is author, reviewer and approver ([contributors](../../graphs/contributors)). Every change goes through a pull request with required CI checks, and a change from anyone else is merged only after the maintainer's review. Each signing request will need the maintainer's manual approval.
+- **Accounts:** everyone with write access must use multi-factor authentication on GitHub, and on SignPath once there is an account.
+
+### Privacy
+Vetro has no user accounts, no telemetry, no update check and no server of its own: its code sends nothing to the project or to any third party. What goes over the network:
+- **Discovery:** while the engine runs, it announces itself on the local network (mDNS) with the PC's name, its IP addresses, the port, the protocol version and the fingerprint of its certificate. The tablet app listens for these announcements.
+- **While a tablet is connected:** the picture of the virtual monitor and the pointer go to your paired tablet, and your touch and pen input comes back, encrypted, with both sides checking each other's certificate (QUIC with TLS).
+
+What stays on your devices: on the PC, `%LOCALAPPDATA%\Vetro` holds its private key and the list of paired tablets; on the tablet, the app's private storage holds its key and the paired PCs. The camera is used only to read the pairing QR code, on the tablet. Timing logs are written only if you start the engine with `--telemetry-out`.
+
+Third-party components: the tray window is drawn by Microsoft Edge WebView2, which follows [Microsoft's privacy statement](https://privacy.microsoft.com/privacystatement), and the video is encoded by your GPU vendor's driver.
+
+### What installing changes, and how to remove it
+The installer installs for your user only, **adds Vetro to Windows startup** (turn it off in Settings, Apps, Startup) and downloads WebView2 from Microsoft if the PC does not have it. It does not install the virtual monitor driver: that is a separate step that needs administrator rights. While a tablet is connected, Vetro adds a second monitor and puts your screen layout back afterwards. To remove Vetro: Settings, Apps, Installed apps, **Vetro**, Uninstall; to remove the driver, run `tools\vdd-admin.ps1 -RemoveDriver` as administrator.
 
 ## License
 Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. "Vetro" and "Vetro Display" names and logo are not licensed for forks. Copyright Vetro contributors.

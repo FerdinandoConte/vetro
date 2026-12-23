@@ -317,6 +317,57 @@ Per una prova **via Wi-Fi** spegni il Tethering USB: altrimenti il tablet usereb
 
 ---
 
+## 14 quinquies. Firmare Vetro: SignPath (Windows) e chiave dell'APK (tappa M1-15, issue #29)
+
+SignPath Foundation firma gratis l'installer dei progetti open source, così Windows smette di avvisare. La risposta richiede giorni. **Può anche essere un no:** le loro condizioni (https://signpath.org/terms, lette il 2026-12-23) chiedono un programma **già pubblicato** e una certa **notorietà** che un progetto nuovo non ha.
+
+**Prima di fare domanda**
+1. Su GitHub: foto del profilo, **Settings**, **Password and authentication**: l'**autenticazione a due fattori** deve essere attiva. Conserva i codici di recupero.
+2. Serve una prima versione non firmata pubblicata (SignPath firma solo programmi già distribuiti). È una pubblicazione, quindi la decidi tu: quando Claude dice che è pronta, in PowerShell: `gh workflow run release.yml --repo FerdinandoConte/vetro --ref main -f tag=v0.1.0-pre1`. Controlla nella pagina **Actions** che diventi verde e che in **Releases** compaia `v0.1.0-pre1` (questo comando non è mai stato provato: se fallisce, scrivilo a Claude).
+
+**La domanda** (https://signpath.org/apply). Il modulo lo compili e lo invii solo tu. Se compare l'avviso dei cookie, puoi premere **Refuse**.
+
+| Campo | Cosa mettere |
+|---|---|
+| Project Name | `Vetro` |
+| Repository URL | `https://github.com/FerdinandoConte/vetro` |
+| Homepage URL | `https://github.com/FerdinandoConte/vetro` |
+| Download URL | lascia vuoto (vuole una pagina che dica già che si usa SignPath) |
+| Privacy Policy URL | `https://github.com/FerdinandoConte/vetro#privacy` |
+| Wikipedia URL | vuoto |
+| Tagline | `Use an Android tablet as a real extended monitor for a Windows PC, with touch and pen.` |
+| Category | `Productivity` |
+| Description | `Vetro adds a virtual monitor to Windows and streams it to an Android tablet over the local Wi-Fi network or USB tethering, at the tablet's native resolution and refresh rate, and sends touch and pen input back to the PC. Pairing is by QR code and the connection is mutually authenticated and encrypted. Written in Rust, with a Kotlin Android app.` |
+| Reputation | `A new project, public since November 2026 and still pre-release: no media coverage or meaningful download numbers yet. What can be checked: the public history of pull requests with required CI on Windows, Linux and Android, automated tests, written architecture decisions and published latency measurements (https://github.com/FerdinandoConte/vetro/issues/14).` Se nel frattempo ci sono stelle, download o articoli, aggiungili: solo cose vere. |
+| Maintainer Type | `Individual maintainer(s)` |
+| Build System | `GitHub Actions` |
+| First Name, Last Name, Email | i tuoi: stanno **solo** nel modulo di SignPath, mai nel progetto |
+| Company Name | vuoto |
+| Primary Discovery Channel | la voce che è vera per te |
+
+Spunta le due caselle obbligatorie (hai letto il Code of Conduct; SignPath può conservare i tuoi dati). Quella sulle altre comunicazioni puoi lasciarla vuota. Poi **Submit**.
+
+**Cosa aspettarsi:** una mail dopo qualche giorno. Possono chiedere altre informazioni (riporta la domanda a Claude, senza dati personali), accettare o rifiutare senza possibilità di ricorso. Se accettano:
+1. Nel sito di SignPath attiva la verifica in due passaggi, poi crea il progetto `vetro`, la politica di firma `test-signing` e la configurazione dell'artefatto (fallo insieme a Claude).
+2. Installa l'app GitHub **SignPath** sul repository.
+3. Su GitHub: **Settings**, **Secrets and variables**, **Actions**: il segreto `SIGNPATH_API_TOKEN` e le variabili `SIGNPATH_ORGANIZATION_ID`, `SIGNPATH_PROJECT_SLUG` (`vetro`), `SIGNPATH_SIGNING_POLICY_SLUG` (`test-signing`). Il token non va incollato in chat né in file.
+4. Scrivi a Claude `fatto SignPath`.
+
+**La chiave dell'APK (Android).** Non dipende da SignPath: puoi farla subito. L'app va firmata sempre con la stessa chiave: se la perdi, chi ha già l'app deve disinstallarla per aggiornarla.
+1. In PowerShell, **fuori dalla cartella del progetto**:
+   `mkdir $HOME\vetro-keys`
+   `keytool -genkeypair -v -keystore $HOME\vetro-keys\vetro-release.jks -alias vetro -keyalg RSA -keysize 4096 -validity 10000 -dname "CN=Vetro contributors"`
+   Se `keytool` non esiste, scrivilo a Claude (di solito è dentro Android Studio, cartella `jbr\bin`). Ti chiede una password: lunga, e salvata nel tuo gestore di password.
+2. Fai una **seconda copia** di `vetro-release.jks` (chiavetta o tuo cloud personale). La chiave e la password **non vanno mai** nel progetto, in chat, nelle issue o nei log.
+3. Dalla cartella del progetto, un comando alla volta (i tre senza `|` ti chiedono il valore):
+   `[Convert]::ToBase64String([IO.File]::ReadAllBytes("$HOME\vetro-keys\vetro-release.jks")) | gh secret set ANDROID_KEYSTORE_BASE64`
+   `gh secret set ANDROID_KEYSTORE_PASSWORD`
+   `gh secret set ANDROID_KEY_ALIAS` (scrivi `vetro`)
+   `gh secret set ANDROID_KEY_PASSWORD` (la stessa password di `ANDROID_KEYSTORE_PASSWORD`)
+4. Scrivi a Claude `fatto APK`.
+
+---
+
 ## 15. Come fermare tutto
 
 - **Fermare il lavoro adesso:** nella sessione premi il pulsante **Stop**.

@@ -457,6 +457,11 @@ impl Layout {
         self.paths.iter().filter(|p| source_key(p) == key).count() == 1
     }
 
+    /// Whether the virtual monitor has its own desktop area.
+    fn upright(&self, is_vdd: impl Fn(&DISPLAYCONFIG_PATH_INFO) -> bool) -> bool {
+        self.find(is_vdd).is_some_and(|i| self.extended(i))
+    }
+
     /// The layout with only the paths `wanted`, and only the modes they use. If the primary (the
     /// source at the origin) goes, the first remaining source takes its place.
     fn keep(&self, wanted: impl Fn(&DISPLAYCONFIG_PATH_INFO) -> bool) -> Self {
@@ -1027,8 +1032,7 @@ impl VirtualDisplay for Vdd {
             });
         }
         let before = Layout::active()?;
-        let ready = before.find(is_vdd).is_some_and(|i| before.extended(i))
-            && device.current() == Some(mode);
+        let ready = before.upright(is_vdd) && device.current() == Some(mode);
         let name = text(&device.0);
         let adapter = if ready {
             Ok(())
@@ -1067,6 +1071,10 @@ mod invariants;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Devices::Display::{
+        DISPLAYCONFIG_ROTATION_IDENTITY, DISPLAYCONFIG_ROTATION_ROTATE90,
+        DISPLAYCONFIG_ROTATION_ROTATE180, DISPLAYCONFIG_ROTATION_ROTATE270,
+    };
 
     pub(super) const VDD: u32 = 100;
     pub(super) const M60: Mode = Mode {
@@ -1447,6 +1455,58 @@ mod tests {
         before.places = found.places(vdd);
         assert_eq!(remove_on(&mut d, &before, vdd), Ok(()));
         assert_eq!(monitors(&d.now), [PANEL, moved]);
+    }
+
+    /// #192: the owner turned the virtual monitor in an earlier session, and has a portrait one.
+    #[test]
+    fn the_virtual_monitor_comes_up_unrotated_and_the_others_keep_their_rotation() {
+        let turned = |l: &Layout, id| {
+            let p = l.paths.iter().find(|p| p.targetInfo.id == id);
+            p.expect("on").targetInfo.rotation
+        };
+        let portrait = (2, 1, -1080, 0, 1080, 1920);
+        let mut found = layout(&[PANEL, portrait, (VDD, 0, 0, 0, 1920, 1080)]);
+        found.paths[1].targetInfo.rotation = DISPLAYCONFIG_ROTATION_ROTATE90;
+        // As Windows extends it: the portrait monitor moved, the virtual one turned.
+        let moved = (2, 1, 1920, 0, 1080, 1920);
+        let mut windows = layout(&[PANEL, moved, (VDD, 4, 3000, 0, 1848, 2960)]);
+        windows.paths[1].targetInfo.rotation = DISPLAYCONFIG_ROTATION_ROTATE90;
+        for r in [
+            DISPLAYCONFIG_ROTATION_ROTATE90,
+            DISPLAYCONFIG_ROTATION_ROTATE180,
+            DISPLAYCONFIG_ROTATION_ROTATE270,
+        ] {
+            windows.paths[2].targetInfo.rotation = r;
+            let was = windows.source(&windows.paths[2]);
+            let others = found.others_once(&windows, vdd);
+            let on = others.with(windows.paths[2], was, M60).unwrap();
+            assert_eq!(turned(&on, VDD), DISPLAYCONFIG_ROTATION_IDENTITY);
+            assert_eq!(monitors(&on)[2], (VDD, 4, 3000, 0, 2960, 1848));
+            assert_eq!(turned(&on, 2), DISPLAYCONFIG_ROTATION_ROTATE90);
+
+            for (what, off, _) in on.off_requests(vdd) {
+                assert_eq!(turned(&off, 2), DISPLAYCONFIG_ROTATION_ROTATE90, "{what}");
+            }
+            let mut d = fake(&on);
+            let mut before = Snapshot::new(Preset::PanelOnly, "");
+            before.places = found.places(vdd);
+            remove_on(&mut d, &before, vdd).unwrap();
+            assert_eq!(monitors(&d.now), [PANEL, portrait], "moved back");
+            assert_eq!(turned(&d.now, 2), DISPLAYCONFIG_ROTATION_ROTATE90);
+            let mut d = fake(&on);
+            assert_eq!(put_back_on(&mut d, &found, vdd), Ok(true));
+            assert_eq!(turned(&d.now, 2), DISPLAYCONFIG_ROTATION_ROTATE90);
+        }
+    }
+
+    /// #192: upside down, it already has the wanted size.
+    #[test]
+    fn a_virtual_monitor_that_is_turned_is_not_ready() {
+        let mut on = layout(&[PANEL, (VDD, 4, 1920, 0, 2960, 1848)]);
+        on.paths[1].targetInfo.rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
+        assert!(on.upright(vdd));
+        on.paths[1].targetInfo.rotation = DISPLAYCONFIG_ROTATION_ROTATE180;
+        assert!(!on.upright(vdd));
     }
 
     #[test]

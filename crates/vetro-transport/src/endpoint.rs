@@ -546,6 +546,11 @@ impl HostSession {
         self.conn.max_datagram_size()
     }
 
+    /// The host's own address the client dialled, also when the host listens on every address.
+    pub fn local_ip(&self) -> Option<std::net::IpAddr> {
+        self.conn.local_ip()
+    }
+
     /// Fragments `frame` (with `fec_percent` parity) to the current datagram size and queues
     /// every fragment. Returns the number of datagrams. When quinn's send queue is full the
     /// oldest unsent datagrams are dropped (fresh beats complete, section 10).

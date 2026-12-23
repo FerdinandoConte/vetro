@@ -319,6 +319,10 @@ between the edges.
   something else that changed there, such as the taskbar clock, each with its own repeat.
 - **The PC's screen must be on and unlocked:** Windows composes no desktop otherwise. No frame after
   the first move stops the run with exit 3.
+- **If the window itself did not move, the run is not usable** and stops with exit 3, without a
+  summary: when Windows refuses a step or leaves the window elsewhere, and when there were fewer
+  moves than refreshes in the moving time (a starved PC). It would otherwise read as a slow engine
+  or a still screen.
 
 ## Cross-device transport probe (`-TransportProbe <n>`, ADR-0006)
 

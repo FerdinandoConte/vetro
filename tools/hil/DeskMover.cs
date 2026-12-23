@@ -67,6 +67,12 @@ public static class MotionPath {
         return (cycle * (PhaseUs - 2 * EdgeUs) + Math.Min(Math.Max(into, cycle == 0 ? 0 : EdgeUs), PhaseUs - EdgeUs)) / 1e6;
     }
 
+    // At least one move per refresh of the moving time. With fewer, refreshes without a new picture
+    // are the window's fault, and the run would read as a slow engine or a still screen.
+    public static bool Enough(int moves, int hz, double seconds) {
+        return moves > 0 && moves >= hz * MovedSeconds((long)(seconds * 1e6));
+    }
+
     // Half the monitor's width and height, bouncing between its edges.
     public static Rectangle At(Rectangle monitor, double moved) {
         int w = monitor.Width / 2, h = monitor.Height / 2;
@@ -122,8 +128,9 @@ sealed class MovingWindow : Form {
 
     public void MoveTo(Point p) {
         moving = true;
-        SetWindowPos(Handle, IntPtr.Zero, p.X, p.Y, 0, 0, 0x215);  // no size, z-order, activation or owner change
+        bool done = SetWindowPos(Handle, IntPtr.Zero, p.X, p.Y, 0, 0, 0x215);  // no size, z-order, activation or owner change
         moving = false;
+        if (!done || DeskMover.Where(Handle).Location != p) throw new InvalidOperationException("the window did not move");
     }
 
     // The monitor under the window is still the virtual one, at the same place and size.
@@ -249,7 +256,7 @@ public class DeskMover {
         return false;
     }
 
-    // For -SelfTest: where a window is; empty when there is no such window.
+    // Where a window is; empty when there is no such window.
     public static Rectangle Where(IntPtr w) {
         int[] r = new int[4];
         return GetWindowRect(w, r) ? Rectangle.FromLTRB(r[0], r[1], r[2], r[3]) : Rectangle.Empty;

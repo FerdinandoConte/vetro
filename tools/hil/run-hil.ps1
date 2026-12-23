@@ -514,6 +514,9 @@ function Invoke-SelfTest {
         }
         Ok "the window stays inside $b, moves in every frame of a moving phase and never in a still one" (($outside + $stuck + $stillMoves + $lateMoves) -eq 0)
     }
+    Ok 'a window that never moved, or moved less than once per refresh, makes the run unusable' (
+        -not [Vetro.MotionPath]::Enough(0, 120, 0) -and -not [Vetro.MotionPath]::Enough(0, 120, 120) -and
+        -not [Vetro.MotionPath]::Enough(7000, 120, 120) -and [Vetro.MotionPath]::Enough(7200, 120, 120) -and [Vetro.MotionPath]::Enough(8900, 120, 120))
     # The window itself, only on a CI runner: a developer's own monitors must never show it.
     if ($env:GITHUB_ACTIONS) {
         $on = [Vetro.Display]::All()[0]
@@ -521,37 +524,45 @@ function Invoke-SelfTest {
         $line = { param($us) '{"type":"host_frame","session":3,"frame_id":1,"keyframe":false,"capture_us":' + $us + ',"encode_start_us":1}' + "`n" }
         # Stands for the engine; like it, without a console window (which would take the focus).
         function Start-Sleeper {
-            [System.Diagnostics.Process]::Start((New-Object System.Diagnostics.ProcessStartInfo 'powershell', '-NoProfile -Command Start-Sleep 60' -Property @{ UseShellExecute = $false; CreateNoWindow = $true }))
+            [System.Diagnostics.Process]::Start((New-Object System.Diagnostics.ProcessStartInfo 'powershell', '-NoProfile -Command Start-Sleep 600' -Property @{ UseShellExecute = $false; CreateNoWindow = $true }))
+        }
+        # Waits for what the next check needs, however slow the runner is, and returns the seconds it took. The
+        # limit only ends a test that hangs: the check after it then fails and prints the state.
+        function Wait-Until([scriptblock]$Done) {
+            $t = [System.Diagnostics.Stopwatch]::StartNew()
+            while (-not (& $Done) -and $t.Elapsed.TotalSeconds -lt 60) { Start-Sleep -Milliseconds 20 }
+            [math]::Round($t.Elapsed.TotalSeconds, 2)
         }
         $child = Start-Sleeper
         try {
             [IO.File]::WriteAllText($file, (& $line 100) + '{"type":"host_fr')
             $front = [Vetro.DeskMover]::Foreground()
-            $m = New-Object Vetro.DeskMover $on, $child.Handle, $file, 3
-            Start-Sleep -Milliseconds 1500
-            [IO.File]::AppendAllText($file, 'ame","session":3,"capture_us":150}' + "`n" + (& $line 200) + (& $line 300))
+            $m = New-Object Vetro.DeskMover $on, $child.Handle, $file, 300
+            $late = Wait-Until { $m.Moves -gt 0 -or -not $m.Running }
             $at = [Vetro.DeskMover]::Where($m.Window)
-            Start-Sleep -Milliseconds 300
+            $null = Wait-Until { [Vetro.DeskMover]::Where($m.Window) -ne $at }
             $then = [Vetro.DeskMover]::Where($m.Window)
-            Ok "the window moves inside its monitor ($at, then $then, in $($on.Bounds)) $($m.Problem)" ($on.Bounds.Contains($at) -and $on.Bounds.Contains($then) -and $at -ne $then -and $at.Width -eq [int][math]::Floor($on.Bounds.Width / 2))
+            Ok "the window moves inside its monitor ($at, then $then, in $($on.Bounds); first move after $late s, $($m.Moves) moves) $($m.Problem)" ($on.Bounds.Contains($at) -and $on.Bounds.Contains($then) -and $at -ne $then -and $at.Width -eq [int][math]::Floor($on.Bounds.Width / 2) -and $then.Size -eq $at.Size)
             $now = [Vetro.DeskMover]::Foreground()
             Ok "it does not take the focus (before: $front, now: $now; the window: $($m.Window) of process $PID)" ($now -eq $front)
-            Start-Sleep -Seconds 3
-            Ok "it closes after its time ($($m.Moves) moves in $($m.Seconds) s, $($m.CpuPercent) % of one processor) $($m.Problem)" (-not $m.Running -and -not $m.Problem -and $m.Seconds -eq 3 -and $m.Moves -gt 60 -and [Vetro.DeskMover]::Where($m.Window).IsEmpty)
-            Ok 'the phases start at the first frame after the first move' ($m.ReadStart() -and $m.Session -eq 3 -and $m.StartUs -eq 200)
-            $m = New-Object Vetro.DeskMover $on, $child.Handle, $file, 60
-            Start-Sleep -Seconds 1
             Ok 'no frame after the first move: no start' ($m.Running -and -not $m.ReadStart())
             $m.Stop()
-            Ok 'it closes when told' ([Vetro.DeskMover]::Where($m.Window).IsEmpty)
-            $m = New-Object Vetro.DeskMover $on, $child.Handle, $file, 60
-            Start-Sleep -Seconds 1
-            $child.Kill(); Start-Sleep -Seconds 1
-            Ok 'it closes when the engine exits' (-not $m.Running -and [Vetro.DeskMover]::Where($m.Window).IsEmpty)
+            Ok "it closes when told $($m.Problem)" (-not $m.Problem -and [Vetro.DeskMover]::Where($m.Window).IsEmpty)
+            $m = New-Object Vetro.DeskMover $on, $child.Handle, $file, 3
+            $null = Wait-Until { $m.Moves -gt 0 -or -not $m.Running }
+            [IO.File]::AppendAllText($file, 'ame","session":3,"capture_us":150}' + "`n" + (& $line 200) + (& $line 300))
+            $null = Wait-Until { -not $m.Running }
+            Ok "it closes after its time ($($m.Moves) moves in $($m.Seconds) s, $($m.CpuPercent) % of one processor) $($m.Problem)" (-not $m.Running -and -not $m.Problem -and $m.Seconds -eq 3 -and $m.Moves -gt 0 -and [Vetro.DeskMover]::Where($m.Window).IsEmpty)
+            Ok 'the phases start at the first frame after the first move' ($m.ReadStart() -and $m.Session -eq 3 -and $m.StartUs -eq 200)
+            $m = New-Object Vetro.DeskMover $on, $child.Handle, $file, 300
+            $null = Wait-Until { $m.Moves -gt 0 -or -not $m.Running }
+            $child.Kill()
+            $null = Wait-Until { -not $m.Running }
+            Ok "it closes when the engine exits $($m.Problem)" (-not $m.Running -and -not $m.Problem -and $m.Moves -gt 0 -and [Vetro.DeskMover]::Where($m.Window).IsEmpty)
             $child = Start-Sleeper
             $wrong = Monitor 'Root\MttVDD' $on.Bounds.X $on.Bounds.Y $on.Bounds.Width $on.Bounds.Height
-            $m = New-Object Vetro.DeskMover $wrong, $child.Handle, $file, 60
-            Start-Sleep -Seconds 1
+            $m = New-Object Vetro.DeskMover $wrong, $child.Handle, $file, 300
+            $null = Wait-Until { -not $m.Running }
             Ok "it stops when the monitor under it is another one ($($m.Problem))" (-not $m.Running -and $m.Problem -and $m.Moves -eq 0)
         } finally {
             if (-not $child.HasExited) { $child.Kill() }
@@ -805,6 +816,9 @@ if ($ended) { Stop-Run 3 'La sessione si e'' chiusa durante la misura: guarda en
 }
 if ($mover) {
     if ($mover.Problem) { Stop-Run 3 "La finestra che si muove da sola si e' fermata ($($mover.Problem)): rilancia; se si ripete, scrivi a Claude." }
+    if (-not [Vetro.MotionPath]::Enough($mover.Moves, $on.Hz, $mover.Seconds)) {
+        Stop-Run 3 "La finestra che si muove da sola e' rimasta ferma troppo a lungo ($($mover.Moves) spostamenti in $([int]$mover.Seconds) secondi): la prova non vale. Chiudi i programmi pesanti e rilancia; se si ripete, scrivi a Claude."
+    }
     if (-not $mover.ReadStart()) { Stop-Run 3 'La finestra si e'' mossa, ma il motore non ha mandato immagini: lo schermo del PC era spento o bloccato? Sbloccalo e rilancia.' }
     $motion = [ordered]@{
         session = $mover.Session; start_us = $mover.StartUs; seconds = $mover.Seconds

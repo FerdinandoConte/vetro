@@ -270,6 +270,9 @@ function Get-TabletIp([string[]]$Lines, [string]$Link) {
     if ($ips.Count -eq 1) { $ips[0] }
 }
 
+# adb names the device in its errors ("device '<serial>' not found").
+filter Hide-Serial([string]$Id) { "$_".Replace($Id, '<tablet>') }
+
 function Limit([string]$Text) { if ($Text.Length -gt 120) { $Text.Substring(0, 120) } else { $Text } }
 
 # Dirty means a changed tracked file; untracked files (notes, review checkouts) build nothing here (#115).
@@ -394,6 +397,7 @@ function Invoke-SelfTest {
         '31: rndis0    inet 192.168.42.129/24 brd 192.168.42.255 scope global rndis0\       valid_lft forever')
     Ok 'the probe goes to the tablet''s address on the link under test' ((Get-TabletIp $addr 'wifi') -eq '192.168.1.30' -and (Get-TabletIp $addr 'usb') -eq '192.168.42.129')
     Ok 'no address, or two on the same kind of link: no probe' (-not (Get-TabletIp $addr[0, 1] 'usb') -and -not (Get-TabletIp ($addr + '26: wlan1    inet 192.168.1.31/24 scope global wlan1') 'wifi'))
+    Ok 'an adb error goes to a file without the serial' (("adb.exe: device 'R52T0000ABC' not found" | Hide-Serial 'R52T0000ABC') -eq "adb.exe: device '<tablet>' not found")
     Ok 'a long setup value is cut to 120 characters' ((Limit ('x' * 200)).Length -eq 120 -and (Limit 'abc') -eq 'abc')
 
     # #115 (PR #116): an untracked file is no "-dirty" commit; a changed tracked file is. A scratch repository.
@@ -637,11 +641,11 @@ $g.Text | Out-File -Encoding utf8 $guardStart
 if ($attempt -eq 1) {
     Say 'Banco QUIC contro UDP sul PC e sul tablet (circa un minuto e mezzo).'
     Invoke-Quiet { & $HostBench $BenchFrames $BenchBytes 0 } | Out-File -Encoding utf8 (Join-Path $runDir 'bench-pc.txt')
-    Invoke-Quiet { Invoke-Adb shell $DeviceBench $BenchFrames $BenchBytes 0 } | Out-File -Encoding utf8 (Join-Path $runDir 'bench-tablet.txt')
+    Invoke-Quiet { Invoke-Adb shell $DeviceBench $BenchFrames $BenchBytes 0 } | Hide-Serial $serial | Out-File -Encoding utf8 (Join-Path $runDir 'bench-tablet.txt')
     if ($TransportProbe) {
         Say "Confronto QUIC e UDP dal PC al tablet (circa $TransportProbe secondi)."
         Invoke-Quiet { Invoke-Adb shell input keyevent KEYCODE_WAKEUP } | Out-Null
-        Invoke-Quiet { & $HostBench probe $tabletIp $TransportProbe $BenchBytes $adb -s $serial shell $DeviceBench } | Out-File -Encoding utf8 (Join-Path $runDir 'bench-probe.txt')
+        Invoke-Quiet { & $HostBench probe $tabletIp $TransportProbe $BenchBytes $adb -s $serial shell $DeviceBench } | Hide-Serial $serial | Out-File -Encoding utf8 (Join-Path $runDir 'bench-probe.txt')
         if ($LASTEXITCODE -ne 0) { Say 'Il confronto dal PC al tablet non e'' riuscito: il motivo e'' in bench-probe.txt. Vado avanti con la prova.' }
     }
 }

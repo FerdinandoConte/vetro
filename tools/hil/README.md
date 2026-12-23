@@ -279,13 +279,23 @@ same fragments and datagram size) and the tablet notes when each is complete.
   median with at least 95 % confidence (sign test: no assumption on the distribution, pairs taken as
   independent).
 - **Verdict**, from the interval of the p99 difference: **PASS** when all of it is at most 1 ms,
-  **OVER LIMIT** when all of it is above, else **NOT DECIDED** (repeat with a longer probe). Also
-  NOT DECIDED when the two transports' losses are more than 1 point apart, since the percentiles
-  cover complete frames only. Like every figure of a run, it counts only when the run is not NOISY.
+  **OVER LIMIT** when all of it is above, else **NOT DECIDED** (repeat with a longer probe). Like
+  every figure of a run, it counts only when the run is not NOISY.
+- **Stalls of QUIC alone** can sit in pairs that the median ignores. So the pairs in which QUIC is
+  more than 1 ms worse are counted against those in which raw UDP is; when chance would give QUIC
+  that many with a probability of at most 5 % (one-sided exact sign test: 5 to 0, 7 to 1), PASS
+  becomes NOT DECIDED. Up to 4 to 0 it stays PASS, because one Wi-Fi episode can do that: read the
+  two counts, which the summary always gives.
+- **Lost frames** count in their pair as frames that never arrive, slower than any other. A block
+  that loses more than 1 % of its frames therefore has an infinite p99 (`inf`), and its pair is one
+  bad pair like any other: one Wi-Fi episode neither decides nor blocks the verdict, whatever it
+  loses, while loss in many pairs does count. When both blocks of a pair lose that much, the pair
+  is taken as the worst case at both ends of the interval. The per-transport lines and "all frames
+  together" cover complete frames only, with the loss beside them.
+- **INCOMPLETE**, whatever the numbers: the probe failed, a frame could not be sent (QUIC died), a
+  planned pair has a block without a single frame, or there are fewer than six pairs.
 - **Wi-Fi episodes** (#154, about every 65 s) fall in a few pairs, which cannot move the median, but
-  they can decide "all frames together". The summary also says how many pairs are over the limit: a
-  stall that QUIC alone causes in a few pairs shows there and in the all-frames line, not in the
-  verdict. Read all three.
+  they can decide "all frames together".
 - **Clocks:** between blocks the PC does five NTP-style exchanges with the tablet, and the same fit
   as for the stages (`fit_clock`) puts both times on one clock and removes the drift. An error that
   stays is the same for both transports and cancels in the difference; the absolute times are off by
@@ -302,10 +312,10 @@ same fragments and datagram size) and the tablet notes when each is complete.
   test bytes only, accepts one PC by its certificate (QUIC) or by a ping that holds the certificate's
   fingerprint (UDP), and ends with the probe, or by itself when nobody comes.
 - **Not like the product:** no app is open, so nothing holds the low-latency Wi-Fi lock: absolute
-  times can be higher than the `transport` stage. Keep the tablet's screen on. A run that fails or is
-  too short (under six pairs) says INCOMPLETE, and the rest of the run goes on.
+  times can be higher than the `transport` stage. Keep the tablet's screen on. The rest of the run
+  goes on after a probe that failed.
 
-The raw lines are in `bench-probe.txt` in the run folder. The tablet's address, read with
+The raw lines are in `bench-probe.txt` in the run folder, without the tablet's serial number. The tablet's address, read with
 `adb shell ip`, goes only to the probe.
 
 ## Limits

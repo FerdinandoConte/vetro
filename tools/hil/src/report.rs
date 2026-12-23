@@ -464,20 +464,21 @@ fn cross_device(m: &mut String, p: &Probe) {
     });
     let _ = writeln!(
         m,
-        "| QUIC − UDP, median block pair [95 % interval] | {} | | |\n\n- {} of {} block pairs compared; the p99 difference is over {QUIC_BUDGET_MS:.0} ms in {}\n- **{}** (median pair at p99, limit {QUIC_BUDGET_MS:.0} ms)",
+        "| QUIC − UDP, median block pair [95 % interval] | {} | | |\n\n- {} of {} block pairs compared; the p99 difference is over {QUIC_BUDGET_MS:.0} ms against QUIC in {} and against raw UDP in {}\n- **{}** (median pair at p99, limit {QUIC_BUDGET_MS:.0} ms)",
         pairs.join(" | "),
         p.compared,
         p.pairs,
         p.pairs_over,
+        p.pairs_under,
         match p.check {
             probe::Check::Pass => "PASS: QUIC stays",
             probe::Check::Over => "OVER LIMIT: QUIC costs more than ADR-0006 allows on this link",
             probe::Check::Unclear =>
                 "NOT DECIDED: the limit is inside the interval; repeat with a longer probe",
-            probe::Check::Loss =>
-                "NOT DECIDED: the two transports lost different shares of their frames (over 1 point apart), so their p99 do not compare",
+            probe::Check::Stalls =>
+                "NOT DECIDED: the median pair is within the limit, but the pairs over it are against QUIC more often than chance explains (sign test, 5 %): QUIC may stall on its own",
             probe::Check::Incomplete =>
-                "INCOMPLETE: the probe failed or was too short (six pairs at least)",
+                "INCOMPLETE: the probe failed, could not send everything, had a pair without frames, or was too short (six pairs at least)",
         }
     );
 }
@@ -961,6 +962,7 @@ mod tests {
                 compared: 26,
                 difference,
                 pairs_over: 4,
+                pairs_under: 2,
                 check,
             });
             render(&run(&st), &[], &a, None, &g, &q)
@@ -970,6 +972,7 @@ mod tests {
             md.contains("| QUIC | 5.00 | 7.00 | 12.50 | 6240 | 0.08 % |")
                 && md.contains("all frames together | 0.00 | 0.00 | 1.50 |")
                 && md.contains("| 0.25 [0.00, 0.50] | 0.25 [0.00, 0.50] | 0.50 [0.25, 0.75] |")
+                && md.contains("is over 1 ms against QUIC in 4 and against raw UDP in 2\n")
                 && md.contains("- **PASS: QUIC stays**")
                 && md.contains(
                     "- **For information: the cross-device probe below decides** (sum 1.42 ms"
@@ -977,6 +980,9 @@ mod tests {
             "{md}"
         );
         assert!(with(probe::Check::Over, [d(2.0); 3]).contains("- **OVER LIMIT: QUIC costs"));
+        assert!(
+            with(probe::Check::Stalls, [d(0.5); 3]).contains("- **NOT DECIDED: the median pair")
+        );
         // Without a verdict the loopback check keeps its own.
         let md = with(probe::Check::Incomplete, [None; 3]);
         assert!(

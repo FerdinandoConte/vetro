@@ -7,9 +7,9 @@ use crate::analyze::{Pct, QUIC_BUDGET_MS, fit_clock, percentiles};
 use crate::parse::{self, MAX_LINE_BYTES};
 use serde::Deserialize;
 
-/// Above this the percentiles of the two transports no longer cover comparable frames: a p99 is
-/// decided by 1 % of them.
-pub const MAX_LOSS_DIFFERENCE: f64 = 0.01;
+/// PASS is withheld when chance alone would give QUIC this large a share of the bad pairs with at
+/// most this probability (one-sided exact sign test).
+pub const STALL_LEVEL: f64 = 0.05;
 /// Bounds on what a file may claim.
 const MAX_PAIRS: usize = 1000;
 const MAX_BLOCK: usize = 100_000;
@@ -18,6 +18,8 @@ const MAX_BLOCK: usize = 100_000;
 struct Header {
     frames_per_block: usize,
     pairs: usize,
+    /// Frames or datagrams the PC could not send, for example after the connection died.
+    send_errors: u64,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -51,9 +53,10 @@ pub enum Check {
     Over,
     /// The limit lies inside the interval.
     Unclear,
-    /// The two transports lost too different a share of their frames.
-    Loss,
-    /// No usable output, or too few pairs for an interval.
+    /// The interval is within the limit, but the pairs over it are QUIC's more often than chance
+    /// explains ([`STALL_LEVEL`]).
+    Stalls,
+    /// No usable output, too few pairs for an interval, a pair without frames, or a send error.
     Incomplete,
 }
 
@@ -62,7 +65,7 @@ pub enum Check {
 pub struct Side {
     pub sent: usize,
     pub received: usize,
-    /// ms from "frame handed to the transport" to "frame complete on the tablet".
+    /// ms from "frame handed to the transport" to "frame complete on the tablet"; complete frames.
     pub time: Option<Pct>,
 }
 
@@ -72,7 +75,8 @@ impl Side {
     }
 }
 
-/// QUIC − UDP over the block pairs, ms: the median pair and its interval (at least 95 %).
+/// QUIC − UDP over the block pairs, ms: the median pair and its interval (at least 95 %). Infinite
+/// where one transport lost the frames that decide the percentile.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Difference {
     pub median: f64,
@@ -90,8 +94,9 @@ pub struct Probe {
     pub compared: usize,
     /// p50, p95 and p99.
     pub difference: [Option<Difference>; 3],
-    /// Pairs whose p99 difference is over the limit.
+    /// Pairs in which QUIC's p99 is more than the limit above UDP's, and the other way round.
     pub pairs_over: usize,
+    pub pairs_under: usize,
     pub check: Check,
 }
 
@@ -108,20 +113,43 @@ fn interval_rank(n: usize) -> Option<usize> {
     (k > 0).then_some(k)
 }
 
-fn difference(mut v: Vec<f64>) -> Option<Difference> {
-    let n = v.len();
+/// The probability of at least `k` heads in `n` coin tosses. k ≤ n ≤ [`MAX_PAIRS`].
+fn at_least(k: usize, n: usize) -> f64 {
+    let mut p = 0.5f64.powi(n as i32); // of exactly i tails, from i = 0
+    let mut sum = 0.0;
+    for i in 0..=n - k {
+        sum += p;
+        p *= (n - i) as f64 / (i + 1) as f64;
+    }
+    sum
+}
+
+/// `None` in `d` is a pair that cannot be compared (both transports lost the frames in question). It
+/// counts as the worst case at both ends of the interval, so a few change little and many give no
+/// verdict.
+fn difference(d: &[Option<f64>]) -> Option<Difference> {
+    let n = d.len();
     let k = interval_rank(n)?;
-    v.sort_by(f64::total_cmp);
+    let sorted = |unknown: Option<f64>| {
+        let mut v: Vec<f64> = d.iter().filter_map(|x| x.or(unknown)).collect();
+        v.sort_by(f64::total_cmp);
+        v
+    };
+    let known = sorted(None);
     Some(Difference {
-        median: v[(n - 1) / 2].midpoint(v[n / 2]),
-        low: v[k - 1],
-        high: v[n - k],
+        median: match known.len() {
+            0 => f64::NAN,
+            m => known[(m - 1) / 2].midpoint(known[m / 2]),
+        },
+        low: sorted(Some(f64::NEG_INFINITY))[k - 1],
+        high: sorted(Some(f64::INFINITY))[n - k],
     })
 }
 
 /// `pairs[i]` holds the frame times (ms) of pair i, QUIC then UDP. Within a pair the two blocks are
 /// neighbours, so a slow change of the link or a wrong clock offset is in both and cancels; a
-/// Wi-Fi episode spoils the few pairs it falls in, which the median ignores.
+/// Wi-Fi episode spoils the few pairs it falls in, which the median ignores. A lost frame counts as
+/// one that never arrives (slower than any other), so loss follows the same rule as time.
 fn compare(pairs: &[[Vec<f64>; 2]], frames_per_block: usize) -> Probe {
     let side = |m: usize| {
         let mut all: Vec<f64> = pairs.iter().flat_map(|p| p[m].iter().copied()).collect();
@@ -131,36 +159,59 @@ fn compare(pairs: &[[Vec<f64>; 2]], frames_per_block: usize) -> Probe {
             time: percentiles(&mut all),
         }
     };
-    let (quic, udp) = (side(0), side(1));
-    let at = |v: &[f64]| percentiles(&mut v.to_vec()).map(|p| [p.p50, p.p95, p.p99]);
-    let deltas: Vec<[f64; 3]> = pairs
+    // Nearest rank over the frames sent; `None`: that frame was lost.
+    let at = |v: &[f64]| {
+        let mut v = v.to_vec();
+        v.sort_by(f64::total_cmp);
+        [50, 95, 99].map(|p| {
+            v.get((frames_per_block * p).div_ceil(100).max(1) - 1)
+                .copied()
+        })
+    };
+    let deltas: Vec<[Option<f64>; 3]> = pairs
         .iter()
-        .filter_map(|[q, u]| {
-            let (q, u) = (at(q)?, at(u)?);
-            Some([0, 1, 2].map(|i| q[i] - u[i]))
+        .map(|[q, u]| {
+            let (q, u) = (at(q), at(u));
+            [0, 1, 2].map(|i| match (q[i], u[i]) {
+                (Some(q), Some(u)) => Some(q - u),
+                (None, Some(_)) => Some(f64::INFINITY),
+                (Some(_), None) => Some(f64::NEG_INFINITY),
+                (None, None) => None,
+            })
         })
         .collect();
-    let difference = [0, 1, 2].map(|i| difference(deltas.iter().map(|d| d[i]).collect()));
+    let difference =
+        [0, 1, 2].map(|i| difference(&deltas.iter().map(|d| d[i]).collect::<Vec<_>>()));
+    let count = |bad: fn(f64) -> bool| deltas.iter().filter(|d| d[2].is_some_and(bad)).count();
+    let pairs_over = count(|d| d > QUIC_BUDGET_MS);
+    let pairs_under = count(|d| d < -QUIC_BUDGET_MS);
+    let compared = pairs
+        .iter()
+        .filter(|p| p.iter().all(|b| !b.is_empty()))
+        .count();
     let check = match difference[2] {
         None => Check::Incomplete,
-        Some(_) if (quic.loss() - udp.loss()).abs() > MAX_LOSS_DIFFERENCE => Check::Loss,
-        Some(d) if d.high <= QUIC_BUDGET_MS => Check::Pass,
+        // Two seconds without one frame: the connection or the link is gone, not slow.
+        Some(_) if compared < pairs.len() => Check::Incomplete,
         Some(d) if d.low > QUIC_BUDGET_MS => Check::Over,
-        Some(_) => Check::Unclear,
+        Some(d) if d.high > QUIC_BUDGET_MS => Check::Unclear,
+        Some(_) if at_least(pairs_over, pairs_over + pairs_under) <= STALL_LEVEL => Check::Stalls,
+        Some(_) => Check::Pass,
     };
     Probe {
-        quic,
-        udp,
+        quic: side(0),
+        udp: side(1),
         pairs: pairs.len(),
-        compared: deltas.len(),
+        compared,
         difference,
-        pairs_over: deltas.iter().filter(|d| d[2] > QUIC_BUDGET_MS).count(),
+        pairs_over,
+        pairs_under,
         check,
     }
 }
 
 /// The probe's output; lines that are not its own are ignored. Without the last line (the probe
-/// failed) or a clock sample the result is empty and `Incomplete`.
+/// failed) or a clock sample the result is empty and `Incomplete`; with a send error it is `Incomplete`.
 pub fn read(text: &str) -> Probe {
     let mut header = None;
     let mut frames = Vec::new();
@@ -188,7 +239,11 @@ pub fn read(text: &str) -> Probe {
         }
     }
     // The first pair is the warm-up: QUIC is still finding the datagram size.
-    compare(&pairs[1..], h.frames_per_block)
+    let mut probe = compare(&pairs[1..], h.frames_per_block);
+    if h.send_errors > 0 {
+        probe.check = Check::Incomplete;
+    }
+    probe
 }
 
 #[cfg(test)]
@@ -281,8 +336,8 @@ mod tests {
             d.extend(vec![-30.0; udp]);
             compare(&pairs(&d), 100).check
         };
-        assert_ne!(with(7, 0), Check::Pass);
-        assert_ne!(with(5, 0), Check::Pass, "1 chance in 32");
+        assert_eq!(with(7, 0), Check::Stalls);
+        assert_eq!(with(5, 0), Check::Stalls, "1 chance in 32");
         // Stalls that hit both alike are the link's, and four pairs can be chance (1 in 16).
         assert_eq!(with(7, 7), Check::Pass);
         assert_eq!(with(4, 0), Check::Pass);
@@ -330,12 +385,29 @@ mod tests {
     }
 
     #[test]
-    fn too_few_pairs_or_uneven_loss_give_no_verdict() {
+    fn frequent_loss_counts_and_loss_on_both_sides_decides_nothing() {
+        // 5 % lost in every block of the given transports.
+        let lossy = |sides: &[usize]| {
+            let mut v = pairs(&[0.0; 26]);
+            for p in &mut v {
+                sides.iter().for_each(|m| p[*m].truncate(95));
+            }
+            compare(&v, 100)
+        };
+        assert_eq!(lossy(&[0]).check, Check::Over);
+        assert_eq!(lossy(&[1]).check, Check::Pass);
+        let both = lossy(&[0, 1]);
+        assert_eq!((both.check, both.pairs_over), (Check::Unclear, 0));
+        assert_eq!(both.difference[1].unwrap().high, 0.0, "p95 still compares");
+    }
+
+    #[test]
+    fn too_few_pairs_or_an_empty_block_give_no_verdict() {
         assert_eq!(compare(&pairs(&[0.0; 5]), 100).check, Check::Incomplete);
         let mut v = pairs(&[0.0; 7]);
         v[0][1].clear();
         let p = compare(&v, 100);
-        assert_eq!((p.pairs, p.compared, p.check), (7, 6, Check::Loss));
+        assert_eq!((p.pairs, p.compared, p.check), (7, 6, Check::Incomplete));
         assert_eq!((p.udp.sent, p.udp.received), (700, 600));
         assert_eq!(compare(&[], 0).check, Check::Incomplete);
     }
@@ -407,7 +479,7 @@ mod tests {
             read(&format!(
                 "{{\"type\":\"clock_sample\",\"session\":0,\"client_us\":{t},\"offset_us\":{},\"rtt_us\":{t}}}\n\
                  {{\"bench\":\"probe-frame\",\"mode\":\"udp\",\"id\":{id},\"sent_us\":{t},\"recv_us\":0}}\n\
-                 {{\"bench\":\"probe-run\",\"frames_per_block\":{n},\"pairs\":{pairs}}}\n{text}",
+                 {{\"bench\":\"probe-run\",\"frames_per_block\":{n},\"pairs\":{pairs},\"send_errors\":0}}\n{text}",
                 i64::MIN
             ));
         }

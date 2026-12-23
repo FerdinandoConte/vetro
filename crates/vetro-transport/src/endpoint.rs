@@ -230,11 +230,20 @@ impl Host {
         identity: &Identity,
         paired: impl IntoIterator<Item = Fingerprint>,
     ) -> Result<Self, Error> {
+        Self::bind_with(addr, identity, paired, transport_config(true))
+    }
+
+    fn bind_with(
+        addr: SocketAddr,
+        identity: &Identity,
+        paired: impl IntoIterator<Item = Fingerprint>,
+        transport: Arc<TransportConfig>,
+    ) -> Result<Self, Error> {
         let trust = Arc::new(Trust::new(paired));
         let crypto = QuicServerConfig::try_from(host_tls(identity, trust.clone())?)
             .map_err(|_| Error::Identity("no QUIC cipher suite"))?;
         let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(crypto));
-        cfg.transport_config(transport_config(true));
+        cfg.transport_config(transport);
         Ok(Self {
             endpoint: endpoint(addr, Some(cfg))?,
             trust,
@@ -762,6 +771,57 @@ impl ClientLink {
 
     pub fn close(&self, code: u32) {
         close(&self.conn, code);
+    }
+}
+
+/// Video from the connecting side to the accepting one, for the cross-device probe of ADR-0006
+/// (`examples/loopback_bench.rs`): there the PC has to dial, because its firewall lets only the
+/// engine accept. Sending and receiving stay the product's own code.
+#[cfg(feature = "test-util")]
+mod swapped {
+    use super::*;
+
+    /// quinn's default, which the product's client keeps.
+    const CLIENT_DATAGRAM_RECEIVE_BYTES: usize = 1_250_000;
+
+    impl Host {
+        /// [`Host::bind`] with the client's datagram receive buffer, so video fits in it.
+        pub fn bind_video_receiver(
+            addr: SocketAddr,
+            identity: &Identity,
+            paired: impl IntoIterator<Item = Fingerprint>,
+        ) -> Result<Self, Error> {
+            let mut transport = transport_config(true);
+            Arc::get_mut(&mut transport)
+                .expect("not shared yet")
+                .datagram_receive_buffer_size(Some(CLIENT_DATAGRAM_RECEIVE_BYTES));
+            Self::bind_with(addr, identity, paired, transport)
+        }
+    }
+
+    impl HostSession {
+        /// Reads the connecting side's datagrams as the tablet does.
+        pub fn video_receiver(&self) -> ClientLink {
+            ClientLink {
+                conn: self.conn.clone(),
+            }
+        }
+    }
+
+    impl ClientSession {
+        /// Sends frames as the engine does.
+        pub fn into_video_sender(self) -> Result<HostSession, Error> {
+            Ok(HostSession {
+                peer: peer_fingerprint(&self.link.conn)?,
+                version: self.version,
+                newly_paired: false,
+                control_tx: self.control_tx,
+                control_rx: self.control_rx,
+                telemetry_tx: self.telemetry_tx,
+                conn: self.link.conn,
+                bufs: Mutex::default(),
+            })
+        }
     }
 }
 

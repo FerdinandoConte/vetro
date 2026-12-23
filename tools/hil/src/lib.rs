@@ -3,4 +3,5 @@
 
 pub mod analyze;
 pub mod parse;
+pub mod probe;
 pub mod report;

@@ -55,6 +55,7 @@ The new tests live in `invariants` modules: `crates/vetro-*/src/invariants.rs`, 
 | C-5 | Queued client time never goes back. | `input.rs:70` | inside `c4_…` | tested (128) |
 | C-6 | An app record out of the protocol's range is refused; an accepted one is a valid event. | `input.rs:158` | existing `any_record_is_refused_or_valid` | tested |
 | C-7 | A link report always has loss ≤ 1000 ‰ and validates. | `feedback.rs` | existing `any_input_gives_a_valid_report` | tested |
+| C-8 | Whatever frames are lost or refused by the decoder, and however wrong the RTT estimate is, once the losses stop the decoder gets a keyframe newer than all of them; two keyframe requests are never closer than max(RTT estimate, one frame interval). It was false: a loss inside the window was forgotten (#174). | `session.rs` `Keys` | `c8_every_loss_ends_in_a_keyframe`; end to end `tests/session.rs::a_lost_answer_is_asked_for_again_when_the_rtt_estimate_is_too_high` | tested (512; 120 000 in the PR), fixed |
 
 Precondition of C-4, kept by the hardware and Android: one tool per pointer id, a finger never hovers, and there is one pen (the host's tracker has a single pen slot; a second pen's events are refused there, which the model does not cover). A pointer held across a reconnect is still known to the client but not to the new host; the host refuses its moves and up (counted, harmless).
 
@@ -109,7 +110,7 @@ Note on IPC-1: the RID is parsed with `u32::parse`, which also takes `+8192` or 
 
 ## Counts
 
-53 invariants: 19 proved (7 of them by Kani, 12 by an exhaustive check on their domain), 31 tested by property or example tests, 3 counterexamples, all fixed (#80 in PR #82; #136 and #137 in the PR that added this file), 0 not checked.
+54 invariants: 19 proved (7 of them by Kani, 12 by an exhaustive check on their domain), 31 tested by property or example tests, 4 counterexamples, all fixed (#80 in PR #82; #136 and #137 in the PR that added this file; #174 in PR #177), 0 not checked.
 
 ## Kani
 

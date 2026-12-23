@@ -348,9 +348,9 @@ SignPath Foundation firma gratis l'installer dei progetti open source, così Win
 Spunta le due caselle obbligatorie (hai letto il Code of Conduct; SignPath può conservare i tuoi dati). Quella sulle altre comunicazioni puoi lasciarla vuota. Poi **Submit**.
 
 **Cosa aspettarsi:** una mail dopo qualche giorno. Possono chiedere altre informazioni (riporta la domanda a Claude, senza dati personali), accettare o rifiutare senza possibilità di ricorso. Se accettano:
-1. Nel sito di SignPath attiva la verifica in due passaggi, poi crea il progetto `vetro`, la politica di firma `test-signing` e la configurazione dell'artefatto (fallo insieme a Claude).
+1. Nel sito di SignPath attiva la verifica in due passaggi, poi crea il progetto `vetro`, le due politiche di firma e la configurazione dell'artefatto (fallo insieme a Claude). Le politiche sono: `test-signing`, con un certificato **di prova** di cui Windows non si fida (serve solo a controllare che la firma automatica funzioni: l'avviso di Windows **resta**); `release-signing`, con il certificato vero di SignPath Foundation, per le versioni che pubblichi (ogni firma la approvi tu).
 2. Installa l'app GitHub **SignPath** sul repository.
-3. Su GitHub: **Settings**, **Secrets and variables**, **Actions**: il segreto `SIGNPATH_API_TOKEN` e le variabili `SIGNPATH_ORGANIZATION_ID`, `SIGNPATH_PROJECT_SLUG` (`vetro`), `SIGNPATH_SIGNING_POLICY_SLUG` (`test-signing`). Il token non va incollato in chat né in file.
+3. Su GitHub: **Settings**, **Secrets and variables**, **Actions**: il segreto `SIGNPATH_API_TOKEN` e le variabili `SIGNPATH_ORGANIZATION_ID`, `SIGNPATH_PROJECT_SLUG` (`vetro`), `SIGNPATH_SIGNING_POLICY_SLUG` (`test-signing` per la prima prova; quando funziona, cambiala in `release-signing` **prima di pubblicare una versione**). Il token non va incollato in chat né in file.
 4. Scrivi a Claude `fatto SignPath`.
 
 **La chiave dell'APK (Android).** Non dipende da SignPath: puoi farla subito. L'app va firmata sempre con la stessa chiave: se la perdi, chi ha già l'app deve disinstallarla per aggiornarla.

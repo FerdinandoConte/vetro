@@ -94,16 +94,24 @@ Also measured live on the real desktop (2026-12-20, [#23](https://github.com/Fer
 - **Accounts:** everyone with write access must use multi-factor authentication on GitHub, and on SignPath once there is an account.
 
 ### Privacy
-Vetro has no user accounts, no telemetry, no update check and no server of its own: its code sends nothing to the project or to any third party. What goes over the network:
+Vetro has no user accounts, no usage reporting, no update check and no server of its own: its code sends nothing to the project or to any third party. What goes over the network:
 - **Discovery:** while the engine runs, it announces itself on the local network (mDNS) with the PC's name, its IP addresses, the port, the protocol version and the fingerprint of its certificate. The tablet app listens for these announcements.
-- **While a tablet is connected:** the picture of the virtual monitor and the pointer go to your paired tablet, and your touch and pen input comes back, encrypted, with both sides checking each other's certificate (QUIC with TLS).
+- **Between your PC and your paired tablet**, encrypted, with both sides checking each other's certificate (QUIC with TLS):
+  - PC to tablet: the picture of the virtual monitor, the pointer's shape and position, the stream settings, whether Windows is showing a protected screen, and per-frame timing figures;
+  - tablet to PC: its screen size, refresh rate and pixel density, the video formats it can decode, the one-time pairing code (first connection only), your touch and pen input, requests to resend a lost picture, clock-sync figures, and timing and link statistics (when each frame was received, decoded and shown; delay, loss and bandwidth).
 
-What stays on your devices: on the PC, `%LOCALAPPDATA%\Vetro` holds its private key and the list of paired tablets; on the tablet, the app's private storage holds its key and the paired PCs. The camera is used only to read the pairing QR code, on the tablet. Timing logs are written only if you start the engine with `--telemetry-out`.
+What is written to disk:
+- on the PC, in `%LOCALAPPDATA%\Vetro`: the PC's private key and certificate (`identity.bin`), the fingerprints of the paired tablets (`paired.json`), and, while the virtual monitor is on, a note of how your screens were arranged (`virtual-monitor-on`), so that it can be restored;
+- on the PC, in `%LOCALAPPDATA%\dev.vetro.tray`: the browser data that WebView2 keeps for the tray window;
+- on the tablet, in the app's private storage: its key and, for each paired PC, its certificate fingerprint, address and port;
+- a timing log, only if you start the engine yourself with `--telemetry-out`.
+
+The camera is used only to read the pairing QR code, on the tablet; no picture is saved.
 
 Third-party components: the tray window is drawn by Microsoft Edge WebView2, which follows [Microsoft's privacy statement](https://privacy.microsoft.com/privacystatement), and the video is encoded by your GPU vendor's driver.
 
 ### What installing changes, and how to remove it
-The installer installs for your user only, **adds Vetro to Windows startup** (turn it off in Settings, Apps, Startup) and downloads WebView2 from Microsoft if the PC does not have it. It does not install the virtual monitor driver: that is a separate step that needs administrator rights. While a tablet is connected, Vetro adds a second monitor and puts your screen layout back afterwards. To remove Vetro: Settings, Apps, Installed apps, **Vetro**, Uninstall; to remove the driver, run `tools\vdd-admin.ps1 -RemoveDriver` as administrator.
+The installer installs for your user only, **adds Vetro to Windows startup** (turn it off in Settings, Apps, Startup) and downloads WebView2 from Microsoft if the PC does not have it. It does not install the virtual monitor driver: that is a separate step that needs administrator rights. While a tablet is connected, Vetro adds a second monitor and puts your screen layout back afterwards. To remove Vetro: Settings, Apps, Installed apps, **Vetro**, Uninstall. The PC's key and the pairings **stay** unless you tick the box that deletes the application data. To remove the driver, run `tools\vdd-admin.ps1 -RemoveDriver` as administrator; that script is in this repository, not in the installer.
 
 ## License
 Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. "Vetro" and "Vetro Display" names and logo are not licensed for forks. Copyright Vetro contributors.

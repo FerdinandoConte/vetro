@@ -311,18 +311,19 @@ class MainActivity : ComponentActivity() {
                 ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED,
             )
         }
+        var noCamera by remember { mutableStateOf(false) }
         val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted = it }
         // One system dialog at a time: the camera waits for the local-network question.
         LaunchedEffect(netAsking) { if (!granted && !netAsking) ask.launch(Manifest.permission.CAMERA) }
         Column(Modifier.safeDrawingPadding().padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("Pair a new PC", style = MaterialTheme.typography.headlineMedium)
             NetworkNotice()
-            if (granted) {
-                QrScanner(this@MainActivity, Modifier.fillMaxWidth().height(280.dp)) { text ->
+            if (granted && !noCamera) {
+                QrScanner(this@MainActivity, Modifier.fillMaxWidth().height(280.dp), onUnavailable = { noCamera = true }) { text ->
                     main.post { pair(text) }
                 }
             } else {
-                Text("The camera is off. Type or paste the pairing link below instead.")
+                Text((if (granted) "No back camera found." else "The camera is off.") + " Type or paste the pairing link below instead.")
             }
             OutlinedTextField(
                 value = link,

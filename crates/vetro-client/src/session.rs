@@ -35,6 +35,10 @@ pub struct Config {
     pub host_fingerprint: vetro_transport::Fingerprint,
     /// First connection only: the QR's one-time token.
     pub pair_token: Option<PairToken>,
+    /// An earlier session got an answer from this host at this address
+    /// ([`crate::telemetry::StatsSnapshot::paired`]): [`run_reconnecting`] takes a first
+    /// connection that finds nobody for a lost network, not for a wrong address.
+    pub reached_before: bool,
     /// The panel's native mode, sent in `Capabilities`.
     pub display: Display,
     /// The clock telemetry and decoder events are measured on.

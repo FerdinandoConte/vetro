@@ -215,6 +215,7 @@ async fn bitrate_follows_a_capacity_drop_and_recovery() {
         host: relay.addr,
         host_fingerprint: fp,
         pair_token: Some(token),
+        reached_before: false,
         display: Display {
             width: 1280,
             height: 720,

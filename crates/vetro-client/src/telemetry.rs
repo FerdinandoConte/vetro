@@ -16,6 +16,7 @@ pub struct Stats {
     waiting_since_us: AtomicU64,
     reconnecting: AtomicBool,
     network_lost: AtomicBool,
+    accepted: AtomicBool,
     frames_complete: AtomicU64,
     frames_decoded: AtomicU64,
     frames_lost: AtomicU64,
@@ -41,6 +42,8 @@ pub struct StatsSnapshot {
     pub reconnecting: bool,
     /// The last reason to reconnect was a lost network, not a host error.
     pub network_lost: bool,
+    /// The host took this device in, then closed with code 4 or 5 (`session::run_reconnecting`).
+    pub accepted: bool,
     /// Session clock at the last sign of life of the session thread (every 100 ms once it is
     /// connected); 0 before the first.
     pub alive_us: u64,
@@ -66,6 +69,12 @@ impl StatsSnapshot {
     /// No progress for this long is a stall.
     pub const STALL_US: u64 = 2_000_000;
 
+    /// The pinned host has this device among its paired ones: on a first connection it redeemed
+    /// the token. It never goes back to false.
+    pub fn paired(&self) -> bool {
+        self.streaming || self.accepted
+    }
+
     /// No progress at `now_us` (session clock): the session thread is stuck, or frames go into
     /// the decoder and none comes out. A still picture is not a stall: no frames go in then, and
     /// a decoder that holds back the last ones put an earlier one out after it took them.
@@ -82,6 +91,7 @@ impl Stats {
             streaming: self.streaming.load(Relaxed),
             reconnecting: self.reconnecting.load(Relaxed),
             network_lost: self.network_lost.load(Relaxed),
+            accepted: self.accepted.load(Relaxed),
             alive_us: self.alive_us.load(Relaxed),
             waiting_since_us: self.waiting_since_us.load(Relaxed),
             frames_complete: self.frames_complete.load(Relaxed),

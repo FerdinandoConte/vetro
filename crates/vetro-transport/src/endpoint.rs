@@ -661,7 +661,7 @@ impl Client {
     ) -> Result<ClientSession, Error> {
         let connecting = self.dial(addr, host, transport)?;
         with_timeout(async move {
-            let conn = connecting.await?;
+            let conn = connecting.await.map_err(before_handshake)?;
             let (send, recv) = conn.open_bi().await?;
             let mut control_tx = MsgSender::new(send, PRIORITY_CONTROL);
             let mut control_rx = MsgReceiver::new(recv);
@@ -699,6 +699,10 @@ impl Client {
             .connect_with(cfg, addr, SERVER_NAME)
             .map_err(|e| Error::Io(std::io::Error::other(e)))
     }
+}
+
+fn before_handshake(e: quinn::ConnectionError) -> Error {
+    e.into()
 }
 
 /// The client's side of a session.
@@ -805,6 +809,24 @@ mod tests {
         assert!(!tls.session_storage.can_cache());
         assert_eq!(tls.max_early_data_size, 0);
         assert_eq!(tls.alpn_protocols, vec![ALPN.to_vec()]);
+    }
+
+    /// Anyone who sees the first packet can forge such a close, and codes 4 and 5 tell the
+    /// client that the pinned host redeemed its token (#194).
+    #[test]
+    fn a_close_code_before_the_handshake_is_done_says_nothing_about_the_host() {
+        use quinn::ConnectionError as C;
+        for code in 0..=6u32 {
+            let e = before_handshake(C::ApplicationClosed(quinn::ApplicationClose {
+                error_code: code.into(),
+                reason: Bytes::new(),
+            }));
+            assert!(
+                matches!(e, Error::Connection(C::ApplicationClosed(_))),
+                "{e:?}"
+            );
+        }
+        assert!(before_handshake(C::TimedOut).is_lost());
     }
 
     #[tokio::test]

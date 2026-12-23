@@ -112,6 +112,7 @@ impl Rig {
             host: self.addr,
             host_fingerprint: self.host_id.fingerprint(),
             pair_token,
+            reached_before: false,
             display: DISPLAY,
             clock: self.clock,
             input: None,
@@ -867,6 +868,93 @@ async fn a_code_2_close_right_after_connect_is_a_failed_pairing() {
         Err(Error::NotPaired)
     ));
     assert!(!run.stats.snapshot().streaming);
+}
+
+#[tokio::test]
+async fn a_pairing_is_kept_when_the_host_is_not_ready_to_stream() {
+    // The host redeems the token, then its virtual monitor (code 5) or its encoder (code 4) is
+    // not there (#194): no `Configure`, but both sides are paired.
+    for code in [close_code::HOST_SETUP, close_code::HOST_ERROR] {
+        let rig = Rig::new(false);
+        let token = rig.host.start_pairing().unwrap();
+        let run = spawn(&rig, rig.config(Some(token)), vec![], None, true);
+        let h = within(async { rig.host.accept().await.unwrap().establish().await })
+            .await
+            .unwrap();
+        assert_eq!(rig.host.paired(), [rig.client_fp]);
+        h.close(code);
+        within(async {
+            while !run.stats.snapshot().paired() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        assert!(!run.stats.snapshot().streaming);
+    }
+}
+
+#[tokio::test]
+async fn a_host_that_did_not_take_the_token_is_never_paired() {
+    // The pinned host refuses the token, or closes without a word on it.
+    for (right_token, code) in [
+        (false, None),
+        (true, Some(close_code::NOT_PAIRED)),
+        (true, Some(close_code::NORMAL)),
+    ] {
+        let rig = Rig::new(false);
+        let live = rig.host.start_pairing().unwrap();
+        let token = if right_token { live } else { PairToken([7; 16]) };
+        let run = spawn(&rig, rig.config(Some(token)), vec![], None, true);
+        let h = within(async { rig.host.accept().await.unwrap().establish().await }).await;
+        if let Some(code) = code {
+            h.unwrap().close(code);
+        }
+        assert!(within(run.task).await.unwrap().is_err());
+        assert!(!run.stats.snapshot().paired(), "{code:?}");
+    }
+
+    // Another PC at that address: its certificate is not the pinned one.
+    let rig = Rig::new(false);
+    let token = rig.host.start_pairing().unwrap();
+    let cfg = Config {
+        host_fingerprint: Fingerprint([7; 32]),
+        ..rig.config(Some(token))
+    };
+    let run = spawn(&rig, cfg, vec![], None, true);
+    let host = within(async { rig.host.accept().await.unwrap().establish().await }).await;
+    assert!(host.is_err());
+    assert!(matches!(
+        within(run.task).await.unwrap(),
+        Err(Error::Transport(TransportError::Handshake(_)))
+    ));
+    assert!(!run.stats.snapshot().paired());
+}
+
+#[tokio::test]
+async fn a_host_reached_before_is_retried_from_the_first_attempt() {
+    // The tablet's screen went off and on while the PC sleeps (#194): a new session, and nobody
+    // answers. Only a host that never answered ends as a failed connection.
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let rig = Rig::new(true);
+    let start = |reached_before| {
+        let cfg = Config {
+            host: silent.local_addr().unwrap(),
+            reached_before,
+            ..rig.config(None)
+        };
+        spawn(&rig, cfg, vec![], None, true)
+    };
+    let (again, first) = (start(true), start(false));
+    assert!(matches!(
+        within(first.task).await.unwrap(),
+        Err(Error::Transport(TransportError::Timeout))
+    ));
+    reconnecting(&again.stats, true).await;
+    let s = again.stats.snapshot();
+    assert!(s.network_lost && !s.paired(), "{s:?}");
+    // Leaving the screen still ends it.
+    again.stop.send(()).unwrap();
+    assert_eq!(within(again.task).await.unwrap().unwrap(), End::Stopped);
 }
 
 /// The application close code the client used, as the host sees it.

@@ -13,17 +13,17 @@ pub const DEFAULT_BIND: &str = "0.0.0.0:47800";
 
 /// The stream's starting bitrate and the cap of delay-based rate control (`LinkFeedback`,
 /// `vetro_encode::rate`).
-/// shortcut: one fixed cap; a per-transport cap (USB vs Wi-Fi) is a follow-up of M1-14, which
-/// needs the session's link (ARCHITECTURE section 9).
+/// shortcut: one cap for Wi-Fi and USB. The USB runs only show that the cable carries about
+/// 50 Mbit/s (ARCHITECTURE section 9); set a USB cap once a run fills the cable (#114).
 pub const DEFAULT_BITRATE_KBPS: u32 = 50_000;
 
 /// How long the virtual monitor outlives its session (ARCHITECTURE section 5.1).
 pub const VDD_GRACE: Duration = Duration::from_secs(10);
 
 pub const USAGE: &str = "\
-usage: vetro-engine [--no-vdd] [--test-pattern moving-bars|gpu-bars|scripted]
+usage: vetro-engine [--no-vdd] [--test-pattern moving-bars|gpu-bars|gpu-noise|scripted]
                     [--bind <addr:port>] [--telemetry-out <file.jsonl>] [--pair]
-                    [--pipe <name>]
+                    [--pipe <name>] [--errors-on-stdout]
 
   --no-vdd                  no virtual monitor. Without it each session gets one in the tablet's
                             mode (Windows, needs the Virtual Display Driver) and, with no
@@ -33,6 +33,8 @@ usage: vetro-engine [--no-vdd] [--test-pattern moving-bars|gpu-bars|scripted]
                             moving-bars: opaque frames, no codec
                             gpu-bars: bars drawn on the GPU and encoded by the GPU's
                             hardware encoder through FFmpeg (Windows, needs FFmpeg)
+                            gpu-noise: like gpu-bars, but so detailed that the encoder
+                            needs the whole bitrate (for measurements of rate control)
                             scripted: gpu-bars moving for 10 s, then a still screen (no
                             frames) for 10 s, repeated from the session's first frame
   --bind <addr:port>        listening address (default 0.0.0.0:47800)
@@ -41,6 +43,7 @@ usage: vetro-engine [--no-vdd] [--test-pattern moving-bars|gpu-bars|scripted]
                             (what the tray's QR code shows); the address in it is the --bind
                             address, or this PC's LAN IPv4 addresses, USB tethering first
   --pipe <name>             named pipe for the tray (default \\\\.\\pipe\\vetro-engine, Windows)
+  --errors-on-stdout        an engine that fails also writes why on stdout (for the tray)
 
 The engine announces itself on the LAN as _vetro._udp (mDNS) when it has a LAN IPv4 address,
 and keeps the paired tablets in paired.json next to its identity.";
@@ -50,6 +53,8 @@ pub enum TestPattern {
     MovingBars,
     /// Real encoder: GPU-drawn bars through FFmpeg, zero-copy (Windows).
     GpuBars,
+    /// `GpuBars` with a picture that fills the bitrate (#184).
+    GpuNoise,
     /// `GpuBars` with still phases (`source::Scripted`), for the HIL run (ARCHITECTURE section 11).
     Scripted,
     /// Not a test pattern: the virtual monitor's desktop (`source::Desktop`, M1-9). The command
@@ -72,6 +77,8 @@ pub struct Config {
     pub pattern: TestPattern,
     pub telemetry_out: Option<PathBuf>,
     pub pair: bool,
+    /// For the tray, which reads why the engine failed from its stdout.
+    pub errors_on_stdout: bool,
     /// The tray's pipe (Windows only); a second engine on the same name refuses to start.
     pub pipe: String,
     /// Where paired fingerprints persist; `None` (tests): in memory only.
@@ -89,6 +96,7 @@ impl Default for Config {
             pattern: TestPattern::MovingBars,
             telemetry_out: None,
             pair: false,
+            errors_on_stdout: false,
             pipe: vetro_ipc::PIPE_NAME.into(),
             paired_file: None,
             bitrate_kbps: DEFAULT_BITRATE_KBPS,
@@ -110,17 +118,19 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Config>,
             "-h" | "--help" => return Ok(None),
             "--no-vdd" => cfg.vdd = false,
             "--pair" => cfg.pair = true,
+            vetro_ipc::ERRORS_FLAG => cfg.errors_on_stdout = true,
             "--test-pattern" => {
                 pattern = Some(match value(flag)?.to_str() {
                     Some("moving-bars") => TestPattern::MovingBars,
                     Some("gpu-bars") if cfg!(windows) => TestPattern::GpuBars,
+                    Some("gpu-noise") if cfg!(windows) => TestPattern::GpuNoise,
                     Some("scripted") if cfg!(windows) => TestPattern::Scripted,
-                    Some(p @ ("gpu-bars" | "scripted")) => {
+                    Some(p @ ("gpu-bars" | "gpu-noise" | "scripted")) => {
                         return Err(format!("--test-pattern {p} needs Windows"));
                     }
                     _ => {
                         return Err("--test-pattern: unknown pattern (known: moving-bars, \
-                                    gpu-bars, scripted)"
+                                    gpu-bars, gpu-noise, scripted)"
                             .into());
                     }
                 })
@@ -204,17 +214,18 @@ mod tests {
     #[test]
     fn every_flag_is_read() {
         let cfg = parse(args(
-            r"--pair --bind 127.0.0.1:0 --telemetry-out t.jsonl --no-vdd --pipe \\.\pipe\x",
+            r"--pair --bind 127.0.0.1:0 --telemetry-out t.jsonl --no-vdd --pipe \\.\pipe\x --errors-on-stdout",
         ))
         .unwrap()
         .unwrap();
         assert_eq!(cfg.pipe, r"\\.\pipe\x");
         assert_eq!(cfg.bind, "127.0.0.1:0".parse().unwrap());
         assert_eq!(cfg.telemetry_out.as_deref(), Some(Path::new("t.jsonl")));
-        assert!(cfg.pair);
+        assert!(cfg.pair && cfg.errors_on_stdout);
         assert!(!cfg.vdd);
         for (name, want) in [
             ("gpu-bars", TestPattern::GpuBars),
+            ("gpu-noise", TestPattern::GpuNoise),
             ("scripted", TestPattern::Scripted),
         ] {
             let p = parse(args(&format!("--no-vdd --test-pattern {name}")));

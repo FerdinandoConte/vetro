@@ -110,8 +110,64 @@ struct Stream {
     overlay: Option<Arc<Overlay>>,
     /// Sequence number of the last cursor position sent.
     cursor_seq: u32,
+    /// Media streaming mode is requested while this is held (#154).
+    #[cfg(windows)]
+    _wlan: Option<std::sync::mpsc::Sender<()>>,
     /// Last, so the source has stopped when the monitor's grace period starts.
     _monitor: Option<Lease>,
+}
+
+/// Asks for media streaming mode on the Wi-Fi adapter that carries the session, if `switch` is `1`,
+/// until the result is dropped. An error is logged and the stream runs without it. Every WLAN call
+/// is on a detached thread: a service that hangs delays neither the start nor the end of a stream.
+#[cfg(windows)]
+fn wlan_streaming(
+    switch: Option<&std::ffi::OsStr>,
+    local: Option<std::net::IpAddr>,
+) -> Option<std::sync::mpsc::Sender<()>> {
+    if switch.is_none_or(|v| v != "1") {
+        return None;
+    }
+    let (held, ended) = std::sync::mpsc::channel();
+    let run = move || {
+        let Some(adapter) = local.and_then(discovery::wifi_adapter) else {
+            log(format_args!(
+                "Wi-Fi media streaming mode: the session is not on Wi-Fi"
+            ));
+            return;
+        };
+        let request = match vetro_wlan::Streaming::start(&adapter) {
+            Ok(r) => r,
+            Err(e) => {
+                log(format_args!("Wi-Fi media streaming mode: {e}"));
+                return;
+            }
+        };
+        // Read back, so that a log proves the mode at both ends of the stream.
+        let state = || match request.is_on() {
+            Ok(true) => "on".into(),
+            Ok(false) => "off".into(),
+            Err(e) => format!("unknown ({e})"),
+        };
+        log(format_args!(
+            "Wi-Fi media streaming mode requested, reads back: {}",
+            state()
+        ));
+        // Nothing is ever sent: this returns when the stream drops its end.
+        let _ = ended.recv();
+        log(format_args!(
+            "Wi-Fi media streaming mode at the end of the stream: {}",
+            state()
+        ));
+    };
+    if let Err(e) = std::thread::Builder::new()
+        .name("vetro-wlan".into())
+        .spawn(run)
+    {
+        log(format_args!("Wi-Fi media streaming mode: {e}"));
+        return None;
+    }
+    Some(held)
 }
 
 impl Stream {
@@ -235,6 +291,7 @@ impl Engine {
             pairing: false,
             session: None,
             problem: None,
+            stopping: false,
             devices: devices(&host.paired()),
         };
         let (kick, kick_rx) = mpsc::channel(1);
@@ -336,12 +393,14 @@ impl Engine {
                         Ok(s) => {
                             // Saved here, not in the session task, so the disk write never
                             // delays a running stream.
-                            if s.newly_paired {
-                                if let Err(e) = shared.persist().await {
-                                    log(format_args!(
-                                        "pairing not saved, it lasts until the engine stops: {e}"
-                                    ));
-                                }
+                            if s.newly_paired
+                                && let Err(e) = shared.persist().await
+                            {
+                                log(format_args!(
+                                    "pairing not saved, it lasts until the engine stops: {e}"
+                                ));
+                            }
+                            if s.token_used {
                                 shared.token_used();
                             }
                             let _ = tx.send(s).await;
@@ -362,16 +421,25 @@ impl Engine {
                     Some(s) = sessions.recv() => s,
                 },
             };
+            if let Some(a) = &advertiser {
+                a.session(true);
+            }
             match self
                 .serve(session, session_no, &mut sessions, &mut kick, &mut shutdown)
                 .await
             {
                 End::Replaced(s) => next = Some(*s),
-                End::Closed => {}
+                End::Closed => {
+                    if let Some(a) = &advertiser {
+                        a.session(false);
+                    }
+                }
                 End::Shutdown => break,
             }
         }
 
+        // First, so that it is out before the pipe goes: the tray does not start this engine again.
+        self.shared.publish(|st| st.stopping = true);
         acceptor.abort();
         self.with_monitor(Display::remove_now).await;
         if let Some(a) = advertiser {
@@ -390,33 +458,19 @@ impl Engine {
         Ok(())
     }
 
-    /// Publishes the service on the LAN addresses of the bound socket. Discovery is a
-    /// convenience (the tablet can always dial an address, section 6.2), so a failure is
-    /// logged and the engine serves anyway.
-    fn advertise(&self) -> Option<discovery::Advertiser> {
+    /// Publishes the service on the LAN addresses of the bound socket and follows the network
+    /// ([`discovery::Follower`]). Discovery is a convenience (the tablet can always dial an
+    /// address, section 6.2), so a failure is logged and the engine serves anyway.
+    fn advertise(&self) -> Option<discovery::Follower> {
         for line in
             discovery::tether_report(&discovery::interfaces(), discovery::default_route_ip())
         {
             log(format_args!("{line}"));
         }
         let bound = self.local_addr().ok()?;
-        let addrs = discovery::dial_addrs(bound, &discovery::lan_ipv4s());
-        if addrs.is_empty() {
-            log(format_args!(
-                "mDNS off: no suitable LAN IPv4 address for {bound}"
-            ));
-            return None;
-        }
-        match discovery::Advertiser::start(&addrs, bound.port(), self.shared.fingerprint) {
-            Ok(a) => {
-                log(format_args!("advertising _vetro._udp on {addrs:?}"));
-                Some(a)
-            }
-            Err(e) => {
-                log(format_args!("mDNS off: {e}"));
-                None
-            }
-        }
+        discovery::Follower::start(bound, self.shared.fingerprint)
+            .inspect_err(|e| log(format_args!("mDNS off: {e}")))
+            .ok()
     }
 
     async fn serve<F: Future<Output = ()>>(
@@ -711,6 +765,11 @@ impl Engine {
         };
         send_control(s, &ControlMessage::Configure(configure)).await?;
         let overlay = source.overlay();
+        #[cfg(windows)]
+        let wlan = wlan_streaming(
+            std::env::var_os("VETRO_WLAN_STREAMING").as_deref(),
+            s.local_ip(),
+        );
         Ok(Stream {
             pump: Pump::start(source, self.clock)?,
             rate: RateController::new(kbps, live_retarget),
@@ -718,6 +777,8 @@ impl Engine {
             monitor: monitor_name,
             overlay,
             cursor_seq: 0,
+            #[cfg(windows)]
+            _wlan: wlan,
             _monitor: lease,
         })
     }
@@ -797,7 +858,7 @@ impl Shared {
         Ok((token, generation))
     }
 
-    /// A token was redeemed (its device is saved): the window it belonged to is over. A window
+    /// A token was used (a new device is saved): the window it belonged to is over. A window
     /// opened since, while the save ran, is a new one and stays; closing it here would leave
     /// its token live while no owner or UI sees a window.
     fn token_used(&self) {
@@ -1070,7 +1131,8 @@ fn open_source(
             true,
         )),
         #[cfg(windows)]
-        TestPattern::GpuBars => gpu_bars(
+        TestPattern::GpuBars | TestPattern::GpuNoise => gpu_bars(
+            pattern,
             candidates,
             adapter,
             width,
@@ -1080,6 +1142,7 @@ fn open_source(
         ),
         #[cfg(windows)]
         TestPattern::Scripted => gpu_bars(
+            pattern,
             candidates,
             adapter,
             width,
@@ -1104,9 +1167,14 @@ fn open_source(
             )
         }
         #[cfg(not(windows))]
-        TestPattern::GpuBars | TestPattern::Scripted | TestPattern::Desktop => {
+        TestPattern::GpuBars
+        | TestPattern::GpuNoise
+        | TestPattern::Scripted
+        | TestPattern::Desktop => {
             let _ = (adapter, width, height);
-            Err(Error::Protocol("gpu-bars and desktop capture need Windows"))
+            Err(Error::Protocol(
+                "GPU patterns and desktop capture need Windows",
+            ))
         }
     }
 }
@@ -1170,9 +1238,10 @@ fn desktop(
     Ok((Box::new(source::Desktop::new(capture, enc)), profile, live))
 }
 
-/// GPU bars into the render adapter's hardware encoder: the first candidate that opens.
+/// GPU bars (or noise) into the render adapter's hardware encoder: the first candidate that opens.
 #[cfg(windows)]
 fn gpu_bars(
+    pattern: TestPattern,
     candidates: &[Profile],
     adapter: Option<u64>,
     width: u32,
@@ -1184,7 +1253,11 @@ fn gpu_bars(
     use vetro_encode::ffmpeg::Surface;
 
     let device = Device::open(adapter).map_err(host_error)?;
-    let bars = Bars::new(&device, width, height).map_err(host_error)?;
+    let bars = match pattern {
+        TestPattern::GpuNoise => Bars::noise(&device, width, height),
+        _ => Bars::new(&device, width, height),
+    }
+    .map_err(host_error)?;
     let mode = (width, height, refresh_mhz, bitrate_kbps);
     let (enc, profile) = open_encoder(&device, candidates, mode)?;
     let paint: source::Painter<Surface> =
@@ -1213,6 +1286,20 @@ mod tests {
     use vetro_transport::Client;
 
     const WAIT: Duration = Duration::from_secs(10);
+
+    /// The address is not a Wi-Fi one, so no case here changes the PC's Wi-Fi.
+    #[cfg(windows)]
+    #[test]
+    fn media_streaming_mode_is_off_by_default() {
+        let local = Some(std::net::Ipv4Addr::LOCALHOST.into());
+        for switch in [None, Some(""), Some("0"), Some("true")] {
+            assert!(
+                wlan_streaming(switch.map(AsRef::as_ref), local).is_none(),
+                "{switch:?}"
+            );
+        }
+        assert!(wlan_streaming(Some("1".as_ref()), local).is_some());
+    }
 
     fn report(delay_gradient_us: i32) -> TelemetryMessage {
         TelemetryMessage::LinkFeedback(LinkFeedback {
@@ -1284,7 +1371,45 @@ mod tests {
             monitor: None,
             overlay: None,
             cursor_seq: 0,
+            #[cfg(windows)]
+            _wlan: None,
             _monitor: None,
+        }
+    }
+
+    /// #173: a busy PC's own delay swings by 10 ms while the link's queue grows by 11 ms per
+    /// report. The client's delay holds both, in windows aligned with the host's or one report
+    /// apart, and the queue must show through.
+    #[tokio::test]
+    async fn a_swinging_pc_delay_does_not_hide_a_congested_link() {
+        let cfg = Config {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            ..Config::default()
+        };
+        let engine = Engine::bind(&cfg, &Identity::generate().unwrap()).unwrap();
+        let ((_host, _client, h), _c, _rx) = telemetry_pair().await;
+        // Capture times lie up to 10 ms back.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let pc_us = |report: u64| (report % 2) * 10_000;
+        for apart in [0, 1] {
+            let mut st = moving_bars_stream(engine.clock);
+            st.sent = Sent::new(0);
+            for i in 1..=6 {
+                let mut f = st.pump.mailbox.take().await.unwrap();
+                f.meta.capture_us = engine.clock.now_us() - pc_us(i + apart);
+                // One interval at the cap, so the report is not app-limited.
+                f.data.resize(CAP as usize * 1_000 / 8 / 10, 0);
+                engine
+                    .send(&h, 0, &mut Fragmenter::new(), &mut st, f)
+                    .unwrap();
+                let report = LinkFeedback {
+                    delay_gradient_us: 11_000 + pc_us(i) as i32 - pc_us(i - 1) as i32,
+                    received_kbps: CAP * 9 / 10,
+                    ..calm()
+                };
+                st.on_feedback(&report, i * u64::from(LINK_FEEDBACK_INTERVAL_US));
+            }
+            assert!(st.rate.bitrate_kbps() < CAP, "windows {apart} report apart");
         }
     }
 

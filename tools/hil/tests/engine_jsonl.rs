@@ -71,6 +71,7 @@ fn copied_schedule_and_timeout_match_the_engine() {
     use vetro_engine::source;
     use vetro_hil::analyze;
     assert_eq!(analyze::SCRIPT_PHASE_US, source::SCRIPT_PHASE_US);
+    assert_eq!(analyze::TRAIL_US, source::TRAIL_US);
     assert_eq!(analyze::SILENCE_US, vetro_encode::rate::FEEDBACK_TIMEOUT_US);
     for t in (0..100).map(|i| i * analyze::SCRIPT_PHASE_US / 4) {
         for t in [t.saturating_sub(1), t] {
@@ -80,6 +81,28 @@ fn copied_schedule_and_timeout_match_the_engine() {
                 "{t} µs"
             );
         }
+    }
+}
+
+/// The summary's "not app-limited" is rate control's own rule: a congested report cuts exactly
+/// when it is not app-limited.
+#[test]
+fn app_limited_matches_rate_control() {
+    use vetro_encode::rate::RateController;
+    for sent in [0, 14_000, 24_999, 25_000, 25_001, 50_000, 80_000] {
+        let congested = LinkFeedback {
+            interval_us: 100_000,
+            delay_gradient_us: 10_000,
+            loss_permille: 0,
+            received_kbps: 40_000,
+            frames_lost: 0,
+        };
+        let d = RateController::new(50_000, true).on_feedback(&congested, 10_000_000, sent);
+        assert_eq!(
+            vetro_hil::analyze::app_limited(u64::from(sent), 50_000),
+            d.bitrate_kbps.is_none(),
+            "{sent} kbit/s"
+        );
     }
 }
 

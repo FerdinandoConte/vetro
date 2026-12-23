@@ -54,6 +54,8 @@ enum Op {
     Wait(u16),
     /// Redeems token `n` of those issued (or a never-issued one past the end) for client `fp`.
     Redeem(usize, u8),
+    /// A client that is already paired brings token `n`.
+    UseUp(usize),
     Matches(usize),
     Unpair(u8),
 }
@@ -64,6 +66,7 @@ fn op() -> impl Strategy<Value = Op> {
         1 => Just(Op::Stop),
         2 => (0u16..400).prop_map(Op::Wait),
         4 => (0usize..6, 0u8..4).prop_map(|(t, f)| Op::Redeem(t, f)),
+        2 => (0usize..6).prop_map(Op::UseUp),
         2 => (0usize..6).prop_map(Op::Matches),
         1 => (0u8..4).prop_map(Op::Unpair),
     ]
@@ -73,10 +76,11 @@ proptest! {
     #![proptest_config(cases(512))]
 
     /// T-2: the pairing token, against a model (ARCHITECTURE section 8). At most one token is
-    /// live; it works only before `issued + TTL`, only until it is redeemed once, a newer token
-    /// is issued or pairing stops; a wrong or stale token changes nothing; the pin set changes
-    /// only by a successful redeem (adds that client) or an unpair (removes it); and an
-    /// unknown certificate may pass the handshake exactly while a token is live.
+    /// live; it works only before `issued + TTL`, only until it is redeemed or used up by a paired
+    /// client once, a newer token is issued or pairing stops; a wrong or stale token changes
+    /// nothing; the pin set changes only by a successful redeem (adds that client) or an unpair
+    /// (removes it); and an unknown certificate may pass the handshake exactly while a token is
+    /// live.
     #[test]
     fn t2_pairing_token_matches_its_model(ops in proptest::collection::vec(op(), 0..60)) {
         let trust = Trust::default();
@@ -85,7 +89,7 @@ proptest! {
         // Model: the live token's index and expiry, and the pinned clients.
         let mut live: Option<(usize, Instant)> = None;
         let mut pins = [false; 4];
-        let mut redeemed: Vec<u32> = Vec::new();
+        let mut used: Vec<u32> = Vec::new();
         let fp = |f: u8| Fingerprint([f + 1; 32]);
         for op in ops {
             if live.is_some_and(|(_, exp)| now >= exp) {
@@ -94,7 +98,7 @@ proptest! {
             match op {
                 Op::Start => {
                     issued.push(trust.start_pairing(now).expect("random"));
-                    redeemed.push(0);
+                    used.push(0);
                     live = Some((issued.len() - 1, now + PAIR_TOKEN_TTL));
                 }
                 Op::Stop => {
@@ -109,8 +113,18 @@ proptest! {
                     if want {
                         live = None;
                         pins[usize::from(f)] = true;
-                        redeemed[t] += 1;
-                        prop_assert_eq!(redeemed[t], 1, "a token pairs once");
+                        used[t] += 1;
+                        prop_assert_eq!(used[t], 1, "a token works once");
+                    }
+                }
+                Op::UseUp(t) => {
+                    let token = issued.get(t).cloned().unwrap_or(PairToken([0xEE; 16]));
+                    let want = live.is_some_and(|(i, _)| i == t);
+                    prop_assert_eq!(trust.use_up(&token, now), want, "{:?}", op);
+                    if want {
+                        live = None;
+                        used[t] += 1;
+                        prop_assert_eq!(used[t], 1, "a token works once");
                     }
                 }
                 Op::Matches(t) => {

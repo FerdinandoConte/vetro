@@ -1394,7 +1394,7 @@ mod tests {
 
     /// A desktop that refuses what a test tells it to.
     pub(super) struct Fake {
-        now: Layout,
+        pub(super) now: Layout,
         /// The next reads fail.
         bad_reads: u32,
         /// `apply` is refused unless the desktop is duplicated.

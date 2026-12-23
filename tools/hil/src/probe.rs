@@ -344,6 +344,29 @@ mod tests {
     }
 
     #[test]
+    fn loss_on_both_sides_counts_against_the_side_that_lost_more() {
+        // Seven pairs in which QUIC loses 50 % and UDP 2 %, both past the frames that decide a p99.
+        let with = |quic: usize, udp: usize| {
+            let mut v = pairs(&[0.5; 26]);
+            for p in &mut v[3..10] {
+                p[0].truncate(100 - quic);
+                p[1].truncate(100 - udp);
+            }
+            compare(&v, 100).check
+        };
+        assert_ne!(with(50, 2), Check::Pass);
+        assert_eq!(with(2, 50), Check::Pass);
+        assert_eq!(with(20, 20), Check::Pass);
+    }
+
+    #[test]
+    fn a_run_too_short_to_show_stalls_never_passes() {
+        assert_ne!(compare(&pairs(&[0.5; 19]), 100).check, Check::Pass);
+        assert_eq!(compare(&pairs(&[0.5; 20]), 100).check, Check::Pass);
+        assert_eq!(compare(&pairs(&[2.0; 6]), 100).check, Check::Over);
+    }
+
+    #[test]
     fn a_connection_that_dies_never_passes() {
         let text = output(10);
         // Both receivers stop with the QUIC connection, so nothing arrives from some pair on.

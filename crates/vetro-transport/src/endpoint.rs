@@ -401,8 +401,9 @@ pub struct Connecting {
 
 impl Connecting {
     /// TLS handshake (client certificate pinned, or provisional during a pairing window), then
-    /// `Hello` (version negotiated; for a new client, the pairing token checked first and
-    /// redeemed last, so a setup that fails midway neither burns the token nor pins the client).
+    /// `Hello` (version negotiated; the pairing token checked first and redeemed last, so a setup
+    /// that fails midway neither burns the token nor pins the client). A paired client needs no
+    /// token, but the live one is used up if it brings it.
     ///
     /// `Err(Error::Evicted)` when a newer connection needed the slot while the host was full.
     pub async fn establish(self) -> Result<HostSession, Error> {
@@ -430,26 +431,27 @@ impl Connecting {
 
         // The verifier let an unknown certificate through only because a pairing window was
         // open; now the token decides, before the host sends anything.
-        let token = if trust.is_paired(&peer) {
-            None
-        } else {
-            match hello.pair_token {
-                Some(t) if trust.token_matches(&t, Instant::now()) => Some(t),
-                _ => {
-                    close(&conn, close_code::NOT_PAIRED);
-                    return Err(Error::NotPaired);
-                }
-            }
-        };
+        let paired = trust.is_paired(&peer);
+        let token = hello
+            .pair_token
+            .filter(|t| trust.token_matches(t, Instant::now()));
+        if !paired && token.is_none() {
+            close(&conn, close_code::NOT_PAIRED);
+            return Err(Error::NotPaired);
+        }
 
         control_tx.send(&our_hello()).await?;
         let version = agree(&conn, &mut control_tx, hello.version).await?;
         let telemetry_tx = MsgSender::new(conn.open_uni().await?, PRIORITY_TELEMETRY);
 
-        let newly_paired = token.is_some();
-        if let Some(t) = token
-            && !trust.redeem(&t, peer, Instant::now())
-        {
+        let token_used = token.is_some_and(|t| {
+            if paired {
+                trust.use_up(&t, Instant::now())
+            } else {
+                trust.redeem(&t, peer, Instant::now())
+            }
+        });
+        if !paired && !token_used {
             // Another device used the token, or it expired, while this setup ran.
             close(&conn, close_code::NOT_PAIRED);
             return Err(Error::NotPaired);
@@ -457,7 +459,8 @@ impl Connecting {
         Ok(HostSession {
             peer,
             version,
-            newly_paired,
+            newly_paired: !paired,
+            token_used,
             control_tx,
             control_rx,
             telemetry_tx,
@@ -492,6 +495,9 @@ pub struct HostSession {
     pub version: Version,
     /// The client paired on this connection: persist [`Host::paired`].
     pub newly_paired: bool,
+    /// The client brought the live pairing token, which is now used up: the pairing window is
+    /// over. Also true for a client that was already paired.
+    pub token_used: bool,
     pub control_tx: MsgSender<ControlMessage>,
     pub control_rx: MsgReceiver<ControlMessage>,
     pub telemetry_tx: MsgSender<TelemetryMessage>,
@@ -815,6 +821,7 @@ mod swapped {
                 peer: peer_fingerprint(&self.link.conn)?,
                 version: self.version,
                 newly_paired: false,
+                token_used: false,
                 control_tx: self.control_tx,
                 control_rx: self.control_rx,
                 telemetry_tx: self.telemetry_tx,
@@ -935,6 +942,47 @@ mod tests {
         );
         assert!(h.unwrap().newly_paired && c.is_ok());
         assert_eq!(r.host.paired(), vec![good_id.fingerprint()]);
+    }
+
+    /// Two clients bring the same token and the other one is faster. A paired client connects all
+    /// the same, a new one is refused (#199).
+    #[tokio::test]
+    async fn losing_the_race_for_a_token_only_stops_a_new_client() {
+        for was_paired in [true, false] {
+            let (id, slow) = client();
+            let known = [id.fingerprint()];
+            let r = rig(if was_paired { &known } else { &[] });
+            let pin = r.host_id.fingerprint();
+            let token = r.host.start_pairing().unwrap();
+
+            // The host has checked the token, but cannot open its telemetry stream yet.
+            let mut stingy = TransportConfig::default();
+            stingy.max_concurrent_uni_streams(VarInt::from_u32(0));
+            let mut setup = None;
+            let ((), s) = tokio::join!(
+                async { setup = Some(tokio::spawn(r.host.accept().await.unwrap().establish())) },
+                slow.connect_with(r.addr, pin, Some(token.clone()), Arc::new(stingy)),
+            );
+            let s = s.unwrap();
+
+            let (_, fast) = client();
+            let (h, c) = tokio::join!(
+                async { r.host.accept().await.unwrap().establish().await },
+                fast.connect(r.addr, pin, Some(token)),
+            );
+            assert!(h.unwrap().token_used && c.is_ok());
+
+            s.conn.set_max_concurrent_uni_streams(VarInt::from_u32(1));
+            let h = setup.unwrap().await.unwrap();
+            if was_paired {
+                let h = h.unwrap();
+                assert!(!h.newly_paired && !h.token_used);
+                assert_eq!(r.host.paired().len(), 2);
+            } else {
+                assert!(matches!(h, Err(Error::NotPaired)), "{:?}", h.err());
+                assert_eq!(r.host.paired().len(), 1);
+            }
+        }
     }
 
     /// Closing the host tells every client, and `wait_idle` waits for them: the process may exit

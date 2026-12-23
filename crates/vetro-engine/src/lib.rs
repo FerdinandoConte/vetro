@@ -393,12 +393,14 @@ impl Engine {
                         Ok(s) => {
                             // Saved here, not in the session task, so the disk write never
                             // delays a running stream.
-                            if s.newly_paired {
-                                if let Err(e) = shared.persist().await {
-                                    log(format_args!(
-                                        "pairing not saved, it lasts until the engine stops: {e}"
-                                    ));
-                                }
+                            if s.newly_paired
+                                && let Err(e) = shared.persist().await
+                            {
+                                log(format_args!(
+                                    "pairing not saved, it lasts until the engine stops: {e}"
+                                ));
+                            }
+                            if s.token_used {
                                 shared.token_used();
                             }
                             let _ = tx.send(s).await;
@@ -856,7 +858,7 @@ impl Shared {
         Ok((token, generation))
     }
 
-    /// A token was redeemed (its device is saved): the window it belonged to is over. A window
+    /// A token was used (a new device is saved): the window it belonged to is over. A window
     /// opened since, while the save ran, is a new one and stays; closing it here would leave
     /// its token live while no owner or UI sees a window.
     fn token_used(&self) {

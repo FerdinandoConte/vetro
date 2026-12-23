@@ -19,13 +19,16 @@
 //!         width: Int, height: Int,       // native panel mode
 //!         refreshMhz: Int,               // e.g. 120000 for 120 Hz
 //!         densityDpi: Int,
+//!         reachedBefore: Boolean,        // nativePaired was true for this host and address in an
+//!                                        // earlier session: retry from the first attempt on
 //!     ): Long
 //!
 //!     /** One of the STATE_* values below. */
 //!     @JvmStatic external fun nativeState(handle: Long): Int
 //!
-//!     /** The host sent `Configure` at some point in this session: on a first connection the
-//!      *  pairing is confirmed, so persist the host. Stays true after the session ends. */
+//!     /** The host sent `Configure` at some point in this session, or took this device in and
+//!      *  then closed with code 4 or 5: on a first connection the pairing is confirmed, so
+//!      *  persist the host. Stays true after the session ends. */
 //!     @JvmStatic external fun nativePaired(handle: Long): Boolean
 //!
 //!     /** Stops the session and frees the handle. Call exactly once per handle, before the
@@ -158,6 +161,7 @@ pub unsafe extern "system" fn Java_dev_vetro_app_VetroCore_nativeStart(
     height: jint,
     refresh_mhz: jint,
     density_dpi: jint,
+    reached_before: jboolean,
 ) -> jlong {
     // Arguments come from the app; check every one before anything starts.
     let parsed = (|| {
@@ -197,6 +201,7 @@ pub unsafe extern "system" fn Java_dev_vetro_app_VetroCore_nativeStart(
             host: SocketAddr::new(ip, port),
             host_fingerprint: fp,
             pair_token: token,
+            reached_before: reached_before != JNI_FALSE,
             display,
             clock: Clock::new(),
             input: Some(rx),
@@ -278,7 +283,7 @@ pub unsafe extern "system" fn Java_dev_vetro_app_VetroCore_nativePaired(
     }
     // SAFETY: guaranteed by the caller: a live `Handle` from `nativeStart`.
     let h = unsafe { &*(handle as *const Handle) };
-    if h.stats.snapshot().streaming {
+    if h.stats.snapshot().paired() {
         JNI_TRUE
     } else {
         JNI_FALSE

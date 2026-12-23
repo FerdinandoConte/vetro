@@ -45,13 +45,14 @@ async fn run(mut cfg: config::Config) -> Result<(), String> {
     let dir = path.parent().ok_or("identity path has no directory")?;
     cfg.vdd_marker = Some(dir.join("virtual-monitor-on"));
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let identity =
-        Identity::load_or_generate(&path).map_err(|e| format!("{}: {e}", path.display()))?;
 
-    // The pipe first: its first-instance flag is the single-instance check.
+    // The pipe first: its first-instance flag is the single-instance check, and two engines must
+    // not create the identity at the same time.
     #[cfg(windows)]
     let pipe = vetro_ipc::pipe::Listener::bind(&cfg.pipe)
         .map_err(|e| format!("{}: {e} (is another vetro-engine running?)", cfg.pipe))?;
+    let identity =
+        Identity::load_or_generate(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let engine = Engine::bind(&cfg, &identity).map_err(|e| e.to_string())?;
     #[cfg(windows)]
     let mut _display_lock = None; // held until the engine has stopped

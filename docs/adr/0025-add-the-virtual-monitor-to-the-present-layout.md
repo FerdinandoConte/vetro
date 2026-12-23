@@ -12,11 +12,12 @@ With only the laptop's panel there is no extended layout without the virtual mon
 
 ## Decision
 1. *Create* reads all paths (`QDC_ALL_PATHS`), takes one to the virtual monitor from a source that no other monitor uses, and adds it to the present layout, with the other monitors' modes, places, rotations and order as they are (`SDC_USE_SUPPLIED_DISPLAY_CONFIG`, without the save flag). The Extend preset is not used for this any more.
-2. The first request does not allow changes: Windows then takes the owner's monitors exactly as given or refuses. After a refusal the documentation asks for `SDC_ALLOW_CHANGES`, so the second request has it. If the owner's monitors are not the same afterwards, the create fails.
+2. The first request does not allow changes: Windows then takes the owner's monitors exactly as given or refuses. After a refusal the documentation asks for `SDC_ALLOW_CHANGES`, so the second request has it. If the owner's monitors are not the same afterwards, the create fails. The same holds for a new mode of a virtual monitor that is already extended (a session within the grace period).
 3. A virtual monitor that is a copy of another one is first taken off (the removal of ADR-0021), because the copied monitor runs in a mode both can show and gets its own back that way. The others go back to their places (ADR-0024), and then point 1 applies.
-4. If it fails, the previous layout comes back as before, and the message, which the tray shows, says what to do in Windows' Display settings.
+4. When the previous layout cannot come back, not even in its kind, the virtual monitor goes off and the owner's stay on. If Windows refuses that too, the last resort is Win+P's "PC screen only", so that there is a screen. It turns external monitors off, and no preset leaves them on ("Extend" and "Duplicate" act on all of them), so it is used only when no external monitor is on. With one on, the virtual monitor stays on, and the engine tries the removal again every 10 s if the monitor was taken by a session.
+5. If a create fails, the previous layout comes back as before, and the message, which the tray shows, says what to do in Windows' Display settings.
 
-It still comes up unrotated and at the tablet's size, right of the others. A virtual monitor that is already extended only gets its mode, as before.
+It still comes up unrotated and at the tablet's size, right of the others. A virtual monitor that is already extended keeps its path and only gets its mode.
 
 ## Consequences
 - The other monitors do not move when a session starts, with one, two or more of them, also if some are copies of each other.

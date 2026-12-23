@@ -18,15 +18,15 @@ use std::time::{Duration, Instant};
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
     DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_0,
-    DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_PIXELFORMAT_32BPP,
-    DISPLAYCONFIG_RATIONAL, DISPLAYCONFIG_ROTATION_IDENTITY,
-    DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
-    DISPLAYCONFIG_SOURCE_MODE, DISPLAYCONFIG_TARGET_DEVICE_NAME, DISPLAYCONFIG_TOPOLOGY_ID,
-    DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ALL_PATHS, QDC_DATABASE_CURRENT,
-    QDC_ONLY_ACTIVE_PATHS, QUERY_DISPLAY_CONFIG_FLAGS, QueryDisplayConfig, SDC_ALLOW_CHANGES,
-    SDC_ALLOW_PATH_ORDER_CHANGES, SDC_APPLY, SDC_TOPOLOGY_CLONE, SDC_TOPOLOGY_EXTEND,
-    SDC_TOPOLOGY_INTERNAL, SDC_TOPOLOGY_SUPPLIED, SDC_USE_SUPPLIED_DISPLAY_CONFIG, SDC_VALIDATE,
-    SET_DISPLAY_CONFIG_FLAGS, SetDisplayConfig,
+    DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL,
+    DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_PIXELFORMAT_32BPP, DISPLAYCONFIG_RATIONAL,
+    DISPLAYCONFIG_ROTATION_IDENTITY, DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE,
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_SOURCE_MODE, DISPLAYCONFIG_TARGET_DEVICE_NAME,
+    DISPLAYCONFIG_TOPOLOGY_ID, DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes,
+    QDC_ALL_PATHS, QDC_DATABASE_CURRENT, QDC_ONLY_ACTIVE_PATHS, QUERY_DISPLAY_CONFIG_FLAGS,
+    QueryDisplayConfig, SDC_ALLOW_CHANGES, SDC_ALLOW_PATH_ORDER_CHANGES, SDC_APPLY,
+    SDC_TOPOLOGY_CLONE, SDC_TOPOLOGY_EXTEND, SDC_TOPOLOGY_INTERNAL, SDC_TOPOLOGY_SUPPLIED,
+    SDC_USE_SUPPLIED_DISPLAY_CONFIG, SDC_VALIDATE, SET_DISPLAY_CONFIG_FLAGS, SetDisplayConfig,
 };
 use windows::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, GetLastError, HANDLE, LUID,
@@ -412,9 +412,31 @@ impl Layout {
         self.facts() == other.facts()
     }
 
-    /// The owner's monitors are the same, in the same modes, places and rotations.
-    pub fn same_others(&self, other: &Self) -> bool {
-        self.same_others_with(other, is_vdd)
+    /// Whether the owner's monitors are in `now` as in this layout: the same ones, in the same
+    /// modes, places and rotations. `None`: the virtual monitor was a copy here, and then the
+    /// monitor it copied gets its own mode back.
+    pub fn others_kept(&self, now: &Self) -> Option<bool> {
+        self.others_kept_with(now, is_vdd)
+    }
+
+    fn others_kept_with(
+        &self,
+        now: &Self,
+        is_vdd: impl Fn(&DISPLAYCONFIG_PATH_INFO) -> bool,
+    ) -> Option<bool> {
+        (self.preset_with(&is_vdd) != Preset::Duplicate)
+            .then(|| self.same_others_with(now, &is_vdd))
+    }
+
+    /// This layout, to go back to.
+    pub fn snapshot(self) -> Snapshot {
+        Snapshot {
+            preset: self.preset(),
+            layout: self.text(),
+            only: self.has_vdd() && self.other_targets(is_vdd).is_empty(),
+            places: self.places(is_vdd),
+            exact: Some(self),
+        }
     }
 
     fn same_others_with(
@@ -1022,15 +1044,27 @@ fn put_back_on(
     }
     // A duplicate's path may not exist while the desktop is extended. Let Windows make the same
     // kind of layout, then ask for the exact one again.
-    let close = d
-        .active()
-        .and_then(|now| to_kind(d, &now, kind.unwrap_or(Preset::PanelOnly), &is_vdd));
-    if close.is_err() {
-        // The last resort, so that the owner has a screen: Win+P, "PC screen only".
-        return d
-            .preset(Preset::PanelOnly)
-            .map(|()| false)
-            .map_err(|_| last);
+    let mut go = |kind| {
+        let now = d.active()?;
+        to_kind(d, &now, kind, &is_vdd)
+    };
+    if go(kind.unwrap_or(Preset::PanelOnly)).is_err() {
+        // The next best is the owner's monitors alone.
+        if go(Preset::PanelOnly).is_ok() {
+            return Ok(false);
+        }
+        // The last resort, so that the owner has a screen: Win+P's "PC screen only". It turns
+        // every external monitor off and no preset leaves them on, so not while one is on.
+        let external = |p: &DISPLAYCONFIG_PATH_INFO| {
+            !is_vdd(p) && p.targetInfo.outputTechnology != DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL
+        };
+        return match d.active() {
+            Ok(now) if !now.paths.iter().any(external) => d
+                .preset(Preset::PanelOnly)
+                .map(|()| false)
+                .map_err(|_| last),
+            _ => Err(last),
+        };
     }
     d.pause();
     Ok(d.active().is_ok_and(|now| now.same(found))
@@ -1112,14 +1146,7 @@ fn log_others(what: &str, before: &Layout) {
 
 impl VirtualDisplay for Vdd {
     fn state(&self) -> Result<Snapshot, Error> {
-        let now = Layout::active()?;
-        Ok(Snapshot {
-            preset: now.preset(),
-            layout: now.text(),
-            only: now.has_vdd() && now.other_targets(is_vdd).is_empty(),
-            places: now.places(is_vdd),
-            exact: Some(now),
-        })
+        Ok(Layout::active()?.snapshot())
     }
 
     fn create(&mut self, mode: Mode) -> Result<Monitor, Error> {
@@ -1199,6 +1226,9 @@ mod tests {
         for &(target, source, x, y, width, height) in monitors {
             let mut p = DISPLAYCONFIG_PATH_INFO::default();
             p.targetInfo.id = target;
+            if target == PANEL.0 {
+                p.targetInfo.outputTechnology = DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL;
+            }
             p.targetInfo.targetAvailable = true.into();
             p.sourceInfo.id = source;
             p.targetInfo.Anonymous.modeInfoIdx = l.modes.len() as u32;
@@ -1696,6 +1726,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_new_mode_that_changes_the_owners_monitors_does_not_count_either() {
+        let before = layout(&[PANEL, EXTERNAL, (VDD, 4, 1920, 0, 1920, 1200)]);
+        let on = (VDD, 4, 1920, 0, 2960, 1848);
+        let mut d = fake(&before);
+        attach(&mut d, &before, M60, vdd).unwrap();
+        assert_eq!(monitors(&d.now), [PANEL, EXTERNAL, on]);
+        assert_eq!(d.adds, [EXACT]);
+
+        let smaller = layout(&[PANEL, (2, 1, -1280, -700, 1280, 720), on]);
+        for (refused, made, why) in [
+            (1, Some(smaller), "would change your other monitors"),
+            (2, None, "error 1610"),
+        ] {
+            let mut d = fake(&before);
+            d.refuse_add = refused;
+            d.makes = made;
+            let e = attach(&mut d, &before, M60, vdd).unwrap_err().to_string();
+            assert!(
+                e.contains(why) && e.contains("Disconnect this display"),
+                "{e}"
+            );
+            assert_eq!(put_back_on(&mut d, &before, vdd), Ok(true));
+            assert!(d.now.same(&before));
+        }
+    }
+
     /// #192: the owner turned the virtual monitor in an earlier session, and has a portrait one.
     #[test]
     fn the_virtual_monitor_comes_up_unrotated_and_the_others_keep_their_rotation() {
@@ -1887,13 +1944,68 @@ mod tests {
         d.refuse_apply = true;
         d.refuse = vec![Preset::Duplicate];
         assert_eq!(put_back_on(&mut d, &dup, vdd), Ok(false));
-        assert_eq!(
-            d.presets,
-            [Preset::Duplicate, Preset::Duplicate, Preset::PanelOnly]
-        );
+        assert_eq!(d.presets, [Preset::Duplicate, Preset::Duplicate]);
+        assert_eq!(monitors(&d.now), [PANEL], "the owner's alone");
+    }
 
-        d.refuse.push(Preset::PanelOnly);
-        assert!(put_back_on(&mut d, &dup, vdd).is_err(), "nothing worked");
+    #[test]
+    fn the_last_resort_never_turns_an_external_monitor_off() {
+        let on = (VDD, 4, 1920, 0, 2960, 1848);
+        let refusing = |now: &Layout| {
+            let mut d = fake(now);
+            d.refuse_apply = true;
+            d.refuse = vec![Preset::Duplicate, Preset::Extend];
+            d.refuse_off = usize::MAX;
+            d
+        };
+        // Only the panel can be lost, or no real monitor is on: "PC screen only" gives a screen.
+        for now in [&[PANEL, on][..], &[(VDD, 4, 0, 0, 2960, 1848)]] {
+            let mut d = refusing(&layout(now));
+            assert_eq!(put_back_on(&mut d, &layout(&[PANEL]), vdd), Ok(false));
+            assert_eq!(d.presets, [Preset::PanelOnly]);
+            d = refusing(&layout(now));
+            d.refuse.push(Preset::PanelOnly);
+            assert!(put_back_on(&mut d, &layout(&[PANEL]), vdd).is_err());
+        }
+        for found in [
+            &[PANEL, EXTERNAL][..],
+            &[EXTERNAL],
+            &[PANEL, EXTERNAL, (VDD, 0, 0, 0, 1920, 1080)],
+        ] {
+            let mut now: Vec<_> = found.iter().copied().filter(|m| m.0 != VDD).collect();
+            now.push(on);
+            let mut d = refusing(&layout(&now));
+            assert!(put_back_on(&mut d, &layout(found), vdd).is_err());
+            assert!(!d.presets.contains(&Preset::PanelOnly));
+            assert_eq!(monitors(&d.now), now, "all still on");
+        }
+    }
+
+    /// What the spike checks after the create and after the removal.
+    #[test]
+    fn a_monitor_that_changed_place_size_rate_or_rotation_was_not_kept() {
+        let start = layout(&[PANEL, EXTERNAL]);
+        let on = layout(&[PANEL, EXTERNAL, (VDD, 4, 1920, 0, 2960, 1848)]);
+        assert_eq!(start.others_kept_with(&on, vdd), Some(true));
+        assert_eq!(on.others_kept_with(&start, vdd), Some(true));
+        let mut slower = start.clone();
+        slower.paths[1].targetInfo.refreshRate = DISPLAYCONFIG_RATIONAL {
+            Numerator: 30,
+            Denominator: 1,
+        };
+        let mut turned = start.clone();
+        turned.paths[1].targetInfo.rotation = DISPLAYCONFIG_ROTATION_ROTATE180;
+        for (now, what) in [
+            (layout(&[PANEL, (2, 1, -1280, -700, 1280, 720)]), "size"),
+            (layout(&[PANEL, (2, 1, 1920, 0, 1920, 1080)]), "place"),
+            (layout(&[PANEL]), "off"),
+            (slower, "rate"),
+            (turned, "rotation"),
+        ] {
+            assert_eq!(start.others_kept_with(&now, vdd), Some(false), "{what}");
+        }
+        let copy = layout(&[PANEL, (VDD, 0, 0, 0, 1920, 1080)]);
+        assert_eq!(copy.others_kept_with(&layout(&[PANEL_OWN]), vdd), None);
     }
 
     #[test]

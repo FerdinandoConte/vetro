@@ -121,15 +121,18 @@ struct Stream {
 #[cfg(windows)]
 struct WlanHold {
     held: Option<std::sync::mpsc::Sender<()>>,
-    /// Disconnects once the request is taken back. `None`: nobody waits for that.
-    put_back: Option<std::sync::mpsc::Receiver<()>>,
+    /// Disconnects once the request is taken back. `None`: nobody waits for that. The mutex only
+    /// makes it `Sync`, as `Stream` must be.
+    put_back: Option<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
 }
 
 #[cfg(windows)]
 impl Drop for WlanHold {
     fn drop(&mut self) {
         self.held = None;
-        if let Some(p) = &self.put_back {
+        if let Some(p) = &mut self.put_back
+            && let Ok(p) = p.get_mut()
+        {
             let _ = p.recv_timeout(Duration::from_millis(500));
         }
     }
@@ -186,7 +189,7 @@ fn wlan_mode(
     }
     Some(WlanHold {
         held: Some(held),
-        put_back: (mode == Mode::NoBackgroundScan).then_some(put_back),
+        put_back: (mode == Mode::NoBackgroundScan).then_some(put_back.into()),
     })
 }
 
@@ -1339,7 +1342,7 @@ mod tests {
         });
         drop(WlanHold {
             held: Some(held),
-            put_back: Some(put_back),
+            put_back: Some(put_back.into()),
         });
         assert!(back.load(Ordering::Relaxed));
     }

@@ -1,0 +1,15 @@
+diff --git a/crates/vetro-input/src/win.rs b/crates/vetro-input/src/win.rs
+index b934338..d1cc6a6 100644
+--- a/crates/vetro-input/src/win.rs
++++ b/crates/vetro-input/src/win.rs
+@@ -104,9 +104,7 @@ impl<D: Sys> Slot<D> {
+     }
+ 
+     fn get(&mut self) -> Result<&D, Error> {
+-        if self.dev.is_none() {
+-            self.make()?;
+-        }
++        // REVERT #175: a device that is gone stays gone.
+         self.dev.as_ref().ok_or(Error("no pointer device".into()))
+     }
+ 

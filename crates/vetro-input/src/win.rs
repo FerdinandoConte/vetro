@@ -16,6 +16,7 @@
 //!   always enters range (with the right end) before it touches.
 
 use crate::{Error, Injector, MAX_TOUCHES, Pen, PenPhase, Phase, Rect, Touch};
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::POINT;
 use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
 use windows::Win32::UI::Controls::{
@@ -35,12 +36,26 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PEN_MASK_ROTATION, PEN_MASK_TILT_X, PEN_MASK_TILT_Y, POINTER_INPUT_TYPE, PT_PEN, PT_TOUCH,
     TOUCH_FLAG_NONE, TOUCH_MASK_NONE,
 };
-use windows::core::HSTRING;
+use windows::core::PCWSTR;
+
+/// How long after a failed creation of a device the next one is tried. Not measured: long enough
+/// that a creation that keeps failing costs the input thread nothing, short enough that the next
+/// tap or so works again.
+const RETRY: Duration = Duration::from_secs(1);
+
+/// One synthetic device as Windows has it; a test puts its own in place.
+trait Sys: Sized {
+    fn new(kind: POINTER_INPUT_TYPE, contacts: u32) -> Result<Self, Error>;
+    fn inject(&self, entries: &[POINTER_TYPE_INFO]) -> Result<(), Error>;
+    fn log(line: &str) {
+        eprintln!("vetro-input: {line}");
+    }
+}
 
 /// One synthetic device; destroying it cancels whatever it still has down.
 struct Device(HSYNTHETICPOINTERDEVICE);
 
-impl Device {
+impl Sys for Device {
     fn new(kind: POINTER_INPUT_TYPE, contacts: u32) -> Result<Self, Error> {
         // SAFETY: a plain call; the handle is owned by the `Device` from here on.
         unsafe { CreateSyntheticPointerDevice(kind, contacts, POINTER_FEEDBACK_DEFAULT) }
@@ -62,12 +77,70 @@ impl Drop for Device {
     }
 }
 
+/// A device that is made again when that failed before (#175).
+struct Slot<D> {
+    dev: Option<D>,
+    kind: POINTER_INPUT_TYPE,
+    contacts: u32,
+    /// Set while creating it fails: not again before this.
+    retry_at: Option<Instant>,
+}
+
+impl<D: Sys> Slot<D> {
+    fn new(kind: POINTER_INPUT_TYPE, contacts: u32) -> Result<Self, Error> {
+        Ok(Self {
+            dev: Some(D::new(kind, contacts)?),
+            kind,
+            contacts,
+            retry_at: None,
+        })
+    }
+
+    /// Cancels what the device has down. The old one goes first, so its contacts are cancelled
+    /// before any new down.
+    fn replace(&mut self) -> Result<(), Error> {
+        self.dev = None;
+        self.make()
+    }
+
+    fn get(&mut self) -> Result<&D, Error> {
+        if self.dev.is_none() {
+            self.make()?;
+        }
+        self.dev.as_ref().ok_or(Error("no pointer device".into()))
+    }
+
+    /// At most one try per [`RETRY`] while it fails, and one log line per failure in a row.
+    fn make(&mut self) -> Result<(), Error> {
+        let now = Instant::now();
+        if self.retry_at.is_some_and(|at| now < at) {
+            return Err(Error("no pointer device".into()));
+        }
+        match D::new(self.kind, self.contacts) {
+            Ok(d) => (self.dev, self.retry_at) = (Some(d), None),
+            Err(e) => {
+                if self.retry_at.is_none() {
+                    let what = if self.kind == PT_PEN { "pen" } else { "touch" };
+                    D::log(&format!(
+                        "no {what} input until its device can be made again: {e}"
+                    ));
+                }
+                self.retry_at = Some(now + RETRY);
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The touch device (10 contacts) and the pen. Dropping it cancels everything still down.
-pub struct Synthetic {
-    touch: Option<Device>,
+pub struct Synthetic(Pointers<Device>);
+
+struct Pointers<D> {
+    touch: Slot<D>,
     /// Bit per slot the touch device has down.
     touch_down: u16,
-    pen: Option<Device>,
+    pen: Slot<D>,
     /// `Some(inverted)` while the pen device has the pen in range.
     pen_range: Option<bool>,
     buf: [POINTER_TYPE_INFO; MAX_TOUCHES],
@@ -85,13 +158,7 @@ impl Synthetic {
         unsafe {
             SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         }
-        Ok(Self {
-            touch: Some(Device::new(PT_TOUCH, MAX_TOUCHES as u32)?),
-            touch_down: 0,
-            pen: Some(Device::new(PT_PEN, 1)?),
-            pen_range: None,
-            buf: [POINTER_TYPE_INFO::default(); MAX_TOUCHES],
-        })
+        Pointers::new().map(Self)
     }
 
     fn pen_entry(p: &Pen, phase: PenPhase, inverted: bool) -> POINTER_TYPE_INFO {
@@ -156,15 +223,22 @@ fn info(kind: POINTER_INPUT_TYPE, id: u32, x: i32, y: i32, flags: POINTER_FLAGS)
 }
 
 /// The desktop rectangle of the display named `name` (`\\.\DISPLAYn`); `None` when it is
-/// not on the desktop. Physical pixels on a per-monitor-aware (v2) thread.
+/// not on the desktop. Physical pixels on a per-monitor-aware (v2) thread. Allocates nothing:
+/// the engine asks before every batch.
 pub fn monitor_rect(name: &str) -> Option<Rect> {
     let mut m = DEVMODEW {
         dmSize: size_of::<DEVMODEW>() as u16,
         ..Default::default()
     };
-    let name = HSTRING::from(name);
+    // Windows' own limit for a display's name (`CCHDEVICENAME`), with the final NUL.
+    let mut wide = [0u16; 32];
+    for (i, c) in name.encode_utf16().enumerate() {
+        *wide[..31].get_mut(i)? = c;
+    }
     // SAFETY: a live NUL-terminated name and `m` with its size set.
-    if !unsafe { EnumDisplaySettingsW(&name, ENUM_CURRENT_SETTINGS, &mut m) }.as_bool() {
+    if !unsafe { EnumDisplaySettingsW(PCWSTR(wide.as_ptr()), ENUM_CURRENT_SETTINGS, &mut m) }
+        .as_bool()
+    {
         return None;
     }
     // SAFETY: for a display device Windows fills the position member of the union.
@@ -182,15 +256,31 @@ impl Injector for Synthetic {
     fn monitor_rect(&mut self, name: &str) -> Option<Rect> {
         monitor_rect(name)
     }
+    fn touch(&mut self, frame: &[Touch]) -> Result<(), Error> {
+        self.0.touch(frame)
+    }
+    fn pen(&mut self, p: &Pen) -> Result<(), Error> {
+        self.0.pen(p)
+    }
+}
+
+impl<D: Sys> Pointers<D> {
+    fn new() -> Result<Self, Error> {
+        Ok(Self {
+            touch: Slot::new(PT_TOUCH, MAX_TOUCHES as u32)?,
+            touch_down: 0,
+            pen: Slot::new(PT_PEN, 1)?,
+            pen_range: None,
+            buf: [POINTER_TYPE_INFO::default(); MAX_TOUCHES],
+        })
+    }
 
     fn touch(&mut self, frame: &[Touch]) -> Result<(), Error> {
         if frame.iter().any(|t| t.phase == Phase::Cancel) {
-            // The old device goes first, so its contacts are cancelled before any new down.
-            self.touch = None;
             self.touch_down = 0;
-            self.touch = Some(Device::new(PT_TOUCH, MAX_TOUCHES as u32)?);
+            self.touch.replace()?;
         }
-        let dev = self.touch.as_ref().ok_or(Error("no touch device".into()))?;
+        let dev = self.touch.get()?;
         let mut n = 0;
         let mut down = self.touch_down;
         for t in frame.iter().take(MAX_TOUCHES) {
@@ -229,23 +319,21 @@ impl Injector for Synthetic {
 
     fn pen(&mut self, p: &Pen) -> Result<(), Error> {
         if p.phase == PenPhase::Cancel {
-            self.pen = None;
             self.pen_range = None;
-            self.pen = Some(Device::new(PT_PEN, 1)?);
-            return Ok(());
+            return self.pen.replace();
         }
-        let dev = self.pen.as_ref().ok_or(Error("no pen device".into()))?;
+        let dev = self.pen.get()?;
         let enters = matches!(p.phase, PenPhase::Down | PenPhase::Hover);
         if enters && self.pen_range == Some(!p.eraser) {
             // The other end: out of range first, so Windows sees the flip.
-            dev.inject(&[Self::pen_entry(p, PenPhase::Leave, !p.eraser)])?;
+            dev.inject(&[Synthetic::pen_entry(p, PenPhase::Leave, !p.eraser)])?;
             self.pen_range = None;
         }
         if p.phase == PenPhase::Down && self.pen_range.is_none() {
-            dev.inject(&[Self::pen_entry(p, PenPhase::Hover, p.eraser)])?;
+            dev.inject(&[Synthetic::pen_entry(p, PenPhase::Hover, p.eraser)])?;
             self.pen_range = Some(p.eraser);
         }
-        dev.inject(&[Self::pen_entry(p, p.phase, p.eraser)])?;
+        dev.inject(&[Synthetic::pen_entry(p, p.phase, p.eraser)])?;
         self.pen_range = (!matches!(p.phase, PenPhase::Leave | PenPhase::Up)).then_some(p.eraser);
         Ok(())
     }
@@ -254,6 +342,119 @@ impl Injector for Synthetic {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+
+    /// What the fake system saw; a test has its own thread, so its own.
+    #[derive(Default)]
+    struct Seen {
+        refuse: bool,
+        tries: usize,
+        lines: Vec<String>,
+        flags: Vec<u32>,
+    }
+
+    thread_local!(static SEEN: RefCell<Seen> = RefCell::default());
+
+    fn seen<T>(f: impl FnOnce(&mut Seen) -> T) -> T {
+        SEEN.with_borrow_mut(f)
+    }
+
+    struct Fake;
+
+    impl Sys for Fake {
+        fn new(_: POINTER_INPUT_TYPE, _: u32) -> Result<Self, Error> {
+            seen(|s| {
+                s.tries += 1;
+                if s.refuse {
+                    Err(Error("refused".into()))
+                } else {
+                    Ok(Self)
+                }
+            })
+        }
+        fn inject(&self, entries: &[POINTER_TYPE_INFO]) -> Result<(), Error> {
+            for e in entries {
+                // SAFETY: every entry is filled as its type says, and both start with the info.
+                let flags = unsafe {
+                    if e.r#type == PT_PEN {
+                        e.Anonymous.penInfo.pointerInfo.pointerFlags
+                    } else {
+                        e.Anonymous.touchInfo.pointerInfo.pointerFlags
+                    }
+                };
+                seen(|s| s.flags.push(flags.0));
+            }
+            Ok(())
+        }
+        fn log(line: &str) {
+            seen(|s| s.lines.push(line.into()));
+        }
+    }
+
+    /// #175: a device that could not be made again after a cancel stayed away until the tablet
+    /// reconnected, without a word in the log.
+    fn comes_back(kind: &str, mut act: impl FnMut(&mut Pointers<Fake>, bool) -> Result<(), Error>) {
+        let mut p = Pointers::<Fake>::new().unwrap();
+        act(&mut p, true).unwrap();
+        for outage in 1..=2 {
+            seen(|s| (s.refuse, s.tries) = (true, 0));
+            assert!(act(&mut p, false).is_err());
+            for _ in 0..100 {
+                assert!(act(&mut p, true).is_err());
+            }
+            seen(|s| {
+                assert_eq!(s.tries, 1, "no new try at every event");
+                assert_eq!(s.lines.len(), outage, "one line for each time it goes");
+                assert!(s.lines[outage - 1].contains(kind), "{:?}", s.lines);
+                s.refuse = false;
+                s.flags.clear();
+            });
+            std::thread::sleep(RETRY);
+            act(&mut p, true).expect("works again without a reconnect");
+            let down = touch_flags(Phase::Down).0;
+            assert_eq!(seen(|s| s.flags.last().copied()), Some(down));
+        }
+    }
+
+    #[test]
+    fn touch_comes_back_after_its_device_could_not_be_made() {
+        comes_back("touch", |p, down| {
+            let phase = if down { Phase::Down } else { Phase::Cancel };
+            p.touch(&[Touch {
+                slot: 0,
+                x: 1,
+                y: 2,
+                phase,
+            }])
+        });
+    }
+
+    #[test]
+    fn the_pen_comes_back_after_its_device_could_not_be_made() {
+        comes_back("pen", |p, down| {
+            p.pen(&Pen {
+                x: 1,
+                y: 2,
+                phase: if down {
+                    PenPhase::Down
+                } else {
+                    PenPhase::Cancel
+                },
+                pressure: 0,
+                tilt_x: 0,
+                tilt_y: 0,
+                rotation: 0,
+                barrel: false,
+                eraser: false,
+            })
+        });
+    }
+
+    #[test]
+    fn a_name_no_display_can_have_has_no_rectangle() {
+        assert_eq!(monitor_rect(&"D".repeat(32)), None);
+        assert_eq!(monitor_rect(r"\\.\VETRO-NONE"), None);
+    }
 
     /// What Windows is told for each phase, in the constants of its headers.
     #[test]

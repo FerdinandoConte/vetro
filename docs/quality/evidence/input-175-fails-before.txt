@@ -1,0 +1,21 @@
+# CI runs of PR #178 with one fix undone each; the lines about the failing tests only
+# revert: docs/quality/reverts/175-device-retry.patch (https://github.com/FerdinandoConte/vetro/actions/runs/51091791934, rust (windows-latest))
+test win::tests::the_pen_comes_back_after_its_device_could_not_be_made ... FAILED
+test win::tests::touch_comes_back_after_its_device_could_not_be_made ... FAILED
+thread 'win::tests::the_pen_comes_back_after_its_device_could_not_be_made' (1848) panicked at crates\vetro-input\src\win.rs:411:31:
+works again without a reconnect: Error("no pointer device")
+thread 'win::tests::touch_comes_back_after_its_device_could_not_be_made' (8388) panicked at crates\vetro-input\src\win.rs:411:31:
+works again without a reconnect: Error("no pointer device")
+test result: FAILED. 20 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.02s
+# revert: docs/quality/reverts/175-unpair-and-rectangle.patch (https://github.com/FerdinandoConte/vetro/actions/runs/51093396807, rust (ubuntu-latest); windows-latest fails the same two tests)
+test input::tests::a_monitor_that_moves_during_a_gesture_cancels_it ... FAILED
+test input::tests::an_unpaired_device_injects_nothing_more_and_its_contacts_are_cancelled ... FAILED
+thread 'input::tests::a_monitor_that_moves_during_a_gesture_cancels_it' (3535) panicked at crates/vetro-engine/src/input.rs:207:17:
+[[Touch { slot: 0, x: 0, y: 0, phase: Down }], [Touch { slot: 0, x: 99, y: 0, phase: Move }], [Touch { slot: 0, x: 99, y: 0, phase: Move }]] []
+thread 'vetro-input' (3540) panicked at crates/vetro-engine/src/input.rs:236:35:
+called `Result::unwrap()` on an `Err` value: PoisonError { .. }
+thread 'input::tests::an_unpaired_device_injects_nothing_more_and_its_contacts_are_cancelled' (3554) panicked at crates/vetro-engine/src/input.rs:207:17:
+[[Touch { slot: 0, x: 0, y: 0, phase: Down }], [Touch { slot: 0, x: 99, y: 0, phase: Move }], [Touch { slot: 0, x: 99, y: 0, phase: Move }]] []
+thread 'vetro-input' (3559) panicked at crates/vetro-engine/src/input.rs:236:35:
+called `Result::unwrap()` on an `Err` value: PoisonError { .. }
+test result: FAILED. 88 passed; 2 failed; 1 ignored; 0 measured; 0 filtered out; finished in 15.19s

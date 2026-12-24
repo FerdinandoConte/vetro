@@ -13,9 +13,11 @@ pub const DEFAULT_BIND: &str = "0.0.0.0:47800";
 
 /// The stream's starting bitrate and the cap of delay-based rate control (`LinkFeedback`,
 /// `vetro_encode::rate`).
-/// shortcut: one cap for Wi-Fi and USB. The USB runs only show that the cable carries about
-/// 50 Mbit/s (ARCHITECTURE section 9); set a USB cap once a run fills the cable (#114).
-pub const DEFAULT_BITRATE_KBPS: u32 = 50_000;
+/// 15 Mbit/s: larger frames cost latency at every stage after the encoder (#184, measured in
+/// ARCHITECTURE section 9). `settings.set` changes it for the next stream.
+/// shortcut: one cap for Wi-Fi and USB, chosen on Wi-Fi; set a USB cap once a USB run compares
+/// some (#114).
+pub const DEFAULT_BITRATE_KBPS: u32 = 15_000;
 
 /// How long the virtual monitor outlives its session (ARCHITECTURE section 5.1).
 pub const VDD_GRACE: Duration = Duration::from_secs(10);

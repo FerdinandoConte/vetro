@@ -253,8 +253,9 @@ Times are ms.
 
 ## A stream that fills the bitrate (`-Pattern gpu-noise`, #184)
 
-`gpu-bars` needs about 14 of the 50 Mbit/s cap, so every report is app-limited and a run cannot show
-what rate control does with a video or a game. `gpu-noise` draws the same way, at the same size and
+`gpu-bars` needs about 14 Mbit/s. Until #184 the cap was 50, so every report was app-limited and a run
+could not show what rate control does with a video or a game. At today's default cap of 15 it is not
+app-limited any more: rate control can act in `gpu-bars` runs too. `gpu-noise` draws the same way, at the same size and
 rate: eight pictures uploaded once, one GPU copy per frame. The copy costs the same; encoding,
 sending and decoding cost more, because there is more to encode. Each picture is noise of 16 grey levels around mid-grey, fixed by
 the frame number, so every run shows the same pictures and no picture helps to predict the next. On
@@ -269,9 +270,11 @@ cargo +stable-x86_64-pc-windows-msvc test --release -p vetro-engine --test encod
 
 | `gpu-noise` row, last column | Meaning |
 |---|---|
-| About 40 to 60 Mbit/s | The pattern fills the cap. Go on to the tablet. |
+| About 40 to 60 Mbit/s | The pattern fills the 50 Mbit/s that this bench asks for. Go on to the tablet. |
 | Under 25 | Still app-limited: it needs more grey levels (`noise_luma`). |
 | Well over 60 | The encoder cannot get down to the target: it needs fewer. |
+
+Whether the encoder can get this pattern down to the default cap of 15 Mbit/s is not measured.
 
 **Then two tablet runs,** `-Pattern gpu-noise` with the PC idle and with it busy, on the same commit.
 Read the rate control section:

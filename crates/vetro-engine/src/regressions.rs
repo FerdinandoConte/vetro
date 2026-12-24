@@ -4,7 +4,7 @@
 use crate::{Config, Control, Engine, PairingLease, Sent};
 use proptest::prelude::*;
 use vetro_protocol::messages::LINK_FEEDBACK_INTERVAL_US;
-use vetro_transport::Identity;
+use vetro_transport::{Fingerprint, Identity};
 
 /// What happens to the pairing window, in any order.
 #[derive(Debug, Clone, Copy)]
@@ -52,6 +52,28 @@ impl Model {
         let id = self.opened();
         self.leases[n] = Some((lease, id));
     }
+}
+
+/// #175: input stops with the unpair itself. The session loop can be busy for a second or two
+/// before it closes the session, so the input thread asks this check before every batch.
+#[tokio::test]
+async fn only_the_unpaired_device_fails_the_input_check_and_at_once() {
+    let [a, b] = [1, 2].map(|n| Fingerprint([n; 32]));
+    let file = std::env::temp_dir().join(format!("vetro-175-{}.json", std::process::id()));
+    crate::paired::save(&file, &[a, b]).unwrap();
+    let cfg = Config {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        paired_file: Some(file.clone()),
+        ..Config::default()
+    };
+    let engine = Engine::bind(&cfg, &Identity::generate().unwrap()).unwrap();
+    let (mut is_a, mut is_b) = (engine.shared.paired_check(a), engine.shared.paired_check(b));
+    assert!(is_a() && is_b());
+    assert!(engine.control().unpair(&a).await.unwrap());
+    assert!(!is_a());
+    assert!(!is_a(), "and it stays so");
+    assert!(is_b(), "the other device goes on");
+    std::fs::remove_file(file).unwrap();
 }
 
 proptest! {

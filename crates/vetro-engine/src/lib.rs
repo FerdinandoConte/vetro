@@ -265,6 +265,8 @@ struct Shared {
     /// pending `watch` `changed()` locks the waiter list the tray's subscribers share on every
     /// poll.
     kick: mpsc::Sender<()>,
+    /// Bumped by every unpair, after it revoked the device ([`Shared::paired_check`]).
+    unpairs: AtomicU64,
     /// Bumped whenever a pairing window opens or closes, so the expiry timer of an older
     /// window does nothing.
     pairing_gen: AtomicU64,
@@ -327,6 +329,7 @@ impl Engine {
                 bitrate_kbps: AtomicU32::new(cfg.bitrate_kbps),
                 status: watch::Sender::new(status),
                 kick,
+                unpairs: AtomicU64::new(0),
                 pairing_gen: AtomicU64::new(0),
                 pairing_lock: Mutex::new(()),
                 save: Mutex::new(()),
@@ -569,6 +572,7 @@ impl Engine {
                         let cx = input::Context {
                             factory: self.input.clone(),
                             target: target_rx.clone(),
+                            paired: shared.paired_check(s.peer),
                             failed: input_failed_tx.clone(),
                             session: session_no,
                             clock: self.clock,
@@ -959,6 +963,20 @@ impl Shared {
         self.host.paired().contains(fp)
     }
 
+    /// Whether `peer` is still paired, for the input thread to ask before every batch: one atomic
+    /// load, unless a device was unpaired since the last call (section 10).
+    fn paired_check(self: &Arc<Self>, peer: Fingerprint) -> input::Paired {
+        let (shared, mut checked) = (self.clone(), None);
+        Box::new(move || {
+            // Before the list is read: an unpair that comes in between shows at the next call.
+            let now = shared.unpairs.load(Ordering::Acquire);
+            if checked != Some(now) && shared.is_paired(&peer) {
+                checked = Some(now);
+            }
+            checked == Some(now)
+        })
+    }
+
     /// Changes the status, refreshes its device list and wakes every subscriber.
     fn publish(&self, f: impl FnOnce(&mut Status)) {
         let list = devices(&self.host.paired());
@@ -1050,6 +1068,8 @@ impl Control {
     pub async fn unpair(&self, fp: &Fingerprint) -> Result<bool, Error> {
         // Revoked and published before the save, so the session closes without waiting on it.
         let removed = self.0.host.unpair(fp);
+        // Input stops here, also while the session loop is busy and closes the session later.
+        self.0.unpairs.fetch_add(1, Ordering::Release);
         self.0.publish(|_| {});
         // After the revoke, so the loop's check sees it. The loop closes the session if its peer
         // is `fp`; on `Full` a wake-up the loop has not taken yet will run that check.

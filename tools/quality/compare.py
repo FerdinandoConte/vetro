@@ -92,7 +92,9 @@ def measure(out, kbps, repeats):
     result = {n: compare(n, picture) for n, picture in decoded(name + ".hevc", wanted)}
     at = {k: result[frames[k]] for k in moving + after}
 
-    sent = np.mean([r["bytes"] for r in rows if r["repeat"] == 0 and r["moved"] > 24]) * 8 * 120 / 1e6
+    # Settled motion only: not the first cycle, nor the first 0.2 s (24 frames) of each motion.
+    counted = [r["bytes"] for r in rows if r["cycle"] > 0 and r["repeat"] == 0 and r["moved"] > 24]
+    sent = np.mean(counted) * 8 * 120 / 1e6
     whole, text = np.mean([at[k] for k in moving if k[0] > 0], axis=0)
     cells = [f"{p:.1f} / {s:.3f}" for p, s in (whole[:2], whole[2:], text[:2], text[2:])]
     print(f"{kbps / 1000:g} Mbit/s, {repeats} repeats, {sent:.1f} sent while moving")

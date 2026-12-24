@@ -5,7 +5,7 @@ How close the encoded picture is to the desktop at each bitrate, measured offlin
 ## Short answer
 
 - **Below 10 Mbit/s the picture loses most:** while a window moves, text is at 25.3 dB at 2.5 Mbit/s and 37.0 dB at 5, against 44.5 dB at 10.
-- **Above 25 Mbit/s little is gained on this content:** +1.5 dB on text from 25 to 50. Set to 50, the encoder sent only 34.3.
+- **Above 25 Mbit/s little is gained on this content:** +1.5 dB on text from 25 to 50. Set to 50, the encoder sent only 30.8 while the window moved.
 - **The quality that motion ends with stays on the screen.** The engine repeats the last picture once, 0.1 s after the motion, and that adds at most 0.3 dB.
 - **The first second after a keyframe is the weak point:** at 15 Mbit/s text is at 37.0 dB after 0.5 s and 48.5 dB once settled.
 
@@ -19,16 +19,16 @@ How close the encoded picture is to the desktop at each bitrate, measured offlin
 
 ## Results
 
-**While the window moves, settled** (mean of 8 frames, from the second and third cycle), PSNR / SSIM:
+**While the window moves, settled** (mean of 8 frames, from the second and third cycle), PSNR / SSIM. *Sent while moving* is the mean bitrate of the same two cycles, without the first 0.2 s of each motion:
 
 | Set, Mbit/s | Sent while moving | Whole, luma | Whole, chroma | Text, luma | Text, chroma |
 |---|---|---|---|---|---|
 | 2.5 | 2.0 | 26.7 / 0.932 | 40.3 / 0.960 | 25.3 / 0.926 | 39.7 / 0.952 |
-| 5 | 5.2 | 38.5 / 0.985 | 44.9 / 0.984 | 37.0 / 0.993 | 44.2 / 0.980 |
-| 10 | 10.4 | 45.1 / 0.992 | 50.5 / 0.995 | 44.5 / 0.998 | 49.8 / 0.994 |
-| 15 | 14.7 | 48.4 / 0.995 | 54.0 / 0.998 | 48.5 / 0.999 | 53.6 / 0.998 |
+| 5 | 5.5 | 38.5 / 0.985 | 44.9 / 0.984 | 37.0 / 0.993 | 44.2 / 0.980 |
+| 10 | 10.0 | 45.1 / 0.992 | 50.5 / 0.995 | 44.5 / 0.998 | 49.8 / 0.994 |
+| 15 | 14.9 | 48.4 / 0.995 | 54.0 / 0.998 | 48.5 / 0.999 | 53.6 / 0.998 |
 | 25 | 24.8 | 52.1 / 0.998 | 57.1 / 0.999 | 52.7 / 1.000 | 57.6 / 0.999 |
-| 50 | 34.3 | 53.7 / 0.998 | 58.2 / 0.999 | 54.2 / 1.000 | 59.1 / 0.999 |
+| 50 | 30.8 | 53.7 / 0.998 | 58.2 / 0.999 | 54.2 / 1.000 | 59.1 / 0.999 |
 
 **After the motion stops**, text, luma PSNR (mean of two stops). The engine sends nothing after its one repeat, so the picture at 0.5 and 1 s is the one from 0.1 s. In the what-if it goes on sending at 120 fps; that is a second encode, so read it against its own 0.1 s column.
 

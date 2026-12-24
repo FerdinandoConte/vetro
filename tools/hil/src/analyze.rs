@@ -462,7 +462,7 @@ pub fn analyze(t: &Telemetry, warmup_us: u64) -> Analysis {
         matched,
         measured_host,
         measured_matched,
-        fps: (measured_seconds > 0.0).then(|| measured_host as f64 / measured_seconds),
+        fps: (measured_seconds > 0.0).then_some(measured_host as f64 / measured_seconds),
         drops: Drops {
             host: t.host_drops,
             // Every session that sent frames must have its client's count.

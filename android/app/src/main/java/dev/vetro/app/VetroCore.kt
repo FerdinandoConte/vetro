@@ -60,6 +60,12 @@ object VetroCore {
      */
     @JvmStatic external fun nativeCursorShape(handle: Long): IntArray?
 
+    /**
+     * Frame rate, lost frames and p50/p99 of each latency stage over the last 5 s, two lines. It is
+     * computed here and now: call it only while the HUD shows. Null for handle 0.
+     */
+    @JvmStatic external fun nativeHud(handle: Long): String?
+
     // mDNS browse (ARCHITECTURE section 6.2, JNI browse). Hold the WifiManager.MulticastLock
     // from before nativeBrowseStart until after nativeBrowseStop, or nothing is found.
 

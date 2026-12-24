@@ -62,6 +62,23 @@ How close the encoded picture is to the desktop at each bitrate, measured offlin
 | Photo | 50.3 | 55.4 |
 | Whole picture | 34.6 | 38.8 |
 
+## Harder content
+
+Written on 2026-12-24 at 23:05, **before any of these scenes was encoded**. The question is whether a cap of 15 Mbit/s, chosen on the easy scene above, holds when the picture is harder.
+
+**The scenes** (same encoder, sizes, cycles and measures as above; 5, 10, 15, 25 and 50 Mbit/s):
+
+- **Scroll:** a full-screen document, dark text on white beside coloured text on dark, that moves up by 10 pixels in every picture (1200 pixels a second). Everything is text.
+- **Scroll, fractional:** the same at 8⅓ pixels a picture (1000 a second), drawn by blending two rows, so the shape of the letters changes from picture to picture.
+- **Video:** a 1920 × 1080 area on the still desktop: a photo-like scene that pans slowly by fractions of a pixel, six round things that move by 8 to 14 pixels a picture each way, and new grain (sigma 2) in every picture. The text beside it is measured apart.
+
+**What counts as "15 is clearly poor":** any one of these, in any scene.
+
+1. **Text** (scrolling, or beside the video) at 15 Mbit/s is below 31.2 dB or below SSIM 0.960 in luma: in settled motion, in the picture that stays after the motion stops, or 1 s after the first keyframe. These are the midpoints between the 2.5 and the 5 Mbit/s rows of the first table. Below them the text is closer to 2.5 Mbit/s than to 5.
+2. **The video area** at 15 Mbit/s is below 30 dB in luma, in settled motion. Losing all the grain and nothing else would leave about 42 dB. The 30 is my choice, with no source.
+
+This rule says nothing about what a person notices. Passing it means "not clearly poor", not "good".
+
 ## What the numbers cannot show
 
 - **What a person notices.** PSNR and SSIM do not say it, and this page makes no claim about it. Someone has to look at the tablet.

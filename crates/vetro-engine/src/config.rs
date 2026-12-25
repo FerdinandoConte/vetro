@@ -25,7 +25,7 @@ pub const VDD_GRACE: Duration = Duration::from_secs(10);
 pub const USAGE: &str = "\
 usage: vetro-engine [--no-vdd] [--test-pattern moving-bars|gpu-bars|gpu-noise|scripted]
                     [--bind <addr:port>] [--telemetry-out <file.jsonl>] [--pair]
-                    [--pipe <name>] [--errors-on-stdout]
+                    [--pipe <name>] [--errors-on-stdout] [--ignore-settings]
 
   --no-vdd                  no virtual monitor. Without it each session gets one in the tablet's
                             mode (Windows, needs the Virtual Display Driver) and, with no
@@ -46,9 +46,12 @@ usage: vetro-engine [--no-vdd] [--test-pattern moving-bars|gpu-bars|gpu-noise|sc
                             address, or this PC's LAN IPv4 addresses, USB tethering first
   --pipe <name>             named pipe for the tray (default \\\\.\\pipe\\vetro-engine, Windows)
   --errors-on-stdout        an engine that fails also writes why on stdout (for the tray)
+  --ignore-settings         neither read nor write settings.json: the default bitrate cap, and one
+                            set in the tray lasts until the engine stops (for measurements)
 
 The engine announces itself on the LAN as _vetro._udp (mDNS) when it has a LAN IPv4 address,
-and keeps the paired tablets in paired.json next to its identity.";
+and keeps the paired tablets in paired.json and the bitrate cap set in the tray in settings.json,
+next to its identity.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TestPattern {
@@ -85,6 +88,11 @@ pub struct Config {
     pub pipe: String,
     /// Where paired fingerprints persist; `None` (tests): in memory only.
     pub paired_file: Option<PathBuf>,
+    /// Where the cap set by the user persists (`settings.rs`); `None` (tests): in memory only.
+    pub settings_file: Option<PathBuf>,
+    /// `settings_file` is neither read nor written: a measurement gets its build's defaults.
+    pub ignore_settings: bool,
+    /// The cap while the user has set none.
     pub bitrate_kbps: u32,
 }
 
@@ -101,6 +109,8 @@ impl Default for Config {
             errors_on_stdout: false,
             pipe: vetro_ipc::PIPE_NAME.into(),
             paired_file: None,
+            settings_file: None,
+            ignore_settings: false,
             bitrate_kbps: DEFAULT_BITRATE_KBPS,
         }
     }
@@ -121,6 +131,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Config>,
             "--no-vdd" => cfg.vdd = false,
             "--pair" => cfg.pair = true,
             vetro_ipc::ERRORS_FLAG => cfg.errors_on_stdout = true,
+            "--ignore-settings" => cfg.ignore_settings = true,
             "--test-pattern" => {
                 pattern = Some(match value(flag)?.to_str() {
                     Some("moving-bars") => TestPattern::MovingBars,
@@ -216,14 +227,14 @@ mod tests {
     #[test]
     fn every_flag_is_read() {
         let cfg = parse(args(
-            r"--pair --bind 127.0.0.1:0 --telemetry-out t.jsonl --no-vdd --pipe \\.\pipe\x --errors-on-stdout",
+            r"--pair --bind 127.0.0.1:0 --telemetry-out t.jsonl --no-vdd --pipe \\.\pipe\x --errors-on-stdout --ignore-settings",
         ))
         .unwrap()
         .unwrap();
         assert_eq!(cfg.pipe, r"\\.\pipe\x");
         assert_eq!(cfg.bind, "127.0.0.1:0".parse().unwrap());
         assert_eq!(cfg.telemetry_out.as_deref(), Some(Path::new("t.jsonl")));
-        assert!(cfg.pair && cfg.errors_on_stdout);
+        assert!(cfg.pair && cfg.errors_on_stdout && cfg.ignore_settings);
         assert!(!cfg.vdd);
         for (name, want) in [
             ("gpu-bars", TestPattern::GpuBars),

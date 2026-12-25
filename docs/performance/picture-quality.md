@@ -9,6 +9,8 @@ How close the encoded picture is to the desktop at each bitrate, measured offlin
 - **The quality that motion ends with stays on the screen.** The engine repeats the last picture once, 0.1 s after the motion, and that adds at most 0.3 dB.
 - **The first second after a keyframe is the weak point:** at 15 Mbit/s text is at 37.0 dB after 0.5 s and 48.5 dB once settled.
 
+- **Harder content: 15 Mbit/s fails the rule set beforehand in one scene of three,** text that scrolls by fractions of a pixel (26.8 dB). 25 and 50 fail there too (28.0 and 29.6). Scrolling by whole pixels and a video pass at 15. See [Harder content](#harder-content).
+
 ## Setup
 
 - `hevc_qsv` on a Galaxy Book2 Pro 360 (i7-1260P, Iris Xe), opened through `FfmpegEncoder` with the engine's settings (ARCHITECTURE §5.3): 2960 × 1848, 120 fps, one keyframe at the start and none after it. Other programs were running. Speed was not measured, only the pictures.
@@ -79,10 +81,44 @@ Written on 2026-12-24 at 23:05, **before any of these scenes was encoded**. The 
 
 This rule says nothing about what a person notices. Passing it means "not clearly poor", not "good".
 
+**Results** (encoded from 2026-12-24 23:32 to 2026-12-25 03:18, one encode per cell; the rule above was not changed). Luma PSNR / SSIM. *Settled* is the mean of 8 frames, *after the stop* the mean of two, and *0.5 s* and *1 s* after the first keyframe are one sample each. **Bold** misses a limit of the rule, which was written for 15 but is applied to every row.
+
+| Scene | Set, Mbit/s | Sent while moving | Settled | After the stop | 0.5 s (not in the rule) | 1 s |
+|---|---|---|---|---|---|---|
+| Scroll | 5 | 6.0 | 37.1 / 0.993 | 38.1 / 0.994 | 24.3 / 0.899 | **27.0 / 0.946** |
+| | 10 | 9.3 | 45.2 / 0.998 | 46.6 / 0.999 | 30.0 / 0.968 | 35.1 / 0.989 |
+| | 15 | 11.7 | 51.7 / 1.000 | 52.7 / 1.000 | 34.7 / 0.988 | 42.0 / 0.997 |
+| | 25 | 13.7 | 57.1 / 1.000 | 57.4 / 1.000 | 40.8 / 0.996 | 49.6 / 0.999 |
+| | 50 | 13.3 | 57.3 / 1.000 | 57.3 / 1.000 | 50.5 / 0.999 | 54.6 / 1.000 |
+| Scroll, fractional | 5 | 6.1 | **24.7 / 0.923** | **24.9 / 0.919** | 22.6 / 0.870 | **24.5 / 0.912** |
+| | 10 | 10.1 | **25.9 / 0.941** | **26.4 / 0.931** | 25.7 / 0.936 | **25.5 / 0.937** |
+| | 15 | 15.0 | **26.8 / 0.951** | **27.5 / 0.944** | 26.3 / 0.945 | **26.7 / 0.947** |
+| | 25 | 25.0 | **28.0 / 0.950** | **28.7 / 0.957** | 28.0 / 0.954 | **28.1 / 0.948** |
+| | 50 | 48.3 | **29.6** / 0.963 | **30.6** / 0.963 | 29.6 / 0.964 | **29.5** / 0.961 |
+| Video, the text beside it | 5 | 3.9 | **30.4** / 0.974 | **30.5** / 0.974 | 25.8 / 0.928 | **26.9 / 0.943** |
+| | 10 | 10.4 | 37.6 / 0.993 | 37.7 / 0.993 | 35.2 / 0.989 | 36.6 / 0.992 |
+| | 15 | 15.8 | 40.1 / 0.995 | 40.1 / 0.995 | 38.1 / 0.994 | 39.2 / 0.995 |
+| | 25 | 26.1 | 41.7 / 0.996 | 41.7 / 0.996 | 40.7 / 0.996 | 41.4 / 0.996 |
+| | 50 | 50.2 | 43.5 / 0.997 | 43.5 / 0.997 | 43.2 / 0.997 | 43.4 / 0.997 |
+| Video, its own area | 5 | 3.9 | 36.4 / 0.878 | 36.8 / 0.882 | 34.4 / 0.855 | 34.7 / 0.858 |
+| | 10 | 10.4 | 39.0 / 0.911 | 39.2 / 0.915 | 38.5 / 0.904 | 38.9 / 0.910 |
+| | 15 | 15.8 | 39.7 / 0.922 | 39.9 / 0.926 | 39.2 / 0.915 | 39.7 / 0.922 |
+| | 25 | 26.1 | 40.2 / 0.930 | 40.4 / 0.933 | 40.2 / 0.930 | 40.2 / 0.931 |
+| | 50 | 50.2 | 40.9 / 0.939 | 41.0 / 0.941 | 40.8 / 0.939 | 40.9 / 0.940 |
+
+**What it means for the cap:**
+
+- **15 is clearly poor on fractional scrolling, by the rule.** So are 25 and 50: no cap measured here passes that scene.
+- **That scene does not tell 15 and 25 apart.** Both miss every limit. 25 is 1.2 dB better in settled motion with the same SSIM, from one encode each.
+- **The video hardly does either:** 0.5 dB in its own area and 1.6 dB on the text beside it, and both pass.
+- **15 and 25 differ most in the first second after a keyframe,** on content that is otherwise easy: whole-pixel scrolling is at 34.7 and 40.8 dB after 0.5 s, 42.0 and 49.6 after 1 s. The moving window shows the same.
+- **10 passes and fails the same scenes as 15.** 5 fails in all three.
+
 ## What the numbers cannot show
 
 - **What a person notices.** PSNR and SSIM do not say it, and this page makes no claim about it. Someone has to look at the tablet.
-- **Harder content.** A flat window that moves by whole pixels is easy to encode. Video, scrolling, animation and ClearType text were not measured and will need more bits.
+- **Real scrolling and real video.** Each hard scene is one synthetic example at one speed. How often programs scroll by fractions of a pixel was not measured, nor were animation, ClearType text or a full-screen video.
+- **The same damage in every scene.** The text limits come from the moving window. The same PSNR on another scene need not look the same.
 - **A live stream right after a keyframe in mid-stream.** The keyframe table comes from the first frame of a new encoder. The tablet also asks a running encoder for keyframes, and the quality after those was not measured.
 - **Other machines and the real screen.** One encoder on one PC, decoded by FFmpeg: not the tablet's decoder or panel. The script converts to NV12 with its own filter, not with the GPU's, so the last table can differ a little from a live stream.
 
@@ -92,15 +128,15 @@ Needs Windows with an Intel GPU, Vetro's FFmpeg in `FFMPEG_DIR` (`tools/fetch-ff
 
 ```powershell
 $env:FFMPEG_DIR = "$PWD\third_party\ffmpeg"
-$dir = "bench\hil\raw\quality"   # ignored by git; streams and pictures take about 170 MB
+$dir = "bench\hil\raw\quality"   # ignored by git
 mkdir $dir
+cargo build --release -p vetro-encode --example quality
 python tools\quality\compare.py --self-test
-python tools\quality\source.py $dir   # prints the NV12 table
-foreach ($repeats in 1, 120) {
-    foreach ($kbps in 2500, 5000, 10000, 15000, 25000, 50000) {
-        cargo run --release -p vetro-encode --example quality -- $dir $kbps $repeats
-        python tools\quality\compare.py $dir $repeats $kbps
-    }
+python tools\quality\source.py   # prints the NV12 table
+python tools\quality\compare.py $dir window 1 2500 5000 10000 15000 25000 50000
+python tools\quality\compare.py $dir window 120 2500 5000 10000 15000 25000 50000
+foreach ($scene in "scroll", "scroll-fraction", "video") {
+    python tools\quality\compare.py $dir $scene 1 5000 10000 15000 25000 50000
 }
 ```
 

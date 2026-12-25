@@ -15,7 +15,7 @@ from scipy.ndimage import gaussian_filter
 
 from source import SCENES, H, W, psnr
 
-ENCODER = "target/release/examples/quality.exe"
+ENCODER = os.path.abspath("target/release/examples/quality.exe")
 MOTION = 240  # pictures in one cycle's motion, 2 s
 
 

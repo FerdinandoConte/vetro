@@ -301,37 +301,31 @@ fn episodes(session: u32, first_us: u64, frames: &[(u64, f64)]) -> (Vec<Episode>
 }
 
 /// A P-frame under this part of the size expected of it is shrunken (#218).
-pub const SHRUNKEN: f64 = 0.2;
-/// Two runs whose shares of shrunken frames differ by more than this are not compared (ADR-0026).
-pub const SHARE_MARGIN: f64 = 0.05;
+pub const SHRUNKEN: f64 = 0.0;
+/// Two runs whose mean P-frame sizes differ by more than this are not compared (ADR-0026).
+pub const MEAN_MARGIN: f64 = f64::INFINITY;
 
 /// The sizes of a run's P-frames after the warm-up. On the same moving picture QSV sends either
 /// normal frames or, after a new encoder's first keyframe, frames about 30 times smaller (#218).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct FrameSizes {
+    /// What the gate and the baseline writer compare.
+    pub mean_bytes: f64,
     /// p95 of the P-frames: the normal size as long as 5 % of them are not shrunken.
     pub normal_bytes: f64,
     /// Share (0 to 1) of the P-frames under [`SHRUNKEN`] × the normal size, or × the bitrate's
-    /// budget per frame where a cut made that smaller.
+    /// budget per frame where a cut made that smaller. For information only.
     pub shrunken: f64,
 }
 
-impl FrameSizes {
-    /// Why a run with these sizes is not compared with `other`, `whose` run or baseline that is.
-    /// The normal sizes are compared too: a run with only shrunken frames has a share of 0.
-    fn not_comparable(&self, other: &Self, whose: &str) -> Option<String> {
-        let (a, b) = (self.normal_bytes, other.normal_bytes);
-        let differ =
-            (self.shrunken - other.shrunken).abs() > SHARE_MARGIN || a.min(b) < SHRUNKEN * a.max(b);
-        differ.then(|| {
-            format!(
-                "not comparable: {:.1} % of the P-frames are shrunken and a normal one is {a:.0} B, {whose} {:.1} % and {b:.0} B (#218)",
-                100.0 * self.shrunken,
-                100.0 * other.shrunken,
-            )
-        })
-    }
+/// Why a run with this mean P-frame size is not compared with `base`, the size of `whose` run.
+fn not_comparable(run: f64, base: f64, whose: &str) -> Option<String> {
+    ((run - base).abs() > MEAN_MARGIN * base).then(|| {
+        format!(
+            "not comparable: the mean P-frame is {run:.0} B, {whose} {base:.0} B (over {:.0} % apart, ADR-0026)",
+            100.0 * MEAN_MARGIN
+        )
+    })
 }
 
 /// The frame sizes, and `total` over the frames that are not shrunken. `frames`: with their
@@ -356,9 +350,11 @@ fn frame_sizes(
         .filter(|(h, _)| !shrunken(h))
         .filter_map(|(_, total)| *total)
         .collect();
+    let n = p_bytes.len().max(1) as f64;
     let sizes = FrameSizes {
+        mean_bytes: p_bytes.iter().sum::<f64>() / n,
         normal_bytes,
-        shrunken: count as f64 / p_bytes.len().max(1) as f64,
+        shrunken: count as f64 / n,
     };
     (sizes, percentiles(&mut full))
 }
@@ -964,7 +960,7 @@ pub struct BaseRun {
     pub seconds: f64,
     pub fps: f64,
     pub max_min_rtt_us: u64,
-    pub sizes: FrameSizes,
+    pub mean_p_bytes: f64,
     pub guards: Vec<Guard>,
     pub setup: Setup,
 }
@@ -1124,6 +1120,8 @@ pub struct Gate {
     pub caps: Vec<CapRow>,
     /// Why the run is not complete (empty: complete).
     pub incomplete: Vec<String>,
+    /// Why only the SLO cap counts in this run: its frame sizes are not the baseline's.
+    pub not_comparable: Option<String>,
     /// Setup keys that differ from the baseline's.
     pub stale: Vec<String>,
     /// Information fields that differ from the baseline's (shown, never stale).
@@ -1251,15 +1249,16 @@ pub fn gate(a: &Analysis, cx: &Context) -> Gate {
     ];
     // `total` is always gated, by the cap.
     let gated = |s: &str| s == "total" || cx.baseline.and_then(|b| b.stage(s)).is_some();
-    let mut incomplete = incomplete(a, cx.baseline.map(|b| b.fps), gated);
+    let incomplete = incomplete(a, cx.baseline.map(|b| b.fps), gated);
     // The writer refuses runs that are not comparable with the first one.
     let base_run = cx.baseline.and_then(|b| b.runs.first());
-    incomplete.extend(base_run.and_then(|r| a.sizes.not_comparable(&r.sizes, "the baseline's")));
+    let not_comparable =
+        base_run.and_then(|r| not_comparable(a.sizes.mean_bytes, r.mean_p_bytes, "the baseline's"));
     let (stale, info_changed) = cx
         .baseline
         .map(|b| setup_diff(&b.setup(), cx.setup))
         .unwrap_or_default();
-    let failed: Vec<String> = caps
+    let mut failed: Vec<String> = caps
         .iter()
         .filter(|c| c.over)
         .map(|c| c.name.to_string())
@@ -1269,6 +1268,9 @@ pub fn gate(a: &Analysis, cx: &Context) -> Gate {
                 .map(|r| r.stage.to_string()),
         )
         .collect();
+    if not_comparable.is_some() {
+        failed.retain(|f| caps.iter().any(|c| c.name == f));
+    }
     let verdict = if !cx.valid {
         Verdict::Noisy
     } else if cx.pattern != GATED_PATTERN {
@@ -1284,6 +1286,14 @@ pub fn gate(a: &Analysis, cx: &Context) -> Gate {
         Verdict::StaleBaseline
     } else if !incomplete.is_empty() {
         Verdict::Incomplete
+    } else if not_comparable.is_some() {
+        // Only the cap counts (ADR-0026): a run whose stages are not judged can fail it, but
+        // neither passes nor excuses an earlier failure.
+        match cx.confirm {
+            None if !failed.is_empty() => Verdict::Unconfirmed,
+            Some(first) if failed.iter().any(|f| first.contains(f)) => Verdict::Fail,
+            _ => Verdict::Incomplete,
+        }
     } else {
         match (cx.confirm, failed.is_empty()) {
             (None, true) if cx.baseline.is_none() => Verdict::NoBaseline,
@@ -1298,6 +1308,7 @@ pub fn gate(a: &Analysis, cx: &Context) -> Gate {
         rows,
         caps,
         incomplete,
+        not_comparable,
         stale,
         info_changed,
         failed,
@@ -1360,8 +1371,8 @@ pub fn baseline_from(runs: &[BaselineRun]) -> Result<Option<TransportBaseline>, 
         for reason in incomplete(r.analysis, None, |_| true) {
             no(reason);
         }
-        let sizes = &r.analysis.sizes;
-        if let Some(reason) = sizes.not_comparable(&first.analysis.sizes, "the first run's") {
+        let mean = |r: &BaselineRun| r.analysis.sizes.mean_bytes;
+        if let Some(reason) = not_comparable(mean(r), mean(first), "the first run's") {
             no(reason);
         }
     }
@@ -1407,10 +1418,7 @@ pub fn baseline_from(runs: &[BaselineRun]) -> Result<Option<TransportBaseline>, 
                 seconds: round(r.analysis.seconds),
                 fps: round(r.analysis.fps.unwrap_or(0.0)),
                 max_min_rtt_us: rtt(r.analysis),
-                sizes: FrameSizes {
-                    normal_bytes: r.analysis.sizes.normal_bytes,
-                    shrunken: round(r.analysis.sizes.shrunken),
-                },
+                mean_p_bytes: round(r.analysis.sizes.mean_bytes),
                 guards: r.guards.to_vec(),
                 setup: r.info.setup.clone(),
             })
@@ -2355,58 +2363,79 @@ pub(crate) mod tests {
         assert!((full.p50 - 11.3).abs() < 1e-9 && full.p50 == full.p99);
     }
 
-    #[test]
-    fn runs_with_different_shares_of_shrunken_frames_are_not_compared() {
-        let [none, some, half] = real_runs();
+    fn baseline_of(runs: [&Analysis; 5]) -> Result<Option<TransportBaseline>, Vec<String>> {
         let (i, g) = (info("abc1234"), [guard(true), guard(true)]);
-        let write = |runs: [&Analysis; 5]| {
-            baseline_from(&runs.map(|analysis| BaselineRun {
-                name: "r9",
-                info: &i,
-                analysis,
-                guards: &g,
-            }))
-        };
-        let verdict = |a: &Analysis, b: &TransportBaseline| {
-            let g = gate(a, &cx(&i.setup, Some(b), None));
-            (g.verdict, g.incomplete.join("; "))
-        };
-        let b = write([&none; 5]).unwrap().unwrap();
-        assert_eq!(verdict(&none, &b), (Verdict::Pass, String::new()));
-        for a in [&some, &half] {
-            let (v, why) = verdict(a, &b);
-            assert_eq!(v, Verdict::Incomplete);
-            assert!(
-                why.starts_with("not comparable: ") && why.contains("the baseline's 0.0 %"),
-                "{why}"
-            );
-            let refused = write([&none, &none, &none, &none, a]).unwrap_err();
-            assert_eq!(refused.len(), 1, "{refused:?}");
-            assert!(
-                refused[0].starts_with("r9: not comparable: "),
-                "{refused:?}"
-            );
+        baseline_from(&runs.map(|analysis| BaselineRun {
+            name: "r9",
+            info: &i,
+            analysis,
+            guards: &g,
+        }))
+    }
+
+    #[test]
+    fn runs_with_another_mean_frame_size_are_not_compared() {
+        let [full, some, half] = real_runs();
+        let b = baseline_of([&full; 5]).unwrap().unwrap();
+        let s = b.setup();
+        let judge = |a: &Analysis| gate(a, &cx(&s, Some(&b), None));
+        assert_eq!(judge(&full).verdict, Verdict::Pass);
+        assert_eq!(judge(&full).not_comparable, None);
+        // One cut to 7.5 Mbit/s halfway, and the frames a forced keyframe then brings (#218): no
+        // frame is shrunken, but the run sends far less.
+        let mut t = sized(include_str!("../tests/data/shrunken-990.csv"));
+        let n = t.host.len();
+        for h in &mut t.host[n / 2..] {
+            (h.bitrate_kbps, h.encoded_bytes) = (7_500, 2_991);
         }
-        // Five runs in the same state make a baseline, which then fits only that state.
-        let b = write([&some; 5]).unwrap().unwrap();
-        assert_eq!(verdict(&some, &b).0, Verdict::Pass);
-        assert_eq!(verdict(&half, &b).0, Verdict::Incomplete);
-        assert_eq!(verdict(&none, &b).0, Verdict::Incomplete);
-        // Up to the margin runs are compared.
-        let mut near = some.clone();
-        near.sizes.shrunken += 0.04;
-        assert_eq!(verdict(&near, &b).0, Verdict::Pass);
-        near.sizes.shrunken += 0.02;
-        assert_eq!(verdict(&near, &b).0, Verdict::Incomplete);
-        // A run with nothing but shrunken frames has a share of 0: its normal size gives it away.
-        let mut t = counted(0);
+        let cut = analyze(&t, 0);
+        assert_eq!(cut.sizes.shrunken, 0.0);
+        // Nothing but shrunken frames: a share of 0 as well.
         t.host.iter_mut().for_each(|h| h.encoded_bytes = 480);
         let all = analyze(&t, 0);
         assert_eq!(all.sizes.shrunken, 0.0);
-        let b = write([&none; 5]).unwrap().unwrap();
-        let (v, why) = verdict(&all, &b);
-        assert_eq!(v, Verdict::Incomplete);
-        assert!(why.contains("a normal one is 480 B"), "{why}");
+        for a in [&some, &half, &cut, &all] {
+            let g = judge(a);
+            assert_eq!(g.verdict, Verdict::Incomplete, "{:?}", a.sizes);
+            let why = g.not_comparable.unwrap();
+            assert!(why.contains("the baseline's 149"), "{why}");
+            let refused = baseline_of([&full, &full, &full, &full, a]).unwrap_err();
+            assert_eq!(refused.len(), 1, "{refused:?}");
+            assert!(refused[0].starts_with("r9: not comparable: "));
+        }
+        for (factor, verdict) in [
+            (1.09, Verdict::Pass),
+            (0.91, Verdict::Pass),
+            (1.11, Verdict::Incomplete),
+            (0.89, Verdict::Incomplete),
+        ] {
+            let mut a = full.clone();
+            a.sizes.mean_bytes *= factor;
+            assert_eq!(judge(&a).verdict, verdict, "{factor}");
+        }
+    }
+
+    #[test]
+    fn the_slo_cap_counts_in_a_run_that_is_not_comparable() {
+        let [full, mut a, _] = real_runs();
+        let b = baseline_of([&full; 5]).unwrap().unwrap();
+        let s = b.setup();
+        let judge = |a: &Analysis, confirm: Option<&[String]>| {
+            let g = gate(a, &cx(&s, Some(&b), confirm));
+            (g.verdict, g.failed)
+        };
+        let (cap, stage) = (["cap:p99".to_string()], ["decode".to_string()]);
+        // Under the cap it neither passes nor excuses a first failure.
+        assert_eq!(judge(&a, None), (Verdict::Incomplete, vec![]));
+        assert_eq!(judge(&a, Some(&cap)).0, Verdict::Incomplete);
+        // `total` is past its threshold too, but only the cap is named.
+        set(&mut a, "total", pct(20.0, 90.0));
+        assert_eq!(judge(&a, None), (Verdict::Unconfirmed, cap.to_vec()));
+        assert_eq!(judge(&a, Some(&cap)).0, Verdict::Fail);
+        assert_eq!(judge(&a, Some(&stage)).0, Verdict::Incomplete);
+        // Dropped records can hide the tail: such a run judges nothing.
+        a.drops.host = Some(1);
+        assert_eq!(judge(&a, None).0, Verdict::Incomplete);
     }
 
     #[test]
@@ -2668,7 +2697,6 @@ pub(crate) mod tests {
             }
             let a = analyze(&t, 1_000);
             prop_assert_eq!(a.host_frames, t.host.len());
-            prop_assert!((0.0..=1.0).contains(&a.sizes.shrunken));
             let _ = scripted(&t, 1_000, None);
             let motion = Motion { session: 1, start_us, seconds, refresh_hz: 120, cpu_percent: 0.0 };
             let s = scripted(&t, 1_000, Some(&motion));

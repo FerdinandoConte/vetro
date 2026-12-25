@@ -86,10 +86,16 @@ pub fn render(
     let transport = transport_name(run.transport);
     let verdict = g.verdict;
     let valid = verdict != Verdict::Noisy;
-    let gated = matches!(
-        verdict,
-        Verdict::Pass | Verdict::Fail | Verdict::Unconfirmed | Verdict::Flaky | Verdict::NoBaseline
-    );
+    let apart = g.not_comparable.as_deref().filter(|w| w.is_empty());
+    let gated = apart.is_none()
+        && matches!(
+            verdict,
+            Verdict::Pass
+                | Verdict::Fail
+                | Verdict::Unconfirmed
+                | Verdict::Flaky
+                | Verdict::NoBaseline
+        );
     let _ = writeln!(
         m,
         "## HIL run {} · {transport} · `{}` · {}\n",
@@ -126,13 +132,22 @@ pub fn render(
             Verdict::OtherPattern =>
                 "not gated (only gpu-bars runs are compared with the baseline)".into(),
             Verdict::UngatedTransport => "not gated (USB runs gate after M1-14, ADR-0018)".into(),
-            Verdict::Incomplete => format!("INCOMPLETE, rerun needed: {}", g.incomplete.join("; ")),
+            Verdict::Incomplete => {
+                let why = g.incomplete.iter().map(String::as_str).chain(apart);
+                format!(
+                    "INCOMPLETE, rerun needed: {}",
+                    why.collect::<Vec<_>>().join("; ")
+                )
+            }
             Verdict::StaleBaseline => format!(
                 "STALE BASELINE, not gated: {} changed since the baseline; refresh it",
                 names(&g.stale)
             ),
         }
     );
+    if let (Some(why), Verdict::Fail | Verdict::Unconfirmed) = (apart, verdict) {
+        let _ = writeln!(m, "Only the SLO cap was judged. The stages are {why}\n");
+    }
     for (i, g) in guards.iter().enumerate() {
         let _ = writeln!(
             m,
@@ -205,7 +220,8 @@ pub fn render(
     let total = total.and_then(|(_, p)| *p);
     let _ = writeln!(
         m,
-        "- P-frame size (after warm-up): normal {:.1} KB, shrunken {:.1} % (under a fifth of what is normal at that bitrate, #218){}{}\n",
+        "- P-frame size (after warm-up): mean {:.1} KB, normal {:.1} KB, shrunken {:.1} % (under a fifth of what is normal at that bitrate, #218){}{}\n",
+        a.sizes.mean_bytes / 1000.0,
         a.sizes.normal_bytes / 1000.0,
         100.0 * a.sizes.shrunken,
         // Nothing in the telemetry tells a shrunken frame from one with little to send.
@@ -214,7 +230,7 @@ pub fn render(
         } else {
             ""
         },
-        if a.sizes.shrunken > 0.0 {
+        if a.sizes.shrunken > 1.0 {
             format!(
                 "\n- Total over the full-size frames only: p50 {} / p99 {} ms, over all frames p50 {} / p99 {} ms",
                 f2(a.total_full.map(|p| p.p50)),
@@ -681,6 +697,7 @@ mod tests {
             }],
             transport_outside: Some(p),
             sizes: FrameSizes {
+                mean_bytes: 9_354.0,
                 normal_bytes: 14_969.0,
                 shrunken: 0.0,
             },
@@ -747,6 +764,7 @@ mod tests {
                 },
             ],
             incomplete: vec!["no telemetry drop counter".into()],
+            not_comparable: None,
             stale: vec!["android_version".into()],
             info_changed: vec!["gpu_driver".into()],
             failed: vec!["cap:p99".into(), "capture".into()],
@@ -855,8 +873,9 @@ mod tests {
         };
         let none = md("gpu-bars", 0.0);
         assert!(
-            none.contains("- P-frame size (after warm-up): normal 15.0 KB, shrunken 0.0 % (")
-                && !none.contains("full-size frames only"),
+            none.contains(
+                "- P-frame size (after warm-up): mean 9.4 KB, normal 15.0 KB, shrunken 0.0 % ("
+            ) && !none.contains("full-size frames only"),
             "{none}"
         );
         let some = md("gpu-bars", 0.384);
@@ -866,6 +885,34 @@ mod tests {
             "{some}"
         );
         assert!(!some.contains("a desktop also") && md("desktop", 0.1).contains("a desktop also"));
+    }
+
+    #[test]
+    fn a_run_that_is_not_comparable_says_what_was_judged() {
+        let s = setup();
+        let md = |verdict| {
+            let mut g = gate(verdict);
+            g.incomplete.clear();
+            g.not_comparable = Some("not comparable: the mean".into());
+            g.failed = vec!["cap:p99".into()];
+            render(&run(&s), &[], &analysis(), None, &g, &quic_overhead(&[]))
+        };
+        let short = md(Verdict::Incomplete);
+        assert!(
+            short.contains("**Gate: INCOMPLETE, rerun needed: not comparable: the mean**")
+                && !short.contains("Only the SLO cap"),
+            "{short}"
+        );
+        for v in [Verdict::Unconfirmed, Verdict::Fail] {
+            let md = md(v);
+            assert!(
+                md.contains(
+                    "\nOnly the SLO cap was judged. The stages are not comparable: the mean\n"
+                ) && md.contains("worse (not gated)")
+                    && !md.contains("REGRESSED"),
+                "{md}"
+            );
+        }
     }
 
     #[test]
@@ -1151,7 +1198,7 @@ mod tests {
                 seconds: 120.0,
                 fps: 119.9,
                 max_min_rtt_us: 2_000,
-                sizes: FrameSizes::default(),
+                mean_p_bytes: 14_947.0,
                 guards: vec![guard(true), guard(true)],
                 setup: setup(),
             }],

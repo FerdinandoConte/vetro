@@ -443,12 +443,28 @@ mod tests {
     }
 
     #[test]
-    fn floor_and_tiny_changes() {
-        let mut rc = RateController::new(MAX, true);
-        let mut now = 0;
-        run(&mut rc, &mut now, 100, &fb(9_000, 0, 1));
-        assert_eq!(rc.bitrate_kbps(), MAX / 20);
-        // A zero-length interval probes nothing.
+    fn the_floor_does_not_follow_the_cap() {
+        for (cap, floor) in [
+            (500_000, 2_500),
+            (15_000, 2_500),
+            (2_500, 2_500),
+            (1_000, 1_000),
+        ] {
+            let mut rc = RateController::new(cap, true);
+            run(&mut rc, &mut 0, 100, &fb(9_000, 0, 1));
+            assert_eq!(rc.bitrate_kbps(), floor, "congested, cap {cap}");
+
+            let mut rc = RateController::new(cap, true);
+            rc.on_feedback(&fb(0, 0, cap), 0, cap);
+            for i in 1..100 {
+                rc.on_silence(i * FEEDBACK_TIMEOUT_US);
+            }
+            assert_eq!(rc.bitrate_kbps(), floor, "silent, cap {cap}");
+        }
+    }
+
+    #[test]
+    fn a_zero_length_interval_probes_nothing() {
         let mut rc = RateController::new(MAX, true);
         rc.on_feedback(&fb(5_000, 0, 40_000), 0, MAX);
         let zero = LinkFeedback {
@@ -456,8 +472,6 @@ mod tests {
             ..fb(0, 0, 40_000)
         };
         assert_eq!(rc.on_feedback(&zero, 10 * HOLD_US, MAX).bitrate_kbps, None);
-        // A tiny cap still has a usable floor.
-        assert_eq!(RateController::new(10, true).bitrate_kbps(), FLOOR_KBPS);
     }
 
     #[test]
@@ -483,10 +497,10 @@ mod tests {
         for i in 2..100 {
             rc.on_silence(last + i * FEEDBACK_TIMEOUT_US);
         }
-        assert_eq!(rc.bitrate_kbps(), MAX / 20);
+        assert_eq!(rc.bitrate_kbps(), 2_500);
         // A report restarts the timer.
         let back = last + 99 * FEEDBACK_TIMEOUT_US + HOLD_US;
-        rc.on_feedback(&fb(0, 0, MAX / 20), back, MAX / 20);
+        rc.on_feedback(&fb(0, 0, 2_500), back, 2_500);
         assert_eq!(rc.on_silence(back + FEEDBACK_TIMEOUT_US - 1), None);
         // Calm reports probe back up from the floor.
         let mut now = back;
@@ -815,21 +829,28 @@ mod tests {
             }
         }
 
-        /// Whatever the client reports, the bitrate stays in bounds and every applied step is
-        /// within the documented limits.
+        /// Whatever the client reports, in any order and with any silence, the bitrate stays
+        /// between the floor (or the cap, when that is lower) and the cap, and every applied
+        /// step is within the documented limits.
         #[test]
         fn any_trace_stays_bounded(
             live_retarget in any::<bool>(),
+            cap in prop_oneof![1_000u32..5_000, 1_000u32..=500_000],
             trace in proptest::collection::vec(
                 (0u32..=2_000_000, any::<i32>(), 0u16..=1000, any::<u32>(), 0u64..=3_000_000, any::<u32>()),
                 1..200,
             )
         ) {
-            let mut rc = RateController::new(MAX, live_retarget);
+            let mut rc = RateController::new(cap, live_retarget);
+            let bounds = cap.min(2_500)..=cap;
             let mut now = 0u64;
             for (interval_us, g, loss, rx, dt, sent) in trace {
                 now += dt;
+                if let Some(b) = rc.on_silence(now) {
+                    rc.set_live(b, now);
+                }
                 let before = rc.bitrate_kbps();
+                prop_assert!(bounds.contains(&before), "{} after silence", before);
                 let f = LinkFeedback {
                     interval_us,
                     delay_gradient_us: g,
@@ -842,7 +863,7 @@ mod tests {
                     rc.set_live(b, now);
                 }
                 let after = rc.bitrate_kbps();
-                prop_assert!((MAX / 20..=MAX).contains(&after));
+                prop_assert!(bounds.contains(&after), "{} after a report", after);
                 prop_assert!((FEC_MIN..=FEC_MAX).contains(&d.fec_percent));
                 prop_assert_eq!(d.bitrate_kbps.is_some(), after != before);
                 // Steps are measured against the internal target, which the applied value

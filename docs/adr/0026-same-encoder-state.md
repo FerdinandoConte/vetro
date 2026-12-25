@@ -1,9 +1,9 @@
 # ADR-0026: HIL runs that send frames of another size are not compared
 
-Status: Proposed · 2026-12-25 · Amends [ADR-0018](0018-hil-gate-rule.md) (one more condition for the gate and for the baseline; the rest stands)
+Status: Accepted · 2026-12-25 (owner) · Amends [ADR-0018](0018-hil-gate-rule.md) (one more condition for the gate and for the baseline; the rest stands)
 
 ## Context
-On the same moving `gpu-bars` picture, QSV sends P-frames of about 15 KB, or of 0.3 to 1.5 KB (#218). The small state begins with the first keyframe of a new encoder (stream start, bitrate change). In the runs looked at it ended with the next keyframe on the running encoder, but not every new encoder shows it, and at 7.5 Mbit/s run 997 got small again 40 frames after such a keyframe. The decoded picture is right in both states. The cause inside the encoder is not known. A bitrate cut makes the frames smaller too.
+On the same moving `gpu-bars` picture, QSV sends P-frames of about 15 KB, or of 0.3 to 1.5 KB (#218). The small state begins with the first keyframe of a new encoder (stream start, bitrate change). In the runs looked at it ended with the next keyframe on the running encoder, but not every new encoder shows it, and at 7.5 Mbit/s run 997 got small again 40 frames after such a keyframe. The decoded picture is right in both states. The cause inside the encoder is not known; FFmpeg's command line alone shows the same two states, and a keyframe forced on the running encoder starts the large one (#218). A bitrate cut makes the frames smaller too.
 
 Which state a run is in depends on when keyframes are requested, so mostly on losses. Three runs of 2026-12-25 had 0 %, 38 % and 47 % small P-frames. In run 991 a small frame was 2 datagrams and a full one 12. In runs 991 and 997 the median `total` was 3 to 4 ms lower on the small frames (#218). So a run can look faster, or hide a regression, with no change in the code.
 
@@ -37,4 +37,4 @@ Which state a run is in depends on when keyframes are requested, so mostly on lo
 
 **Quanto costa.** Circa 7 minuti per ogni prova in più, e non so quante ne serviranno. Il PC deve essere fermo da almeno 10 minuti e il tablet acceso e collegato. Nelle prove automatiche non devi toccare "Pair"; se una prova la lanci tu, sì. Se una modifica cambia apposta il peso delle immagini, ti chiederò di approvare la nuova base di confronto.
 
-**La domanda:** va bene questa regola? Consiglio: sì.
+**La decisione:** sì, del proprietario, il 25 dicembre 2026.

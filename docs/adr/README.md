@@ -29,4 +29,4 @@ One file per decision. Format: Status · Context · Decision · Consequences · 
 | [0023](0023-tethering-firewall-rule.md) | A firewall rule scoped to the tethering adapter replaces the Private profile step (amends 0022) |
 | [0024](0024-the-owners-monitor-moves-stay.md) | The owner's monitors go back to their places, unless the owner moved them (amends 0021) |
 | [0025](0025-add-the-virtual-monitor-to-the-present-layout.md) | The virtual monitor is added to the present layout, not turned on with Win+P's "Extend" (amends 0021) |
-| [0026](0026-same-encoder-state.md) | HIL runs that send frames of another size are not compared (amends 0018; Proposed) |
+| [0026](0026-same-encoder-state.md) | HIL runs that send frames of another size are not compared (amends 0018) |

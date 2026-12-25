@@ -297,7 +297,7 @@ async fn contract_status_settings_and_errors() {
     assert!(!s.pairing && s.session.is_none() && s.devices.is_empty());
 
     let settings = t.call(Request::SettingsGet).await.unwrap();
-    assert_eq!(settings["bitrate_kbps"], 50_000);
+    assert_eq!(settings["bitrate_kbps"], 15_000);
     let set = t
         .call(Request::SettingsSet {
             bitrate_kbps: 20_000,

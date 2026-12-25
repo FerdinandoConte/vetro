@@ -23,9 +23,9 @@ use vetro_protocol::messages::{Configure, Display, Profile};
 use vetro_transport::{Client, Identity};
 
 /// The engine's cap (`Configure` bitrate).
-const CAP_KBPS: u32 = 8_000;
+const CAP_KBPS: u32 = 24_000;
 /// Link capacity during the drop, on the wire (video + FEC + headers).
-const DROP_KBPS: u32 = 4_000;
+const DROP_KBPS: u32 = 12_000;
 const OPEN_KBPS: u32 = 1_000_000;
 /// When the capacity drops and comes back, after the first frame.
 const DROP_AT: Duration = Duration::from_secs(3);
@@ -284,7 +284,8 @@ async fn bitrate_follows_a_capacity_drop_and_recovery() {
         "no cut on an open link: {before}"
     );
     assert!(hi < DROP_KBPS, "under the dropped capacity: {hi}");
-    assert!(lo * 4 >= DROP_KBPS, "not collapsed: {lo}");
+    // Above the controller's floor (2,500), or this could not fail. CI runs settle at 6,600 to 9,000.
+    assert!(lo * 3 >= DROP_KBPS, "collapsed: {lo}");
     // Relative to where it settled: one cut more or less during the drop (scheduling noise)
     // moves the whole recovery, not its shape.
     assert!(

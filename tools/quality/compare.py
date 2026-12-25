@@ -1,17 +1,41 @@
-"""usage: python compare.py DIR REPEATS KBPS...   or   python compare.py --self-test
+"""usage: python compare.py DIR SCENE REPEATS KBPS...   or   python compare.py --self-test
 
-Decodes DIR/q_KBPS_REPEATS.hevc of the `quality` example and prints how close it is to its source, for the
-tables of docs/performance/picture-quality.md. Needs numpy, scipy, and an `ffmpeg` on PATH that reads HEVC files.
+Encodes a scene of source.py with the `quality` example at each bitrate, decodes it and prints how close it is
+to its source, for the tables of docs/performance/picture-quality.md. A stream already in DIR is not encoded
+again. Needs numpy, scipy, Pillow, and an `ffmpeg` on PATH that reads HEVC files.
 """
 
 import csv
+import os
 import subprocess
 import sys
 
 import numpy as np
 from scipy.ndimage import gaussian_filter
 
-from source import BH, BW, H, HH, W, psnr
+from source import SCENES, H, W, psnr
+
+ENCODER = os.path.abspath("target/release/examples/quality.exe")
+MOTION = 240  # pictures in one cycle's motion, 2 s
+
+
+def sequence(repeats):
+    """(cycle, moved, repeat) of every frame: the first picture and its repeat, then motion and repeats."""
+    frames = [(0, 0, 0), (0, 0, 1)]
+    for c in range(3):
+        frames += [(c, m, 0) for m in range(1, MOTION + 1)] + [(c, MOTION, r) for r in range(1, repeats + 1)]
+    return frames
+
+
+def encode(name, kbps, frames, picture):
+    p = subprocess.Popen([ENCODER, name, str(kbps)], stdin=subprocess.PIPE)
+    with p.stdin:
+        for c, m, repeat in frames:
+            if not repeat:
+                y, u, v = picture(c * MOTION + m)
+                data = y.tobytes() + np.stack([u, v], -1).tobytes()
+            p.stdin.write(data)
+    assert p.wait() == 0, "the encoder failed"
 
 
 def planes(data, w, h):
@@ -62,48 +86,45 @@ def decoded(path, wanted):
     assert not p.stdout.read(1) and p.wait() == 0, path
 
 
-def measure(out, kbps, repeats):
-    name = f"{out}/q_{kbps}_{repeats}"
+def measure(out, scene, repeats, kbps):
+    name = f"{out}/{scene}_{kbps}_{repeats}"
+    frames = sequence(repeats)
+    picture, areas = SCENES[scene]()
+    if not os.path.exists(name + ".hevc"):
+        encode(f"{out}/part", kbps, frames, picture)
+        for ext in (".csv", ".hevc"):
+            os.replace(f"{out}/part{ext}", name + ext)
     with open(name + ".csv", encoding="utf-8") as f:
-        rows = [{k: int(v) for k, v in r.items()} for r in csv.DictReader(f)]
-    with open(f"{out}/bg.nv12", "rb") as f:
-        background = planes(f.read(), W, H)
-    windows = {}
-    for px, py in ((0, 0), (1, 0), (0, 1), (1, 1)):
-        with open(f"{out}/win_{px}{py}.nv12", "rb") as f:
-            windows[px, py] = planes(f.read(), BW, BH)
+        rows = [(int(r["bytes"]), int(r["key"])) for r in csv.DictReader(f)]
+    sizes = [r[0] for r in rows]
+    assert len(rows) == len(frames) and sum(r[1] for r in rows) == 1, name
 
-    def compare(n, picture):
-        x, y = rows[n]["x"], rows[n]["y"]
-        bx, by = min(x & ~1, W - BW), min(y & ~1, H - BH)  # as in quality.rs
-        source = [p.copy() for p in background]
-        for p, w, s in zip(source, windows[x & 1, y & 1], (1, 2, 2)):
-            p[by // s : (by + BH) // s, bx // s : (bx + BW) // s] = w
-        text = np.zeros((H, W), bool)
-        text[:HH] = True
-        text[by : by + BH, bx : bx + BW] = True
-        return score(source, picture, [np.ones((H, W), bool), text])
-
-    # (cycle, frames moved, repeat): four pictures of each cycle's motion, then repeats.
-    frames = {(r["cycle"], r["moved"], r["repeat"]): r["frame"] for r in rows}
+    # Four pictures of each cycle's motion, then repeats.
+    number = {f: n for n, f in enumerate(frames)}
     moving = [(c, m, 0) for c in range(3) for m in (60, 120, 180, 240)]
-    after = [(c, 240, r) for c in (1, 2) for r in (1, 12, 60, 120) if r <= repeats]
-    wanted = sorted(frames[k] for k in moving + after)
-    result = {n: compare(n, picture) for n, picture in decoded(name + ".hevc", wanted)}
-    at = {k: result[frames[k]] for k in moving + after}
+    after = [(c, MOTION, r) for c in (1, 2) for r in (1, 12, 60, 120) if r <= repeats]
+    wanted = {number[f]: f for f in moving + after}
+    at = {}
+    for n, decoded_picture in decoded(name + ".hevc", sorted(wanted)):
+        c, m, _ = wanted[n]
+        step = c * MOTION + m
+        at[wanted[n]] = score(picture(step), decoded_picture, areas(step).values())
 
     # Settled motion only: not the first cycle, nor the first 0.2 s (24 frames) of each motion.
-    counted = [r["bytes"] for r in rows if r["cycle"] > 0 and r["repeat"] == 0 and r["moved"] > 24]
+    counted = [s for s, (c, m, r) in zip(sizes, frames) if c > 0 and r == 0 and m > 24]
     sent = np.mean(counted) * 8 * 120 / 1e6
-    whole, text = np.mean([at[k] for k in moving if k[0] > 0], axis=0)
-    cells = [f"{p:.1f} / {s:.3f}" for p, s in (whole[:2], whole[2:], text[:2], text[2:])]
-    print(f"{kbps / 1000:g} Mbit/s, {repeats} repeats, {sent:.1f} sent while moving")
-    print("  settled motion, whole luma, whole chroma, text luma, text chroma |", " | ".join(cells))
-    stops = [r for r in (0, 1, 12, 60, 120) if r <= repeats]
-    cells = [f"{r}: {np.mean([at[c, 240, r][1][0] for c in (1, 2)]):.1f}" for r in stops]
-    print("  text luma dB, motion stopped, by repeat |", " | ".join(cells))
-    cells = [f"{m / 120:g} s: {at[0, m, 0][1][0]:.1f}" for m in (60, 120, 180, 240)]
-    print("  text luma dB, after the first keyframe |", " | ".join(cells), flush=True)
+    print(f"{scene}, {kbps / 1000:g} Mbit/s, {repeats} repeats, {sent:.1f} sent while moving")
+    for i, area in enumerate(areas(0)):
+        y, ys, c, cs = np.mean([at[f][i] for f in moving if f[0] > 0], axis=0)
+        print(f"  {area}, settled motion, luma, chroma | {y:.1f} / {ys:.3f} | {c:.1f} / {cs:.3f}")
+        cells = []
+        for r in (0, 1, 12, 60, 120):
+            if r <= repeats:
+                y, ys = np.mean([at[c, MOTION, r][i][:2] for c in (1, 2)], axis=0)
+                cells.append(f"{r}: {y:.1f} / {ys:.3f}")
+        print(f"  {area}, motion stopped, luma by repeat |", " | ".join(cells))
+        cells = [f"{m / 120:g} s: {at[0, m, 0][i][0]:.1f} / {at[0, m, 0][i][1]:.3f}" for m in (60, 120, 180, 240)]
+        print(f"  {area}, after the first keyframe, luma |", " | ".join(cells), flush=True)
 
 
 def self_test():
@@ -133,5 +154,5 @@ if __name__ == "__main__":
     if sys.argv[1:] == ["--self-test"]:
         self_test()
     else:
-        for rate in map(int, sys.argv[3:]):
-            measure(sys.argv[1], rate, int(sys.argv[2]))
+        for rate in map(int, sys.argv[4:]):
+            measure(sys.argv[1], sys.argv[2], int(sys.argv[3]), rate)

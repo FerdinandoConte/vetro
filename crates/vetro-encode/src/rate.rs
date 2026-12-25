@@ -10,15 +10,16 @@
 //! - **App-limited** (sent less than half the target, e.g. a still screen): hold. The stream is
 //!   too small to have built the queue, so delay jitter or cross traffic must not cut it, and
 //!   an unused target is not probed up either. The next busy report decides.
-//! - **Overuse** (delay grew by [`OVERUSE_US`] or more, or loss before FEC reached
-//!   [`HEAVY_LOSS_PERMILLE`]): back off to [`BACKOFF`] × the lower of the target and the
-//!   received rate, never below half the target in one step. A cut opens a hold of
-//!   [`HOLD_US`] (no probing) and a ceiling at the rate the link delivered while congested:
+//! - **Overuse** (delay grew by [`OVERUSE_US`] or more, in one report or added up over several,
+//!   or loss before FEC reached [`HEAVY_LOSS_PERMILLE`]): back off to [`BACKOFF`] × the lower of
+//!   the target and the received rate, never below half the target in one step. A cut opens a
+//!   hold of [`HOLD_US`] (no probing) and a ceiling at the rate the link delivered while congested:
 //!   probing stops at [`CEILING_MARGIN`] × that ceiling for [`CEILING_US`].
 //! - **No compounding:** the next cut waits until the last one is live in the encoder and one
 //!   report interval has been measured at it (or [`ACTUATOR_TIMEOUT_US`] passed), and inside
-//!   the hold it also needs the signal in two reports in a row.
-//! - **Underuse** (delay shrank by [`OVERUSE_US`] or more): hold, the queue is draining.
+//!   the hold it also needs the signal twice, and between the two the added-up growth stays above 0.
+//! - **Unclear** (delay moved by [`UNSTEADY_US`] or more, either way): hold. Either the queue is
+//!   draining, or the next report tells a new queue from noise.
 //! - **Calm**: after the hold, probe up by [`PROBE_PER_S`] × the interval, at most
 //!   [`MAX_PROBE_STEP`] per report.
 //! - Moderate loss is Wi-Fi noise, not congestion: FEC covers it ([`fec_percent`]), the bitrate
@@ -39,8 +40,15 @@
 
 use vetro_protocol::messages::{LINK_FEEDBACK_INTERVAL_US, LinkFeedback};
 
-/// Queue growth over one report that counts as congestion.
-pub const OVERUSE_US: i32 = 2_000;
+/// Queue growth that counts as congestion, in one report or added up. The noise of a report on a
+/// healthy link reached 3.6 ms, and 4.6 ms added up over two at a stream start, before it went
+/// back: 0.4 ms of margin. A queue keeps growing (#184).
+pub const OVERUSE_US: i64 = 5_000;
+/// A delay change over one report, up or down, that stops probing.
+pub const UNSTEADY_US: u32 = 2_000;
+/// Forgotten from the added-up growth, as a share of the time: 1 ÷ this (1000 ppm). Two clocks
+/// drift apart by up to 500 ppm, which must not add up to a queue.
+const DRIFT_DIVISOR: u32 = 1_000;
 /// Loss before FEC (per mille) that counts as congestion even without a delay signal: above
 /// this the 25 % FEC ceiling is close to overwhelmed.
 pub const HEAVY_LOSS_PERMILLE: u16 = 100;
@@ -72,10 +80,9 @@ pub const FEEDBACK_TIMEOUT_US: u64 = 5 * LINK_FEEDBACK_INTERVAL_US as u64;
 /// FEC parity bounds on Wi-Fi (section 7).
 pub const FEC_MIN: u8 = 5;
 pub const FEC_MAX: u8 = 25;
-/// Lowest target, as a fraction of the cap.
-const MIN_FRACTION: u32 = 20;
-/// Absolute floor: below this a 4:2:0 desktop is unreadable anyway.
-const FLOOR_KBPS: u32 = 1_000;
+/// Lowest target, or the cap when the user sets less. The lowest bitrate whose picture was
+/// measured (docs/performance/picture-quality.md). The price is a queue on a link that carries less.
+const FLOOR_KBPS: u32 = 2_500;
 
 /// What a report changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,6 +108,9 @@ pub struct RateController {
     hold_until_us: u64,
     ceiling: Option<(f64, u64)>,
     last_overuse: bool,
+    /// Delay growth added up since the last overuse, app-limited report or silence cut, never
+    /// below 0.
+    rise_us: i64,
     fec_percent: u8,
     /// When the last report arrived (or the last silence back-off); `None` before the first.
     last_report_us: Option<u64>,
@@ -110,19 +120,19 @@ impl RateController {
     /// Starts at `max_kbps`, the configured cap (the bitrate sent in `Configure`).
     /// `live_retarget`: the encoder applies a change in place (`Backend::retargets_live`).
     pub fn new(max_kbps: u32, live_retarget: bool) -> Self {
-        let max = max_kbps.max(FLOOR_KBPS);
         Self {
-            target: f64::from(max),
-            applied: max,
+            target: f64::from(max_kbps),
+            applied: max_kbps,
             applied_us: 0,
-            live: max,
+            live: max_kbps,
             live_us: 0,
-            min: (max / MIN_FRACTION).max(FLOOR_KBPS),
-            max,
+            min: FLOOR_KBPS.min(max_kbps),
+            max: max_kbps,
             live_retarget,
             hold_until_us: 0,
             ceiling: None,
             last_overuse: false,
+            rise_us: 0,
             fec_percent: 10,
             last_report_us: None,
         }
@@ -156,12 +166,16 @@ impl RateController {
         };
         if f64::from(sent_kbps) * 2.0 < f64::from(self.applied) {
             self.last_overuse = false;
+            self.rise_us = 0;
             return decision(self, None);
         }
         let received = f64::from(fb.received_kbps);
         let interval = u64::from(fb.interval_us);
-        let overuse = fb.delay_gradient_us >= OVERUSE_US || fb.loss_permille >= HEAVY_LOSS_PERMILLE;
+        let rise = (self.rise_us + i64::from(fb.delay_gradient_us)).max(0);
+        self.rise_us = (rise - i64::from(fb.interval_us / DRIFT_DIVISOR)).max(0);
+        let overuse = rise >= OVERUSE_US || fb.loss_permille >= HEAVY_LOSS_PERMILLE;
         if overuse {
+            self.rise_us = 0;
             let measured_at_last_cut = (self.live == self.applied
                 && now_us >= self.live_us.saturating_add(interval))
                 || now_us >= self.applied_us.saturating_add(ACTUATOR_TIMEOUT_US);
@@ -181,8 +195,10 @@ impl RateController {
                 self.ceiling = Some((delivered, now_us.saturating_add(CEILING_US)));
             }
         } else {
-            self.last_overuse = false;
-            if fb.delay_gradient_us > -OVERUSE_US && now_us >= self.hold_until_us && interval > 0 {
+            // A queue still growing after an overuse keeps the signal: the next 5 ms may cut.
+            self.last_overuse &= self.rise_us > 0;
+            let steady = fb.delay_gradient_us.unsigned_abs() < UNSTEADY_US;
+            if steady && now_us >= self.hold_until_us && interval > 0 {
                 let secs = f64::from(fb.interval_us.min(1_000_000)) / 1e6;
                 let probed = self.target * (1.0 + (PROBE_PER_S * secs).min(MAX_PROBE_STEP));
                 self.target = match self.ceiling {
@@ -236,6 +252,7 @@ impl RateController {
             return None;
         }
         self.last_report_us = Some(now_us);
+        self.rise_us = 0;
         self.hold_until_us = now_us.saturating_add(HOLD_US);
         let base = self.target.min(f64::from(self.applied));
         self.target = (base * BACKOFF).max(f64::from(self.min));
@@ -424,12 +441,28 @@ mod tests {
     }
 
     #[test]
-    fn floor_and_tiny_changes() {
-        let mut rc = RateController::new(MAX, true);
-        let mut now = 0;
-        run(&mut rc, &mut now, 100, &fb(9_000, 0, 1));
-        assert_eq!(rc.bitrate_kbps(), MAX / 20);
-        // A zero-length interval probes nothing.
+    fn the_floor_does_not_follow_the_cap() {
+        for (cap, floor) in [
+            (500_000, 2_500),
+            (15_000, 2_500),
+            (2_500, 2_500),
+            (1_000, 1_000),
+        ] {
+            let mut rc = RateController::new(cap, true);
+            run(&mut rc, &mut 0, 100, &fb(9_000, 0, 1));
+            assert_eq!(rc.bitrate_kbps(), floor, "congested, cap {cap}");
+
+            let mut rc = RateController::new(cap, true);
+            rc.on_feedback(&fb(0, 0, cap), 0, cap);
+            for i in 1..100 {
+                rc.on_silence(i * FEEDBACK_TIMEOUT_US);
+            }
+            assert_eq!(rc.bitrate_kbps(), floor, "silent, cap {cap}");
+        }
+    }
+
+    #[test]
+    fn a_zero_length_interval_probes_nothing() {
         let mut rc = RateController::new(MAX, true);
         rc.on_feedback(&fb(5_000, 0, 40_000), 0, MAX);
         let zero = LinkFeedback {
@@ -437,8 +470,6 @@ mod tests {
             ..fb(0, 0, 40_000)
         };
         assert_eq!(rc.on_feedback(&zero, 10 * HOLD_US, MAX).bitrate_kbps, None);
-        // A tiny cap still has a usable floor.
-        assert_eq!(RateController::new(10, true).bitrate_kbps(), FLOOR_KBPS);
     }
 
     #[test]
@@ -464,10 +495,10 @@ mod tests {
         for i in 2..100 {
             rc.on_silence(last + i * FEEDBACK_TIMEOUT_US);
         }
-        assert_eq!(rc.bitrate_kbps(), MAX / 20);
+        assert_eq!(rc.bitrate_kbps(), 2_500);
         // A report restarts the timer.
         let back = last + 99 * FEEDBACK_TIMEOUT_US + HOLD_US;
-        rc.on_feedback(&fb(0, 0, MAX / 20), back, MAX / 20);
+        rc.on_feedback(&fb(0, 0, 2_500), back, 2_500);
         assert_eq!(rc.on_silence(back + FEEDBACK_TIMEOUT_US - 1), None);
         // Calm reports probe back up from the floor.
         let mut now = back;
@@ -655,6 +686,124 @@ mod tests {
         }
     }
 
+    /// With a 2 ms rise per report as the rule, a link 1 % too slow was never cut (#184): its
+    /// queue grew by 1 ms per report, to 200 ms in 20 s. The rises add up now.
+    #[test]
+    fn a_link_just_under_the_bitrate_is_cut_too() {
+        for (kbps, bound_s) in [(48_000.0, 0.017), (49_000.0, 0.011), (49_500.0, 0.009)] {
+            let (.., peak) = simulate(false, 200_000, |_| kbps, 20, 0);
+            eprintln!("{kbps} kbit/s link: {:.1} ms of queue", peak * 1e3);
+            assert!(peak <= bound_s, "{kbps} kbit/s: {peak:.4} s");
+        }
+    }
+
+    /// 45 Mbit/s, then 36.5 within the hold of the first cut. At the new bitrate the queue grows
+    /// by just under 5 ms per report; the second cut must not wait for the end of the hold.
+    #[test]
+    fn a_second_drop_inside_the_hold_is_cut_inside_the_hold() {
+        for (drop_us, bound_s) in [(200_000, 0.085), (400_000, 0.048)] {
+            let link = |now| if now <= drop_us { 45_000.0 } else { 36_500.0 };
+            let (.., peak) = simulate(false, 200_000, link, 20, 0);
+            eprintln!("second drop at {drop_us} us: {:.1} ms of queue", peak * 1e3);
+            assert!(peak <= bound_s, "second drop at {drop_us} us: {peak:.4} s");
+        }
+    }
+
+    /// Two clocks 500 ppm apart (Android slewing its clock) are not a queue.
+    #[test]
+    fn clock_drift_never_cuts() {
+        let mut rc = RateController::new(MAX, true);
+        assert!(run(&mut rc, &mut 0, 6_000, &fb(50, 0, MAX)).is_empty());
+    }
+
+    #[test]
+    fn a_rise_is_forgotten_after_an_app_limited_report_or_a_silence_cut() {
+        let rise = fb(3_000, 0, MAX);
+        let mut rc = RateController::new(MAX, true);
+        rc.on_feedback(&rise, 100_000, MAX);
+        rc.on_feedback(&fb(0, 0, 300), 200_000, 300);
+        let d = rc.on_feedback(&rise, 300_000, MAX);
+        assert_eq!(d.bitrate_kbps, None, "3 ms before the still screen");
+        // Without a break the same two rises are 6 ms.
+        let d = rc.on_feedback(&rise, 400_000, MAX);
+        assert_eq!(d.bitrate_kbps, Some(42_500));
+
+        let mut rc = RateController::new(MAX, true);
+        rc.on_feedback(&rise, 100_000, MAX);
+        assert_eq!(rc.on_silence(100_000 + FEEDBACK_TIMEOUT_US), Some(42_500));
+        rc.set_live(42_500, 600_000);
+        // After the hold and one interval at the new rate, so that a cut is allowed.
+        let d = rc.on_feedback(&rise, 600_000 + HOLD_US, 42_500);
+        assert_eq!(d.bitrate_kbps, None, "3 ms before the silence");
+    }
+
+    /// `(delay gradient in µs, sent, received kbit/s)` of one report.
+    type Recorded = (i32, u32, u32);
+
+    /// Feeds recorded reports to a controller whose cap is the bitrate of that moment; returns
+    /// the first report that cut.
+    fn first_cut(bitrate: u32, reports: &[Recorded]) -> Option<usize> {
+        let mut rc = RateController::new(bitrate, false);
+        reports
+            .iter()
+            .zip(1u64..)
+            .position(|(&(g, sent, received), i)| {
+                rc.on_feedback(&fb(g, 0, received), i * u64::from(TICK), sent)
+                    .bitrate_kbps
+                    .is_some()
+            })
+    }
+
+    /// #184: the reports around the 13 cuts without a queue, of the 17 in two tablet runs with a
+    /// moving window (2026-12-23, Wi-Fi, no loss). The fourth report cut in each: a rise of
+    /// 2.0–3.6 ms that did not go on.
+    #[test]
+    fn recorded_delay_noise_does_not_cut() {
+        #[rustfmt::skip]
+        let cuts: [(u32, [Recorded; 5]); 13] = [
+            (50000, [(0, 2240, 210), (-44382, 30364, 30929), (1896, 29616, 26791), (2817, 25053, 25342), (-940, 23688, 22581)]),
+            (25000, [(665, 19024, 22117), (-140, 24229, 20672), (-463, 22126, 22392), (2078, 18654, 21049), (-806, 17490, 18617)]),
+            (27501, [(969, 26032, 26017), (-1308, 24452, 26437), (-834, 24712, 22930), (2036, 20509, 20773), (-989, 22142, 21661)]),
+            (47408, [(-928, 35512, 33748), (-60, 30396, 31566), (177, 44141, 42756), (2077, 32544, 33378), (-1885, 39526, 37724)]),
+            (31709, [(123, 28944, 30991), (-806, 20978, 22115), (-556, 24482, 23664), (2498, 22933, 22415), (-1502, 25456, 23536)]),
+            (19052, [(140, 14446, 14239), (-22, 13875, 13624), (-632, 15926, 15412), (3578, 14401, 15123), (-3430, 14334, 12824)]),
+            (12854, [(3, 9954, 10119), (270, 12216, 13116), (-476, 13081, 12780), (2111, 12447, 11679), (-1860, 10213, 11349)]),
+            (9927, [(22, 9178, 9400), (-188, 7672, 7511), (244, 7876, 7689), (2358, 7271, 7493), (-2793, 9395, 8606)]),
+            (6369, [(1166, 4945, 4606), (-2190, 5595, 5555), (-361, 5322, 5240), (2208, 5596, 5417), (-1408, 6632, 6301)]),
+            (50000, [(1617, 37196, 38868), (-559, 41202, 38990), (-381, 33162, 36146), (2708, 29707, 32485), (-1426, 36468, 32897)]),
+            (32846, [(-1133, 21925, 20774), (581, 24789, 26568), (-435, 24773, 25244), (2803, 26422, 24455), (-2441, 27539, 27558)]),
+            (23232, [(-378, 19818, 18221), (-269, 19084, 20024), (288, 18300, 17200), (2945, 16301, 18363), (-3288, 17464, 15803)]),
+            (23621, [(53, 21097, 20961), (589, 22058, 22589), (-1959, 21448, 21117), (2389, 17629, 18219), (-134, 22733, 23712)]),
+        ];
+        for (bitrate, reports) in &cuts {
+            assert_eq!(
+                first_cut(*bitrate, reports),
+                None,
+                "{bitrate} kbit/s: {reports:?}"
+            );
+        }
+    }
+
+    /// The other 4 cuts of those runs: frames queued for 23–41 ms. Each is cut at the first
+    /// report of the rise, the same one as with the 2 ms rule before #184.
+    #[test]
+    fn a_recorded_queue_is_cut_at_the_first_report() {
+        #[rustfmt::skip]
+        let cuts: [(u32, [Recorded; 5], usize); 4] = [
+            (27612, [(944, 26697, 22722), (8373, 20152, 17232), (-2856, 21309, 28099), (6182, 29309, 20498), (2681, 25466, 25909)], 1),
+            (17423, [(7070, 15694, 11787), (-7797, 12830, 18697), (-1350, 15925, 12495), (6660, 17290, 19318), (-3084, 17879, 17207)], 0),
+            (17444, [(905, 15563, 18585), (-1504, 11650, 12441), (655, 15914, 6999), (16554, 16594, 21059), (-9840, 16771, 17359)], 3),
+            (14827, [(1472, 14881, 11298), (-990, 11976, 15760), (8437, 15824, 9976), (11837, 11941, 14463), (1736, 11546, 3414)], 2),
+        ];
+        for (bitrate, reports, at) in &cuts {
+            assert_eq!(
+                first_cut(*bitrate, reports),
+                Some(*at),
+                "{bitrate} kbit/s: {reports:?}"
+            );
+        }
+    }
+
     #[test]
     fn recovery_after_the_link_widens_is_bounded() {
         // 10 Mbit/s for 10 s, then 40 Mbit/s: back near the new capacity within 45 s.
@@ -664,21 +813,42 @@ mod tests {
     }
 
     proptest! {
-        /// Whatever the client reports, the bitrate stays in bounds and every applied step is
-        /// within the documented limits.
+        /// Noise never adds up to a cut: the sum is at most the delay now minus its lowest value.
+        #[test]
+        fn a_delay_within_a_5_ms_band_never_cuts(
+            live_retarget in any::<bool>(),
+            delays in proptest::collection::vec(0..OVERUSE_US as i32, 2..300),
+        ) {
+            let mut rc = RateController::new(MAX, live_retarget);
+            for (d, i) in delays.windows(2).zip(1u64..) {
+                let report = fb(d[1] - d[0], 0, MAX);
+                let cut = rc.on_feedback(&report, i * u64::from(TICK), MAX).bitrate_kbps;
+                prop_assert_eq!(cut, None, "report {}", i);
+            }
+        }
+
+        /// Whatever the client reports, in any order and with any silence, the bitrate stays
+        /// between the floor (or the cap, when that is lower) and the cap, and every applied
+        /// step is within the documented limits.
         #[test]
         fn any_trace_stays_bounded(
             live_retarget in any::<bool>(),
+            cap in prop_oneof![1_000u32..5_000, 1_000u32..=500_000],
             trace in proptest::collection::vec(
                 (0u32..=2_000_000, any::<i32>(), 0u16..=1000, any::<u32>(), 0u64..=3_000_000, any::<u32>()),
                 1..200,
             )
         ) {
-            let mut rc = RateController::new(MAX, live_retarget);
+            let mut rc = RateController::new(cap, live_retarget);
+            let bounds = cap.min(2_500)..=cap;
             let mut now = 0u64;
             for (interval_us, g, loss, rx, dt, sent) in trace {
                 now += dt;
+                if let Some(b) = rc.on_silence(now) {
+                    rc.set_live(b, now);
+                }
                 let before = rc.bitrate_kbps();
+                prop_assert!(bounds.contains(&before), "{} after silence", before);
                 let f = LinkFeedback {
                     interval_us,
                     delay_gradient_us: g,
@@ -691,7 +861,7 @@ mod tests {
                     rc.set_live(b, now);
                 }
                 let after = rc.bitrate_kbps();
-                prop_assert!((MAX / 20..=MAX).contains(&after));
+                prop_assert!(bounds.contains(&after), "{} after a report", after);
                 prop_assert!((FEC_MIN..=FEC_MAX).contains(&d.fec_percent));
                 prop_assert_eq!(d.bitrate_kbps.is_some(), after != before);
                 // Steps are measured against the internal target, which the applied value

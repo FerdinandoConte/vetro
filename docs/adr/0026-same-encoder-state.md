@@ -18,7 +18,7 @@ Which state a run is in depends on when keyframes are requested, so mostly on lo
 6. The summary also shows the share of small ("shrunken") P-frames and `total` over the full-size frames. They explain a run; they never gate. The definition is in `tools/hil/README.md`.
 
 ## Consequences
-- **Cost:** machine time for the reruns, about 7 minutes each (the interval between the unattended runs of 2026-12-25). The unattended runs pair by themselves. How often a rerun is needed is not known: at a cap of 15 Mbit/s with the PC idle two of five runs would not have been comparable, both also NOISY, and none of the nine valid runs of that day. With random losses a run can be not comparable several times in a row.
+- **Cost:** machine time for the reruns, about 7 minutes each (the interval between the unattended runs of 2026-12-25). The PC must have been idle for 10 minutes and the tablet on and connected. The unattended runs pair by themselves with a local script; `run-hil.ps1` itself still asks for the Pair tap. How often a rerun is needed is not known: at a cap of 15 Mbit/s with the PC idle two of five runs would not have been comparable, both also NOISY, and none of the nine valid runs of that day. With random losses a run can be not comparable several times in a row.
 - An encoder change that makes frames over 10 % smaller, for the same picture, needs a new baseline. That is wanted: the network then carries another load.
 - Without a baseline nothing is compared, and the figures are only shown.
 - The schema stays 2: no baseline has been written yet.
@@ -31,10 +31,10 @@ Which state a run is in depends on when keyframes are requested, so mostly on lo
 - **Always put the encoder in the same state** (a forced keyframe after each new encoder): changes the product, or measures something the product does not do. Discussed in PR #219, not decided here.
 
 ## Per il proprietario
-**Il problema.** Per misurare la velocità facciamo scorrere sempre lo stesso disegno. A volte il codificatore video del PC lo spedisce con immagini circa 30 volte più leggere. Il disegno arriva giusto, ma il viaggio è più corto: la prova sembra più veloce di 3 o 4 millesimi di secondo senza che il programma sia migliorato. Così potremmo anche non accorgerci di un peggioramento.
+**Il problema.** Per misurare la velocità facciamo scorrere sempre lo stesso disegno. A volte il codificatore video del PC lo spedisce con immagini circa 30 volte più leggere. Il disegno arriva giusto, ma quelle immagini arrivano 3 o 4 millesimi di secondo prima, senza che il programma sia migliorato. Così la prova sembra più veloce, e potremmo non accorgerci di un peggioramento.
 
 **Che cosa cambia.** Se il peso medio delle immagini è diverso di oltre il 10 % da quello della base di confronto, la prova non vale come "superata" e si ripete. Il limite fisso (30 ms di solito e 80 ms nel caso peggiore su 100, via Wi-Fi) conta comunque: chi lo supera non passa. Se anche la ripetizione è diversa, si prova la versione di prima, per capire se dipende dalla modifica o dal PC.
 
-**Quanto costa.** Tempo del computer: circa 7 minuti per ogni prova in più. Le prove senza di te si collegano da sole, quindi non devi toccare il tablet. Non so quante volte servirà ripetere.
+**Quanto costa.** Circa 7 minuti per ogni prova in più, e non so quante ne serviranno. Il PC deve essere fermo da almeno 10 minuti e il tablet acceso e collegato. Nelle prove automatiche non devi toccare "Pair"; se una prova la lanci tu, sì. Se una modifica cambia apposta il peso delle immagini, ti chiederò di approvare la nuova base di confronto.
 
 **La domanda:** va bene questa regola? Consiglio: sì.

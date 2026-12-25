@@ -205,7 +205,8 @@ the error is constant within a session and differs between sessions. The summary
    10 %. Then only check A counts: over the cap the run is UNCONFIRMED or FAIL as below, under it
    INCOMPLETE. INCOMPLETE is not a pass: the PR does not merge on it. If the rerun is not comparable
    again, run main's commit once against the same baseline. Refresh the baseline only if main is not
-   comparable either; if main is, the PR changed the frame sizes and has to explain it.
+   comparable either; if main is, the PR changed the frame sizes and has to explain it. A wanted
+   change needs a new baseline in that PR, approved by the owner.
 6. **Check A**, the SLO cap: `total` p99 above 40 ms (USB) / 80 ms (Wi-Fi) or p50 above 20 / 30 ms
    fails (`cap:p99`, `cap:p50`), whatever the baseline says; a missing `total` fails both.
    **Check B**, per stage with a baseline value: Δ = run p99 − baseline p99 fails when

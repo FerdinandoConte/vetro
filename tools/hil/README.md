@@ -172,7 +172,10 @@ the error is constant within a session and differs between sessions. The summary
 `vetro-hil`'s, which `run-hil.ps1` maps 1 → 10 and 3 → 11):
 1. **NOISY**: either idle-guard check (before the benches, after the session) is not `bench_ok`.
    Nothing is gated, exit 0 (exit 3 with `--confirm`: a noisy rerun does not count, repeat it).
-2. Only `gpu-bars` runs gate; USB runs are reported, not gated, until M1-14 (`USB_GATES`).
+2. Only `gpu-bars` runs gate; USB runs are reported, not gated, until M1-14 (`USB_GATES`). `gpu-bars`
+   sends about 14 Mbit/s: app-limited at the cap of 50 used until #184, not at 15 or 25. Do not compare
+   older `gpu-bars` results directly with new ones. The cap is not a setup key: a new default cap needs
+   a new baseline.
 3. **INCOMPLETE** (rerun, exit 3) when a telemetry drop counter is missing (engine or app older
    than ADR-0018).
 4. **STALE BASELINE** (exit 3, refresh the baseline): a setup key differs from the baseline's. It
@@ -254,8 +257,8 @@ Times are ms.
 ## A stream that fills the bitrate (`-Pattern gpu-noise`, #184)
 
 `gpu-bars` needs about 14 Mbit/s. Until #184 the cap was 50, so every report was app-limited and a run
-could not show what rate control does with a video or a game. At today's default cap of 15 it is not
-app-limited any more: rate control can act in `gpu-bars` runs too. `gpu-noise` draws the same way, at the same size and
+could not show what rate control does with a video or a game. At a cap of 15 (today's
+default) or 25 it is not app-limited: rate control can act in `gpu-bars` runs too. `gpu-noise` draws the same way, at the same size and
 rate: eight pictures uploaded once, one GPU copy per frame. The copy costs the same; encoding,
 sending and decoding cost more, because there is more to encode. Each picture is noise of 16 grey levels around mid-grey, fixed by
 the frame number, so every run shows the same pictures and no picture helps to predict the next. On

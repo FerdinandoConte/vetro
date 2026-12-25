@@ -80,10 +80,9 @@ pub const FEEDBACK_TIMEOUT_US: u64 = 5 * LINK_FEEDBACK_INTERVAL_US as u64;
 /// FEC parity bounds on Wi-Fi (section 7).
 pub const FEC_MIN: u8 = 5;
 pub const FEC_MAX: u8 = 25;
-/// Lowest target, as a fraction of the cap.
-const MIN_FRACTION: u32 = 20;
-/// Absolute floor: below this a 4:2:0 desktop is unreadable anyway.
-const FLOOR_KBPS: u32 = 1_000;
+/// Lowest target, or the cap when the user sets less. The lowest bitrate whose picture was
+/// measured (docs/performance/picture-quality.md). The price is a queue on a link that carries less.
+const FLOOR_KBPS: u32 = 2_500;
 
 /// What a report changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,15 +120,14 @@ impl RateController {
     /// Starts at `max_kbps`, the configured cap (the bitrate sent in `Configure`).
     /// `live_retarget`: the encoder applies a change in place (`Backend::retargets_live`).
     pub fn new(max_kbps: u32, live_retarget: bool) -> Self {
-        let max = max_kbps.max(FLOOR_KBPS);
         Self {
-            target: f64::from(max),
-            applied: max,
+            target: f64::from(max_kbps),
+            applied: max_kbps,
             applied_us: 0,
-            live: max,
+            live: max_kbps,
             live_us: 0,
-            min: (max / MIN_FRACTION).max(FLOOR_KBPS),
-            max,
+            min: FLOOR_KBPS.min(max_kbps),
+            max: max_kbps,
             live_retarget,
             hold_until_us: 0,
             ceiling: None,

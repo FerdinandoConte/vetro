@@ -18,11 +18,11 @@ Which state a run is in depends on when keyframes are requested, so mostly on lo
 6. The summary also shows the share of small ("shrunken") P-frames and `total` over the full-size frames. They explain a run; they never gate. The definition is in `tools/hil/README.md`.
 
 ## Consequences
-- **Cost:** machine time for the reruns, about 7 minutes each (the interval between the unattended runs of 2026-12-25). The unattended runs pair by themselves. How often a rerun is needed is not known; with random losses a run can be not comparable several times in a row.
+- **Cost:** machine time for the reruns, about 7 minutes each (the interval between the unattended runs of 2026-12-25). The unattended runs pair by themselves. How often a rerun is needed is not known: at a cap of 15 Mbit/s with the PC idle two of five runs would not have been comparable, both also NOISY, and none of the nine valid runs of that day. With random losses a run can be not comparable several times in a row.
 - An encoder change that makes frames over 10 % smaller, for the same picture, needs a new baseline. That is wanted: the network then carries another load.
 - Without a baseline nothing is compared, and the figures are only shown.
 - The schema stays 2: no baseline has been written yet.
-- **The 10 %:** @@MARGIN@@
+- **The 10 %:** a judgement call, checked on the runs of 2026-12-25. The nine valid ones (main, and PR #207 at 15 and 25 Mbit/s) have the same mean, 14,947.5 B; 991 and 997 are 38 and 47 % below it. A run with up to about 10 % of small frames is still compared.
 
 ## Alternatives
 - **Compare the share of shrunken frames** (the first version of this proposal): does not notice a cut to 7.5 Mbit/s with frames of 3 KB, five times smaller than before it.

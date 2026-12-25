@@ -1,28 +1,40 @@
-# ADR-0026: HIL runs in different encoder states are not compared
+# ADR-0026: HIL runs that send frames of another size are not compared
 
-Status: Proposed · 2026-12-25 · Amends [ADR-0018](0018-hil-gate-rule.md) (one more completeness condition, for the gate and for the baseline; the rest stands)
+Status: Proposed · 2026-12-25 · Amends [ADR-0018](0018-hil-gate-rule.md) (one more condition for the gate and for the baseline; the rest stands)
 
 ## Context
-On the same moving `gpu-bars` picture, QSV sends P-frames of about 15 KB, or of 0.3 to 1.5 KB (#218). The small state begins with the first keyframe of a new encoder (stream start, bitrate change). In the runs looked at it ended with the next keyframe on the running encoder, but not every new encoder shows it, and at 7.5 Mbit/s run 997 got small again 40 frames after such a keyframe. The decoded picture is right in both states. The cause inside the encoder is not known.
+On the same moving `gpu-bars` picture, QSV sends P-frames of about 15 KB, or of 0.3 to 1.5 KB (#218). The small state begins with the first keyframe of a new encoder (stream start, bitrate change). In the runs looked at it ended with the next keyframe on the running encoder, but not every new encoder shows it, and at 7.5 Mbit/s run 997 got small again 40 frames after such a keyframe. The decoded picture is right in both states. The cause inside the encoder is not known. A bitrate cut makes the frames smaller too.
 
 Which state a run is in depends on when keyframes are requested, so mostly on losses. Three runs of 2026-12-25 had 0 %, 38 % and 47 % small P-frames. In run 991 a small frame was 2 datagrams and a full one 12. In runs 991 and 997 the median `total` was 3 to 4 ms lower on the small frames (#218). So a run can look faster, or hide a regression, with no change in the code.
 
 ## Decision
-1. **Normal size:** the p95 of a run's P-frames after the warm-up. A P-frame is *shrunken* when it is under a fifth of the normal size, or under a fifth of the bitrate's budget per frame (bitrate / frame rate) if a cut made that smaller. The definition is relative to the run, so it holds at any bitrate cap, and a pattern whose frames are all small has none.
-2. **Gate:** a run is INCOMPLETE (rerun, neither pass nor fail) when its share of shrunken P-frames differs from the baseline's by more than 5 percentage points, or when one of the two normal sizes is under a fifth of the other. The second condition finds a run with only shrunken frames, whose share is 0.
-3. **Baseline:** the same comparison with the first of the five runs. A run that fails it is refused. Each run's normal size and share are kept in `bench/baseline.json`.
-4. The summary always shows the normal size and the share, and `total` over the full-size frames when the share is not 0. That figure never gates.
+1. **Not comparable:** a run whose mean P-frame size after the warm-up differs from the baseline's by more than 10 %. This one number covers small frames, a run with nothing else, and bitrate cuts.
+2. **Gate:** in such a run the stages are not judged (check B). **The SLO cap (check A) still counts:** over the cap the run is UNCONFIRMED, and FAIL when the rerun is over the same cap, as in ADR-0018. Under the cap it is INCOMPLETE. It never passes, and as the confirming rerun it does not excuse the first failure.
+3. **INCOMPLETE is not a pass.** A PR whose run stays INCOMPLETE does not merge.
+4. **If a rerun is not comparable again,** main's commit runs once against the same baseline, as ADR-0018 does after a setup change.
+   - Main is not comparable either: the setup moved, and the baseline is refreshed.
+   - Main is comparable: the PR changed the frame sizes and has to explain it. There is no refresh to make it pass. A wanted change is handled like ADR-0018's deliberate slowdown: the PR carries the new baseline, and the owner approves it there.
+5. **Baseline:** each run is compared the same way with the first of the five, and refused if it differs. `bench/baseline.json` keeps each run's mean size.
+6. The summary also shows the share of small ("shrunken") P-frames and `total` over the full-size frames. They explain a run; they never gate. The definition is in `tools/hil/README.md`.
 
 ## Consequences
-- A gate run or a baseline can need more reruns, each with a Pair tap. How many is not known.
-- A change that puts every run in another state is INCOMPLETE every time, never PASS. Then a new baseline is needed, like after a setup change.
-- The SLO cap (check A) does not apply to such a run either, as for every incomplete run.
-- Without a baseline nothing is compared: the share is only shown.
+- **Cost:** machine time for the reruns, about 7 minutes each (the interval between the unattended runs of 2026-12-25). The unattended runs pair by themselves. How often a rerun is needed is not known; with random losses a run can be not comparable several times in a row.
+- An encoder change that makes frames over 10 % smaller, for the same picture, needs a new baseline. That is wanted: the network then carries another load.
+- Without a baseline nothing is compared, and the figures are only shown.
 - The schema stays 2: no baseline has been written yet.
-- The 5 points and the fifth are judgement calls. In the three runs the sizes fall in two groups with almost nothing between 1.5 and 3.5 KB, so the fifth (3 KB at full bitrate) is not critical there.
+- **The 10 %:** @@MARGIN@@
 
 ## Alternatives
-- **Compare only the full-size frames.** They are a selection: a small frame also empties the queue for the next one, and a run with half of them has other rate control inputs.
-- **An absolute size limit:** wrong at another cap, resolution or pattern.
-- **The median as the normal size:** wrong as soon as over half of the frames are shrunken; run 997 had 47 %.
-- **Put the encoder always in the same state** (a forced keyframe after each new encoder): changes the product, or measures something the product does not do. Discussed in the PR, not decided here.
+- **Compare the share of shrunken frames** (the first version of this proposal): does not notice a cut to 7.5 Mbit/s with frames of 3 KB, five times smaller than before it.
+- **Compare only the full-size frames:** they are a selection. A small frame also empties the queue for the next one.
+- **Leave out the SLO cap too:** a run over 80 ms with smaller frames is a clear failure, and ADR-0018 applies the cap whatever the baseline says.
+- **Always put the encoder in the same state** (a forced keyframe after each new encoder): changes the product, or measures something the product does not do. Discussed in PR #219, not decided here.
+
+## Per il proprietario
+**Il problema.** Per misurare la velocità facciamo scorrere sempre lo stesso disegno. A volte il codificatore video del PC lo spedisce con immagini circa 30 volte più leggere. Il disegno arriva giusto, ma il viaggio è più corto: la prova sembra più veloce di 3 o 4 millesimi di secondo senza che il programma sia migliorato. Così potremmo anche non accorgerci di un peggioramento.
+
+**Che cosa cambia.** Se il peso medio delle immagini è diverso di oltre il 10 % da quello della base di confronto, la prova non vale come "superata" e si ripete. Il limite fisso (30 ms di solito e 80 ms nel caso peggiore su 100, via Wi-Fi) conta comunque: chi lo supera non passa. Se anche la ripetizione è diversa, si prova la versione di prima, per capire se dipende dalla modifica o dal PC.
+
+**Quanto costa.** Tempo del computer: circa 7 minuti per ogni prova in più. Le prove senza di te si collegano da sole, quindi non devi toccare il tablet. Non so quante volte servirà ripetere.
+
+**La domanda:** va bene questa regola? Consiglio: sì.

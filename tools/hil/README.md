@@ -127,15 +127,14 @@ the error is constant within a session and differs between sessions. The summary
   the tablet's, from `adb shell cmd wifi status`; only the frequency number is kept, never the
   network name or an address;
 - **SLO cap**: `total`'s p50 and p99 against ADR-0012's SLOs;
-- **P-frame size** (#218, ADR-0026): the normal size (p95 of the P-frames after the warm-up) and the
-  share of **shrunken** ones: under a fifth of the normal size, or of the bitrate's budget per frame
-  (bitrate / frame rate) where a cut made that smaller. QSV sends such frames for the same moving
-  picture after the first keyframe of some new encoders. Both limits come from the run itself, so
-  they hold at any cap, and a pattern with only small frames has none. With `-Pattern desktop` small
-  frames also mean that little changed. A run with **only** shrunken frames shows 0 % and a small
-  normal size (0.5 KB instead of 15 for `gpu-bars`). When the share is not 0, a second line gives
-  `total` over the full-size frames, beside that over all frames: for reading, never gated. Compare
-  two runs only when both figures are similar;
+- **P-frame size** after the warm-up (#218, ADR-0026): the **mean**, which decides whether a run is
+  comparable; the **normal** size (p95); and the share of **shrunken** frames: under a fifth of the
+  normal size, or of the bitrate's budget per frame (bitrate / frame rate) where a cut made that
+  smaller. QSV sends such frames for the same moving picture after the first keyframe of some new
+  encoders. Both limits come from the run itself, so they hold at any cap, and a pattern with only
+  small frames has none. With `-Pattern desktop` small frames also mean that little changed. When
+  the share is not 0, a second line gives `total` over the full-size frames, beside that over all
+  frames. Only the mean gates; the rest explains a run;
 - **clock sync**: drift (ppm) and the error of the client's live estimate (minimum-RTT sample of
   the last 8, up to 8 s old) against the fit, versus the < 0.5 ms USB target;
 - **queueing**: transport minus its fastest frame, an upper bound of the host send-queue delay;
@@ -198,10 +197,12 @@ the error is constant within a session and differs between sessions. The summary
    baseline's; client records under 98 % of the host frames after the warm-up; or a gated stage (a
    stage with a baseline value, and always `total`) with values for under 98 % of the frames it can
    have (host frames for capture/encode/send, matched frames for the others). A stage with no
-   value at all is not incomplete: it fails below. Also **not comparable** (ADR-0026): the share of
-   shrunken P-frames differs from the baseline's by more than 5 points, or one normal P-frame size
-   is under a fifth of the other. If a rerun says the same again, the change moved the encoder to
-   another state: the baseline needs a refresh.
+   value at all is not incomplete: it fails below.
+   **Not comparable** (ADR-0026): the mean P-frame size differs from the baseline's by more than
+   10 %. Then only check A counts: over the cap the run is UNCONFIRMED or FAIL as below, under it
+   INCOMPLETE. INCOMPLETE is not a pass: the PR does not merge on it. If the rerun is not comparable
+   again, run main's commit once against the same baseline. Refresh the baseline only if main is not
+   comparable either; if main is, the PR changed the frame sizes and has to explain it.
 6. **Check A**, the SLO cap: `total` p99 above 40 ms (USB) / 80 ms (Wi-Fi) or p50 above 20 / 30 ms
    fails (`cap:p99`, `cap:p50`), whatever the baseline says; a missing `total` fails both.
    **Check B**, per stage with a baseline value: Δ = run p99 − baseline p99 fails when
@@ -235,13 +236,14 @@ tablet model, the commit and the setup fields only (no serial number or address)
 <failing.json>]`. `vetro-hil --write-baseline bench/baseline.json --baseline bench/baseline.json
 --run <dir>` × 5 writes the baseline. It refuses (exit 2, with every reason) a NOISY run, an
 incomplete one (including drops > 0 or no drop counter), another pattern than `gpu-bars`, mixed
-transports, mixed commits, a `-dirty` commit, setup keys that differ between runs, or shrunken
-P-frames that do not match the first run's (ADR-0026); with fewer
+transports, mixed commits, a `-dirty` commit, setup keys that differ between runs, or a mean
+P-frame size over 10 % away from the first run's (ADR-0026); with fewer
 than five runs that all qualify it writes nothing (exit 3), which is how `-UpdateBaseline` checks
 each new run. Runs from before the drop counter (all runs up to 2026-12-20) are refused, with no
 override: ADR-0018 makes the counter a precondition of the first baseline. The new baseline's
 summary marks each stage whose p99 rose by more than the previous T: the owner approves those in
-the PR.
+the PR. If the second and the third run are both refused as not comparable with the first, the first
+one is probably the odd one: stop and start again.
 
 `bench/baseline.json`, schema 2 (schema 1 is refused, never migrated):
 
@@ -258,7 +260,7 @@ the PR.
     },
     "runs": [
       { "date": "…", "commit": "abc1234", "seconds": 122.0, "fps": 117.1, "max_min_rtt_us": 3015,
-        "sizes": { "normal_bytes": 14969.0, "shrunken": 0.0 },
+        "mean_p_bytes": 14947.5,
         "guards": [ { "idle_minutes": 22.5, "on_ac": true, "cpu_load_pct": 5.0, "free_ram_gb": 7.0, "policy": { "bench_ok": true } } ],
         "setup": { "keys": { "windows_build": "10.0.26300", "android_version": "16", "wifi_band": "5 GHz" },
                    "info": { "windows_ubr": "…", "gpu_driver": "…", "android_fingerprint": "…", "wifi_frequency_mhz": "5180" } } }

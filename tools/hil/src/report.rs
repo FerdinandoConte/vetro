@@ -86,7 +86,7 @@ pub fn render(
     let transport = transport_name(run.transport);
     let verdict = g.verdict;
     let valid = verdict != Verdict::Noisy;
-    let apart = g.not_comparable.as_deref().filter(|w| w.is_empty());
+    let apart = g.not_comparable.as_deref();
     let gated = apart.is_none()
         && matches!(
             verdict,
@@ -230,7 +230,7 @@ pub fn render(
         } else {
             ""
         },
-        if a.sizes.shrunken > 1.0 {
+        if a.sizes.shrunken > 0.0 {
             format!(
                 "\n- Total over the full-size frames only: p50 {} / p99 {} ms, over all frames p50 {} / p99 {} ms",
                 f2(a.total_full.map(|p| p.p50)),

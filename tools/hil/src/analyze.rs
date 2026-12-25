@@ -301,9 +301,9 @@ fn episodes(session: u32, first_us: u64, frames: &[(u64, f64)]) -> (Vec<Episode>
 }
 
 /// A P-frame under this part of the size expected of it is shrunken (#218).
-pub const SHRUNKEN: f64 = 0.0;
+pub const SHRUNKEN: f64 = 0.2;
 /// Two runs whose mean P-frame sizes differ by more than this are not compared (ADR-0026).
-pub const MEAN_MARGIN: f64 = f64::INFINITY;
+pub const MEAN_MARGIN: f64 = 0.10;
 
 /// The sizes of a run's P-frames after the warm-up. On the same moving picture QSV sends either
 /// normal frames or, after a new encoder's first keyframe, frames about 30 times smaller (#218).

@@ -300,6 +300,65 @@ fn episodes(session: u32, first_us: u64, frames: &[(u64, f64)]) -> (Vec<Episode>
     (list.collect(), outside)
 }
 
+/// A P-frame under this part of the size expected of it is shrunken (#218).
+pub const SHRUNKEN: f64 = 0.2;
+/// Two runs whose mean P-frame sizes differ by more than this are not compared (ADR-0026).
+pub const MEAN_MARGIN: f64 = 0.10;
+
+/// The sizes of a run's P-frames after the warm-up. On the same moving picture QSV sends either
+/// normal frames or, after a new encoder's first keyframe, frames about 30 times smaller (#218).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct FrameSizes {
+    /// What the gate and the baseline writer compare.
+    pub mean_bytes: f64,
+    /// p95 of the P-frames: the normal size as long as 5 % of them are not shrunken.
+    pub normal_bytes: f64,
+    /// Share (0 to 1) of the P-frames under [`SHRUNKEN`] × the normal size, or × the bitrate's
+    /// budget per frame where a cut made that smaller. For information only.
+    pub shrunken: f64,
+}
+
+/// Why a run with this mean P-frame size is not compared with `base`, the size of `whose` run.
+fn not_comparable(run: f64, base: f64, whose: &str) -> Option<String> {
+    ((run - base).abs() > MEAN_MARGIN * base).then(|| {
+        format!(
+            "not comparable: the mean P-frame is {run:.0} B, {whose} {base:.0} B (over {:.0} % apart, ADR-0026)",
+            100.0 * MEAN_MARGIN
+        )
+    })
+}
+
+/// The frame sizes, and `total` over the frames that are not shrunken. `frames`: with their
+/// `total` in ms where it is known.
+fn frame_sizes(
+    frames: &[(&HostFrame, Option<f64>)],
+    fps: Option<f64>,
+) -> (FrameSizes, Option<Pct>) {
+    let mut p_bytes: Vec<f64> = frames
+        .iter()
+        .filter(|(h, _)| !h.keyframe)
+        .map(|(h, _)| f64::from(h.encoded_bytes))
+        .collect();
+    let normal_bytes = percentiles(&mut p_bytes).map_or(0.0, |p| p.p95);
+    let shrunken = |h: &HostFrame| {
+        let budget = fps.map_or(f64::INFINITY, |f| f64::from(h.bitrate_kbps) * 125.0 / f);
+        !h.keyframe && f64::from(h.encoded_bytes) < SHRUNKEN * normal_bytes.min(budget)
+    };
+    let count = frames.iter().filter(|(h, _)| shrunken(h)).count();
+    let mut full: Vec<f64> = frames
+        .iter()
+        .filter(|(h, _)| !shrunken(h))
+        .filter_map(|(_, total)| *total)
+        .collect();
+    let n = p_bytes.len().max(1) as f64;
+    let sizes = FrameSizes {
+        mean_bytes: p_bytes.iter().sum::<f64>() / n,
+        normal_bytes,
+        shrunken: count as f64 / n,
+    };
+    (sizes, percentiles(&mut full))
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Analysis {
     /// In [`STAGES`] order, ms.
@@ -325,6 +384,9 @@ pub struct Analysis {
     /// Transport (ms) of the frames outside the episodes. For comparing runs; never gated. The
     /// transport stage's `n` minus this one's is the number of frames left out.
     pub transport_outside: Option<Pct>,
+    pub sizes: FrameSizes,
+    /// `total` (ms) without the shrunken frames. For comparing runs; never gated.
+    pub total_full: Option<Pct>,
     pub keyframes: Keyframes,
     pub rate: Option<Rate>,
     pub silence: Silence,
@@ -373,6 +435,7 @@ pub fn analyze(t: &Telemetry, warmup_us: u64) -> Analysis {
     let (mut keyframes, mut changes) = (0, 0);
     let (mut key_bytes, mut other_bytes) = (Vec::new(), Vec::new());
     let (mut all_episodes, mut outside) = (Vec::new(), Vec::new());
+    let mut measured = Vec::new();
     for (session, frames) in &sessions {
         let mut sent = Vec::new();
         let first = frames[0].capture_us;
@@ -400,6 +463,7 @@ pub fn analyze(t: &Telemetry, warmup_us: u64) -> Analysis {
             v[1].push(ms(us(h.encode_start_us), us(h.encode_end_us)));
             v[2].push(ms(us(h.encode_end_us), us(h.send_us)));
             measured_host += 1;
+            measured.push((*h, None));
             let Some(c) = c else { continue };
             measured_matched += 1;
             v[4].push(ms(us(c.received_us), us(c.decode_in_us)));
@@ -420,7 +484,11 @@ pub fn analyze(t: &Telemetry, warmup_us: u64) -> Analysis {
                     t_other.push(transport);
                 }
                 if c.rendered_us > 0 {
-                    v[TOTAL].push(ms(us(h.capture_us), host(c.rendered_us)));
+                    let total = ms(us(h.capture_us), host(c.rendered_us));
+                    v[TOTAL].push(total);
+                    if let Some(m) = measured.last_mut() {
+                        m.1 = Some(total);
+                    }
                 }
             }
         }
@@ -440,6 +508,8 @@ pub fn analyze(t: &Telemetry, warmup_us: u64) -> Analysis {
             0.0
         }
     };
+    let fps = (measured_seconds > 0.0).then_some(measured_host as f64 / measured_seconds);
+    let (sizes, total_full) = frame_sizes(&measured, fps);
     let keyframes = Keyframes {
         count: keyframes,
         per_minute: per_minute(keyframes),
@@ -462,7 +532,7 @@ pub fn analyze(t: &Telemetry, warmup_us: u64) -> Analysis {
         matched,
         measured_host,
         measured_matched,
-        fps: (measured_seconds > 0.0).then_some(measured_host as f64 / measured_seconds),
+        fps,
         drops: Drops {
             host: t.host_drops,
             // Every session that sent frames must have its client's count.
@@ -477,6 +547,8 @@ pub fn analyze(t: &Telemetry, warmup_us: u64) -> Analysis {
         queueing: percentiles(&mut queue),
         episodes: all_episodes,
         transport_outside: percentiles(&mut outside),
+        sizes,
+        total_full,
         keyframes,
         rate: rate(t, &sessions),
         silence: silence(t, &sessions),
@@ -888,6 +960,7 @@ pub struct BaseRun {
     pub seconds: f64,
     pub fps: f64,
     pub max_min_rtt_us: u64,
+    pub mean_p_bytes: f64,
     pub guards: Vec<Guard>,
     pub setup: Setup,
 }
@@ -1047,6 +1120,8 @@ pub struct Gate {
     pub caps: Vec<CapRow>,
     /// Why the run is not complete (empty: complete).
     pub incomplete: Vec<String>,
+    /// Why only the SLO cap counts in this run: its frame sizes are not the baseline's.
+    pub not_comparable: Option<String>,
     /// Setup keys that differ from the baseline's.
     pub stale: Vec<String>,
     /// Information fields that differ from the baseline's (shown, never stale).
@@ -1175,11 +1250,15 @@ pub fn gate(a: &Analysis, cx: &Context) -> Gate {
     // `total` is always gated, by the cap.
     let gated = |s: &str| s == "total" || cx.baseline.and_then(|b| b.stage(s)).is_some();
     let incomplete = incomplete(a, cx.baseline.map(|b| b.fps), gated);
+    // The writer refuses runs that are not comparable with the first one.
+    let base_run = cx.baseline.and_then(|b| b.runs.first());
+    let not_comparable =
+        base_run.and_then(|r| not_comparable(a.sizes.mean_bytes, r.mean_p_bytes, "the baseline's"));
     let (stale, info_changed) = cx
         .baseline
         .map(|b| setup_diff(&b.setup(), cx.setup))
         .unwrap_or_default();
-    let failed: Vec<String> = caps
+    let mut failed: Vec<String> = caps
         .iter()
         .filter(|c| c.over)
         .map(|c| c.name.to_string())
@@ -1189,6 +1268,9 @@ pub fn gate(a: &Analysis, cx: &Context) -> Gate {
                 .map(|r| r.stage.to_string()),
         )
         .collect();
+    if not_comparable.is_some() {
+        failed.retain(|f| caps.iter().any(|c| c.name == f));
+    }
     let verdict = if !cx.valid {
         Verdict::Noisy
     } else if cx.pattern != GATED_PATTERN {
@@ -1204,6 +1286,14 @@ pub fn gate(a: &Analysis, cx: &Context) -> Gate {
         Verdict::StaleBaseline
     } else if !incomplete.is_empty() {
         Verdict::Incomplete
+    } else if not_comparable.is_some() {
+        // Only the cap counts (ADR-0026): a run whose stages are not judged can fail it, but
+        // neither passes nor excuses an earlier failure.
+        match cx.confirm {
+            None if !failed.is_empty() => Verdict::Unconfirmed,
+            Some(first) if failed.iter().any(|f| first.contains(f)) => Verdict::Fail,
+            _ => Verdict::Incomplete,
+        }
     } else {
         match (cx.confirm, failed.is_empty()) {
             (None, true) if cx.baseline.is_none() => Verdict::NoBaseline,
@@ -1218,6 +1308,7 @@ pub fn gate(a: &Analysis, cx: &Context) -> Gate {
         rows,
         caps,
         incomplete,
+        not_comparable,
         stale,
         info_changed,
         failed,
@@ -1280,6 +1371,10 @@ pub fn baseline_from(runs: &[BaselineRun]) -> Result<Option<TransportBaseline>, 
         for reason in incomplete(r.analysis, None, |_| true) {
             no(reason);
         }
+        let mean = |r: &BaselineRun| r.analysis.sizes.mean_bytes;
+        if let Some(reason) = not_comparable(mean(r), mean(first), "the first run's") {
+            no(reason);
+        }
     }
     if !why.is_empty() {
         return Err(why);
@@ -1323,6 +1418,7 @@ pub fn baseline_from(runs: &[BaselineRun]) -> Result<Option<TransportBaseline>, 
                 seconds: round(r.analysis.seconds),
                 fps: round(r.analysis.fps.unwrap_or(0.0)),
                 max_min_rtt_us: rtt(r.analysis),
+                mean_p_bytes: round(r.analysis.sizes.mean_bytes),
                 guards: r.guards.to_vec(),
                 setup: r.info.setup.clone(),
             })
@@ -2195,6 +2291,151 @@ pub(crate) mod tests {
             Verdict::NoBaseline,
             "not gated without a baseline"
         );
+    }
+
+    /// [`counted`] with the frame sizes of a real gpu-bars run: every 20th frame after its warm-up.
+    fn sized(csv: &str) -> Telemetry {
+        let mut t = counted(0);
+        let rows: Vec<Vec<u32>> = csv
+            .lines()
+            .skip(1)
+            .map(|l| l.split(',').map(|x| x.parse().unwrap()).collect())
+            .collect();
+        t.host.truncate(rows.len());
+        t.client.truncate(rows.len());
+        for (h, row) in t.host.iter_mut().zip(&rows) {
+            (h.bitrate_kbps, h.encoded_bytes, h.keyframe) = (row[0], row[1], row[2] == 1);
+        }
+        t
+    }
+
+    /// Runs 990, 991 and 997 of 2026-12-25 (#218): no, 38 % and 47 % shrunken frames.
+    fn real_runs() -> [Analysis; 3] {
+        [
+            include_str!("../tests/data/shrunken-990.csv"),
+            include_str!("../tests/data/shrunken-991.csv"),
+            include_str!("../tests/data/shrunken-997.csv"),
+        ]
+        .map(|csv| analyze(&sized(csv), 0))
+    }
+
+    #[test]
+    fn shrunken_frames_are_told_from_small_ones() {
+        for (a, share) in real_runs().iter().zip([0.0, 0.384, 0.475]) {
+            assert!((a.sizes.shrunken - share).abs() < 0.005, "{:?}", a.sizes);
+            assert!((a.sizes.normal_bytes - 14_969.0).abs() < 50.0);
+        }
+        let sizes = |f: fn(usize, &mut HostFrame)| {
+            let mut t = counted(0);
+            t.host.iter_mut().enumerate().for_each(|(i, h)| f(i, h));
+            analyze(&t, 0).sizes
+        };
+        // Small by nature: every P-frame is, so none is shrunken.
+        assert_eq!(sizes(|_, h| h.encoded_bytes = 300).shrunken, 0.0);
+        // After a cut to 2.5 Mbit/s a frame has 3.1 KB to spend at 100 fps: 3 KB is normal there,
+        // though under a fifth of the 50 KB before the cut, and 500 B is not.
+        assert_eq!(
+            sizes(|i, h| if i >= 500 {
+                (h.bitrate_kbps, h.encoded_bytes) = (2_500, 3_000);
+            })
+            .shrunken,
+            0.0
+        );
+        let cut = sizes(|i, h| {
+            if i >= 500 {
+                (h.bitrate_kbps, h.encoded_bytes) = (2_500, 500);
+            }
+        });
+        assert!((cut.shrunken - 500.0 / 999.0).abs() < 1e-9, "{cut:?}");
+    }
+
+    #[test]
+    fn total_over_full_size_frames_leaves_out_the_shrunken_ones() {
+        let mut t = counted(0);
+        // Every third frame is shrunken and 4 ms faster.
+        for i in (1..1000).step_by(3) {
+            t.host[i].encoded_bytes = 1_000;
+            t.client[i].rendered_us -= 4_000;
+        }
+        let a = analyze(&t, 0);
+        let (all, full) = (stage(&a, "total"), a.total_full.unwrap());
+        assert_eq!((all.n, full.n), (1000, 667));
+        assert!((full.p50 - 11.3).abs() < 1e-9 && full.p50 == full.p99);
+    }
+
+    fn baseline_of(runs: [&Analysis; 5]) -> Result<Option<TransportBaseline>, Vec<String>> {
+        let (i, g) = (info("abc1234"), [guard(true), guard(true)]);
+        baseline_from(&runs.map(|analysis| BaselineRun {
+            name: "r9",
+            info: &i,
+            analysis,
+            guards: &g,
+        }))
+    }
+
+    #[test]
+    fn runs_with_another_mean_frame_size_are_not_compared() {
+        let [full, some, half] = real_runs();
+        let b = baseline_of([&full; 5]).unwrap().unwrap();
+        let s = b.setup();
+        let judge = |a: &Analysis| gate(a, &cx(&s, Some(&b), None));
+        assert_eq!(judge(&full).verdict, Verdict::Pass);
+        assert_eq!(judge(&full).not_comparable, None);
+        // One cut to 7.5 Mbit/s halfway, and the frames a forced keyframe then brings (#218): no
+        // frame is shrunken, but the run sends far less.
+        let mut t = sized(include_str!("../tests/data/shrunken-990.csv"));
+        let n = t.host.len();
+        for h in &mut t.host[n / 2..] {
+            (h.bitrate_kbps, h.encoded_bytes) = (7_500, 2_991);
+        }
+        let cut = analyze(&t, 0);
+        assert_eq!(cut.sizes.shrunken, 0.0);
+        // Nothing but shrunken frames: a share of 0 as well.
+        t.host.iter_mut().for_each(|h| h.encoded_bytes = 480);
+        let all = analyze(&t, 0);
+        assert_eq!(all.sizes.shrunken, 0.0);
+        for a in [&some, &half, &cut, &all] {
+            let g = judge(a);
+            assert_eq!(g.verdict, Verdict::Incomplete, "{:?}", a.sizes);
+            let why = g.not_comparable.unwrap();
+            assert!(why.contains("the baseline's 149"), "{why}");
+            let refused = baseline_of([&full, &full, &full, &full, a]).unwrap_err();
+            assert_eq!(refused.len(), 1, "{refused:?}");
+            assert!(refused[0].starts_with("r9: not comparable: "));
+        }
+        for (factor, verdict) in [
+            (1.09, Verdict::Pass),
+            (0.91, Verdict::Pass),
+            (1.11, Verdict::Incomplete),
+            (0.89, Verdict::Incomplete),
+        ] {
+            let mut a = full.clone();
+            a.sizes.mean_bytes *= factor;
+            assert_eq!(judge(&a).verdict, verdict, "{factor}");
+        }
+    }
+
+    #[test]
+    fn the_slo_cap_counts_in_a_run_that_is_not_comparable() {
+        let [full, mut a, _] = real_runs();
+        let b = baseline_of([&full; 5]).unwrap().unwrap();
+        let s = b.setup();
+        let judge = |a: &Analysis, confirm: Option<&[String]>| {
+            let g = gate(a, &cx(&s, Some(&b), confirm));
+            (g.verdict, g.failed)
+        };
+        let (cap, stage) = (["cap:p99".to_string()], ["decode".to_string()]);
+        // Under the cap it neither passes nor excuses a first failure.
+        assert_eq!(judge(&a, None), (Verdict::Incomplete, vec![]));
+        assert_eq!(judge(&a, Some(&cap)).0, Verdict::Incomplete);
+        // `total` is past its threshold too, but only the cap is named.
+        set(&mut a, "total", pct(20.0, 90.0));
+        assert_eq!(judge(&a, None), (Verdict::Unconfirmed, cap.to_vec()));
+        assert_eq!(judge(&a, Some(&cap)).0, Verdict::Fail);
+        assert_eq!(judge(&a, Some(&stage)).0, Verdict::Incomplete);
+        // Dropped records can hide the tail: such a run judges nothing.
+        a.drops.host = Some(1);
+        assert_eq!(judge(&a, None).0, Verdict::Incomplete);
     }
 
     #[test]

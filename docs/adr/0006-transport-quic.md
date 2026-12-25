@@ -14,7 +14,7 @@ Use QUIC via `quinn`:
 - a custom `quinn` socket adapter later carries the same packets over AOA bulk endpoints ([ADR-0007](0007-usb-strategy.md));
 - connection migration for the M3 failover.
 
-**Exit plan:** if M1 measurements show QUIC adds more than 1 ms at p99 versus raw UDP, switch the video path to raw UDP with Noise (`snow`) encryption. The transport crate hides this choice from the rest of the code.
+**Exit plan:** if M1 measurements show QUIC adds more than 1 ms at p99 versus raw UDP, switch the video path to raw UDP with Noise (`snow`) encryption. The transport crate hides this choice from the rest of the code. **Checked on 2026-12-25: passed**, −1.01 ms at p99 on the tablet over 5 GHz Wi-Fi, one run ([#25](https://github.com/FerdinandoConte/vetro/issues/25#issuecomment-8066343439)).
 
 ## Consequences
 - Encryption, multiplexing without head-of-line blocking, and migration come for free.

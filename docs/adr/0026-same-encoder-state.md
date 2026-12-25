@@ -3,9 +3,9 @@
 Status: Proposed · 2026-12-25 · Amends [ADR-0018](0018-hil-gate-rule.md) (one more completeness condition, for the gate and for the baseline; the rest stands)
 
 ## Context
-On the same moving `gpu-bars` picture, QSV sends P-frames of about 15 KB, or of 0.3 to 1.5 KB (#218). The small state begins with the first keyframe of a new encoder (stream start, bitrate change). In the runs looked at it ended with the next keyframe on the running encoder, but not every new encoder shows it. The decoded picture is right in both states. The cause inside the encoder is not known.
+On the same moving `gpu-bars` picture, QSV sends P-frames of about 15 KB, or of 0.3 to 1.5 KB (#218). The small state begins with the first keyframe of a new encoder (stream start, bitrate change). In the runs looked at it ended with the next keyframe on the running encoder, but not every new encoder shows it, and at 7.5 Mbit/s run 997 got small again 40 frames after such a keyframe. The decoded picture is right in both states. The cause inside the encoder is not known.
 
-Which state a run is in depends on when keyframes are requested, so mostly on losses. Three runs of 2026-12-25 had 0 %, 38 % and 47 % small P-frames. In run 991 a small frame was 2 datagrams and a full one 12, so such a run can look faster, or a regression can hide in it, with no change in the code.
+Which state a run is in depends on when keyframes are requested, so mostly on losses. Three runs of 2026-12-25 had 0 %, 38 % and 47 % small P-frames. In run 991 a small frame was 2 datagrams and a full one 12. In runs 991 and 997 the median `total` was 3 to 4 ms lower on the small frames (#218). So a run can look faster, or hide a regression, with no change in the code.
 
 ## Decision
 1. **Normal size:** the p95 of a run's P-frames after the warm-up. A P-frame is *shrunken* when it is under a fifth of the normal size, or under a fifth of the bitrate's budget per frame (bitrate / frame rate) if a cut made that smaller. The definition is relative to the run, so it holds at any bitrate cap, and a pattern whose frames are all small has none.

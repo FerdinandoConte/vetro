@@ -1,6 +1,6 @@
 # ADR-0018: The HIL performance gate rule
 
-Status: Accepted · 2026-12-19 (owner: Option 2; proposed 2026-12-13) · Amends ADR-0012 (the gate bullet only; the SLOs, the validity rule and the camera method stand) and ARCHITECTURE §4 and §11. ADR-0012's status line says so. ARCHITECTURE §4 and §11 change in the PR that implements the rule (see Consequences).
+Status: Accepted · 2026-12-19 (owner: Option 2; proposed 2026-12-13) · Amends ADR-0012 (the gate bullet only; the SLOs, the validity rule and the camera method stand) and ARCHITECTURE §4 and §11. ADR-0012's status line says so. Completeness amended by [ADR-0026](0026-same-encoder-state.md) (proposed): runs in different encoder states are not compared. ARCHITECTURE §4 and §11 change in the PR that implements the rule (see Consequences).
 
 ## Context
 

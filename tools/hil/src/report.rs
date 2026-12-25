@@ -197,9 +197,34 @@ pub fn render(
     };
     let _ = writeln!(
         m,
-        "- SLO cap on total (check A, ADR-0012 SLOs; total is a lower bound of glass-to-glass): {} · {}\n",
+        "- SLO cap on total (check A, ADR-0012 SLOs; total is a lower bound of glass-to-glass): {} · {}",
         cap(0),
         cap(1)
+    );
+    let total = a.stages.iter().find(|(n, _)| *n == "total");
+    let total = total.and_then(|(_, p)| *p);
+    let _ = writeln!(
+        m,
+        "- P-frame size (after warm-up): normal {:.1} KB, shrunken {:.1} % (under a fifth of what is normal at that bitrate, #218){}{}\n",
+        a.sizes.normal_bytes / 1000.0,
+        100.0 * a.sizes.shrunken,
+        // Nothing in the telemetry tells a shrunken frame from one with little to send.
+        if run.pattern == "desktop" {
+            "; a desktop also sends small frames when little changes"
+        } else {
+            ""
+        },
+        if a.sizes.shrunken > 0.0 {
+            format!(
+                "\n- Total over the full-size frames only: p50 {} / p99 {} ms, over all frames p50 {} / p99 {} ms",
+                f2(a.total_full.map(|p| p.p50)),
+                f2(a.total_full.map(|p| p.p99)),
+                f2(total.map(|p| p.p50)),
+                f2(total.map(|p| p.p99)),
+            )
+        } else {
+            String::new()
+        }
     );
 
     let _ = writeln!(
@@ -615,8 +640,8 @@ mod tests {
     use super::*;
     use crate::analyze::tests::base;
     use crate::analyze::{
-        BaseRun, BaseStage, CapRow, Cut, Drops, Episode, GateRow, Keyframes, Phase, Rate, Silence,
-        quic_overhead,
+        BaseRun, BaseStage, CapRow, Cut, Drops, Episode, FrameSizes, GateRow, Keyframes, Phase,
+        Rate, Silence, quic_overhead,
     };
     use crate::parse::Policy;
 
@@ -655,6 +680,11 @@ mod tests {
                 peak_ms: 53.2,
             }],
             transport_outside: Some(p),
+            sizes: FrameSizes {
+                normal_bytes: 14_969.0,
+                shrunken: 0.0,
+            },
+            total_full: Some(p),
             keyframes: Keyframes {
                 count: 2,
                 per_minute: 2.0,
@@ -809,6 +839,33 @@ mod tests {
         assert!(md.contains("No clock samples"));
         assert!(md.contains("8.5/min"));
         assert!(md.contains("INCOMPLETE: PC or tablet bench missing"));
+    }
+
+    #[test]
+    fn shrunken_frames_come_with_the_total_of_the_full_size_ones() {
+        let s = setup();
+        let md = |pattern, shrunken| {
+            let mut a = analysis();
+            a.stages.push(("total", a.transport_outside));
+            a.sizes.shrunken = shrunken;
+            a.total_full = a.total_full.map(|p| Pct { p99: 3.5, ..p });
+            let r = Run { pattern, ..run(&s) };
+            let g = gate(Verdict::Noisy);
+            render(&r, &[], &a, None, &g, &quic_overhead(&[]))
+        };
+        let none = md("gpu-bars", 0.0);
+        assert!(
+            none.contains("- P-frame size (after warm-up): normal 15.0 KB, shrunken 0.0 % (")
+                && !none.contains("full-size frames only"),
+            "{none}"
+        );
+        let some = md("gpu-bars", 0.384);
+        assert!(
+            some.contains("shrunken 38.4 % (")
+                && some.contains("#218)\n- Total over the full-size frames only: p50 1.00 / p99 3.50 ms, over all frames p50 1.00 / p99 3.00 ms\n\n| Stage"),
+            "{some}"
+        );
+        assert!(!some.contains("a desktop also") && md("desktop", 0.1).contains("a desktop also"));
     }
 
     #[test]
@@ -1094,6 +1151,7 @@ mod tests {
                 seconds: 120.0,
                 fps: 119.9,
                 max_min_rtt_us: 2_000,
+                sizes: FrameSizes::default(),
                 guards: vec![guard(true), guard(true)],
                 setup: setup(),
             }],

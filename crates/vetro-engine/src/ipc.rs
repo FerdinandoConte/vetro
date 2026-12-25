@@ -163,10 +163,13 @@ async fn handle(
             }
         }
         Request::SettingsGet => result_line(id, &control.settings()),
-        Request::SettingsSet { bitrate_kbps } => {
-            control.set_bitrate(bitrate_kbps);
-            result_line(id, &control.settings())
-        }
+        Request::SettingsSet { bitrate_kbps } => match control.set_bitrate(bitrate_kbps).await {
+            Ok(()) => result_line(id, &control.settings()),
+            Err(e) => {
+                let why = format!("the bitrate was not saved, the old one stays: {e}");
+                error_line(Some(id), &RpcError::new(ENGINE_ERROR, why))
+            }
+        },
     }
 }
 

@@ -87,6 +87,13 @@ platform-tools for all the work on the PC.
 Close any running `vetro-engine` (or the tray's engine) first: the run starts its own on port
 47800 and the tray pipe.
 
+**The bitrate cap you set in the tray is ignored** (`--ignore-settings`, #216): every run uses the
+default cap of the build it measures. With the saved one, a low cap would give smaller, faster
+frames and hide a regression or end up in the baseline, and builds that differ only in the default
+would all run at the same cap. The run does not change the saved cap either: one set in the tray
+during a run lasts until that run's engine stops. `engine.log` says so in its "bitrate cap:" line.
+An engine started by hand for a measurement needs the flag too.
+
 Unattended nightly runs are not possible yet: the engine remembers pairings since M1-12 part A,
 but the app connects to a paired PC only after a tap. It does reconnect by itself to an engine that
 was killed (#128), so the driver closes the app before each engine start: every run is a fresh

@@ -44,6 +44,7 @@ async fn run(mut cfg: config::Config) -> Result<(), String> {
     cfg.paired_file = Some(config::paired_path(|k| std::env::var_os(k))?);
     let dir = path.parent().ok_or("identity path has no directory")?;
     cfg.vdd_marker = Some(dir.join("virtual-monitor-on"));
+    cfg.settings_file = Some(dir.join("settings.json"));
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
 
     // The pipe first: its first-instance flag is the single-instance check, and two engines must

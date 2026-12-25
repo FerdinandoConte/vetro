@@ -32,6 +32,7 @@ pub mod paired;
 mod pump;
 #[cfg(test)]
 mod regressions;
+pub mod settings;
 pub mod source;
 pub mod telemetry;
 
@@ -253,6 +254,7 @@ struct Shared {
     fingerprint: Fingerprint,
     bind: SocketAddr,
     paired_file: Option<PathBuf>,
+    settings_file: Option<PathBuf>,
     /// Read when a stream starts; `settings.set` changes it.
     bitrate_kbps: AtomicU32,
     /// What the tray sees. The session loop never polls it.
@@ -273,7 +275,7 @@ struct Shared {
     /// Held while a window opens or closes by request, so [`Control::release_pairing`]'s
     /// "is it still mine?" check and its close cannot straddle another window opening.
     pairing_lock: Mutex<()>,
-    /// One `paired.json` writer at a time, each writing the current list.
+    /// One writer of `paired.json` (each writes the current list) or `settings.json` at a time.
     save: Mutex<()>,
 }
 
@@ -294,13 +296,26 @@ enum End {
 }
 
 impl Engine {
-    /// Binds `cfg.bind` with `identity`, trusting the devices stored in `cfg.paired_file`, and
-    /// opens the telemetry file. Call inside a tokio runtime.
+    /// Binds `cfg.bind` with `identity`, trusting the devices stored in `cfg.paired_file`, takes
+    /// the cap stored in `cfg.settings_file` over `cfg.bitrate_kbps`, and opens the telemetry file.
+    /// Call inside a tokio runtime.
     pub fn bind(cfg: &Config, identity: &Identity) -> Result<Self, Error> {
         let paired = match &cfg.paired_file {
             Some(p) => paired::load(p)?,
             None => Vec::new(),
         };
+        let mut bitrate_kbps = cfg.bitrate_kbps;
+        if let Some(p) = &cfg.settings_file {
+            match settings::load(p) {
+                Ok(kbps) => {
+                    bitrate_kbps = kbps;
+                    log(format_args!("bitrate cap: {kbps} kbit/s, set by the user"));
+                }
+                Err(why) => log(format_args!(
+                    "bitrate cap: {bitrate_kbps} kbit/s, the default ({why})"
+                )),
+            }
+        }
         let telemetry = match &cfg.telemetry_out {
             Some(path) => Telemetry::to_file(path)?,
             None => Telemetry::disabled(),
@@ -326,7 +341,8 @@ impl Engine {
                 fingerprint,
                 bind,
                 paired_file: cfg.paired_file.clone(),
-                bitrate_kbps: AtomicU32::new(cfg.bitrate_kbps),
+                settings_file: cfg.settings_file.clone(),
+                bitrate_kbps: AtomicU32::new(bitrate_kbps),
                 status: watch::Sender::new(status),
                 kick,
                 unpairs: AtomicU64::new(0),
@@ -1087,9 +1103,22 @@ impl Control {
         }
     }
 
-    /// Range-checked by the IPC parser; applies from the next stream.
-    pub fn set_bitrate(&self, kbps: u32) {
-        self.0.bitrate_kbps.store(kbps, Ordering::Relaxed);
+    /// Range-checked by the IPC parser; applies from the next stream and after a restart. On a
+    /// save error the old cap stays in force, so the caller never hears of one that is not kept.
+    pub async fn set_bitrate(&self, kbps: u32) -> Result<(), Error> {
+        let me = self.0.clone();
+        tokio::task::spawn_blocking(move || {
+            // Held for both, so file and memory never disagree.
+            let _one_writer = me.save.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(path) = &me.settings_file {
+                settings::save(path, kbps)?;
+            }
+            me.bitrate_kbps.store(kbps, Ordering::Relaxed);
+            Ok::<_, std::io::Error>(())
+        })
+        .await
+        .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+        .map_err(Error::Io)
     }
 }
 

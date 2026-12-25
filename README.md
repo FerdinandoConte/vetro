@@ -101,7 +101,7 @@ Vetro has no user accounts, no usage reporting, no update check and no server of
   - tablet to PC: its screen size, refresh rate and pixel density, the video formats it can decode, the one-time pairing code (first connection only), your touch and pen input, requests to resend a lost picture, clock-sync figures, and timing and link statistics (when each frame was received, decoded and shown; delay, loss and bandwidth).
 
 What is written to disk:
-- on the PC, in `%LOCALAPPDATA%\Vetro`: the PC's private key and certificate (`identity.bin`), the fingerprints of the paired tablets (`paired.json`), and, while the virtual monitor is on, a note of how your screens were arranged (`virtual-monitor-on`), so that it can be restored;
+- on the PC, in `%LOCALAPPDATA%\Vetro`: the PC's private key and certificate (`identity.bin`), the fingerprints of the paired tablets (`paired.json`), the maximum bitrate if you set one (`settings.json`), and, while the virtual monitor is on, a note of how your screens were arranged (`virtual-monitor-on`), so that it can be restored;
 - on the PC, in `%LOCALAPPDATA%\dev.vetro.tray`: the browser data that WebView2 keeps for the tray window;
 - on the tablet, in the app's private storage: its key and, for each paired PC, its certificate fingerprint, address and port;
 - a timing log, only if you start the engine yourself with `--telemetry-out`.

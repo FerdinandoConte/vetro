@@ -92,7 +92,7 @@ function render(v) {
   $("bitrate").max = v.bitrate_max;
   $("bitrate").disabled = $("bitrate-save").disabled = !v.can_pair;
   $("bitrate-hint").textContent =
-    `${v.bitrate_min}-${v.bitrate_max} kbit/s. The engine never exceeds it; it applies from the next stream and is forgotten when the engine restarts.`;
+    `${v.bitrate_min}-${v.bitrate_max} kbit/s. The engine never exceeds it; it applies from the next stream and is kept when the engine restarts.`;
 }
 
 for (const b of document.querySelectorAll("#tabs button")) {

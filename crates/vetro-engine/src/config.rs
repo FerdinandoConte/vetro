@@ -46,7 +46,8 @@ usage: vetro-engine [--no-vdd] [--test-pattern moving-bars|gpu-bars|gpu-noise|sc
   --errors-on-stdout        an engine that fails also writes why on stdout (for the tray)
 
 The engine announces itself on the LAN as _vetro._udp (mDNS) when it has a LAN IPv4 address,
-and keeps the paired tablets in paired.json next to its identity.";
+and keeps the paired tablets in paired.json and the bitrate cap set in the tray in settings.json,
+next to its identity.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TestPattern {
@@ -83,6 +84,9 @@ pub struct Config {
     pub pipe: String,
     /// Where paired fingerprints persist; `None` (tests): in memory only.
     pub paired_file: Option<PathBuf>,
+    /// Where the cap set by the user persists (`settings.rs`); `None` (tests): in memory only.
+    pub settings_file: Option<PathBuf>,
+    /// The cap while the user has set none.
     pub bitrate_kbps: u32,
 }
 
@@ -99,6 +103,7 @@ impl Default for Config {
             errors_on_stdout: false,
             pipe: vetro_ipc::PIPE_NAME.into(),
             paired_file: None,
+            settings_file: None,
             bitrate_kbps: DEFAULT_BITRATE_KBPS,
         }
     }

@@ -26,7 +26,7 @@
 !macroend
 
 ; "Delete the application data" ticked (and not an update): the engine keeps its private key and the
-; paired tablets in %LOCALAPPDATA%\Vetro (not necessarily the install folder), and the user asked for
+; paired tablets and the bitrate cap in %LOCALAPPDATA%\Vetro (not necessarily the install folder), and the user asked for
 ; them to go. virtual-monitor-on is the engine's note on how to put the screens back, and
 ; a .tmp is left only by an engine killed while it saved (paired.rs, `replace`; identity.rs,
 ; `create`). All are plain files; nothing else of the engine lives there.
@@ -37,6 +37,8 @@
     Delete "$LOCALAPPDATA\Vetro\identity.bin.tmp"
     Delete "$LOCALAPPDATA\Vetro\paired.json"
     Delete "$LOCALAPPDATA\Vetro\paired.json.tmp"
+    Delete "$LOCALAPPDATA\Vetro\settings.json"
+    Delete "$LOCALAPPDATA\Vetro\settings.json.tmp"
     Delete "$LOCALAPPDATA\Vetro\virtual-monitor-on"
     Delete "$LOCALAPPDATA\Vetro\virtual-monitor-on.tmp"
     RMDir "$LOCALAPPDATA\Vetro"

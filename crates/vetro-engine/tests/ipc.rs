@@ -40,10 +40,19 @@ struct Running {
 }
 
 fn start(tag: &str, paired_file: Option<&Path>) -> Running {
+    start_with(
+        tag,
+        Config {
+            paired_file: paired_file.map(Path::to_owned),
+            ..Config::default()
+        },
+    )
+}
+
+fn start_with(tag: &str, cfg: Config) -> Running {
     let cfg = Config {
         bind: "127.0.0.1:0".parse().unwrap(),
-        paired_file: paired_file.map(Path::to_owned),
-        ..Config::default()
+        ..cfg
     };
     let engine = Engine::bind(&cfg, &Identity::generate().unwrap()).unwrap();
     let control = engine.control();
@@ -348,6 +357,68 @@ async fn contract_status_settings_and_errors() {
     assert_eq!(error.code, INVALID_REQUEST);
     assert_eq!(t.next().await, None);
     e.stop().await;
+}
+
+/// #216. Each engine here is a new one on the same file, as after a crash or a reboot.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cap_set_by_the_user_survives_a_restart_and_a_later_default() {
+    let dir = scratch("cap");
+    let file = dir.join("settings.json");
+    let started = std::cell::Cell::new(0);
+    let engine = |default| {
+        started.set(started.get() + 1);
+        start_with(
+            &format!("cap{}", started.get()), // a pipe name each: the last one may still be closing
+            Config {
+                settings_file: Some(file.clone()),
+                bitrate_kbps: default,
+                ..Config::default()
+            },
+        )
+    };
+    let get = async |e: &Running| {
+        let mut t = e.tray().await;
+        t.call(Request::SettingsGet).await.unwrap()["bitrate_kbps"].clone()
+    };
+    let set = async |e: &Running, bitrate_kbps| {
+        let mut t = e.tray().await;
+        t.call(Request::SettingsSet { bitrate_kbps }).await
+    };
+
+    // Never set: the default, also after it changed, and it is not saved.
+    for default in [50_000, 15_000] {
+        let e = engine(default);
+        assert_eq!(get(&e).await, default);
+        e.stop().await;
+        assert!(!file.exists());
+    }
+    // Set, even to the value that is the default today: kept over another default.
+    let e = engine(50_000);
+    assert_eq!(set(&e, 50_000).await.unwrap()["bitrate_kbps"], 50_000);
+    e.stop().await;
+    let e = engine(15_000);
+    assert_eq!(get(&e).await, 50_000);
+
+    // A cap that cannot be saved is refused, and the old one stays in force.
+    let tmp = dir.join("settings.json.tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    assert!(set(&e, 20_000).await.is_err());
+    assert_eq!(get(&e).await, 50_000);
+    std::fs::remove_dir(&tmp).unwrap();
+    e.stop().await;
+
+    // Damaged or out of range: the default, and the next choice replaces the file.
+    for bad in ["", "{", r#"{"v":1,"bitrate_kbps":999}"#] {
+        std::fs::write(&file, bad).unwrap();
+        let e = engine(15_000);
+        assert_eq!(get(&e).await, 15_000, "{bad}");
+        set(&e, 20_000).await.unwrap();
+        e.stop().await;
+        let e = engine(15_000);
+        assert_eq!(get(&e).await, 20_000);
+        e.stop().await;
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

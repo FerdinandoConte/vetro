@@ -163,10 +163,10 @@ async fn handle(
             }
         }
         Request::SettingsGet => result_line(id, &control.settings()),
-        Request::SettingsSet { bitrate_kbps } => {
-            control.set_bitrate(bitrate_kbps);
-            result_line(id, &control.settings())
-        }
+        Request::SettingsSet { bitrate_kbps } => match control.set_bitrate(bitrate_kbps).await {
+            Ok(()) => result_line(id, &control.settings()),
+            Err(e) => failed(e),
+        },
     }
 }
 

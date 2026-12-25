@@ -251,6 +251,14 @@ function Assert-NoTether($Tethers) {
     if ($all) { throw "Con -Transport wifi il Tethering USB deve essere spento (ora e' acceso: $($all -join ', ')), se no il tablet usa il cavo. Sul tablet apri Impostazioni, cerca `"Tethering USB`", spegnilo e rilancia." }
 }
 
+# --ignore-settings always: a run measures its own build's default cap, not one saved in the tray (#216).
+function Get-EngineArgs([string]$Pattern, [string]$Telemetry, [string]$Bind) {
+    $a = "--ignore-settings --pair --telemetry-out `"$Telemetry`""
+    if ($Pattern -cne 'desktop') { $a = "--no-vdd --test-pattern $Pattern $a" }
+    if ($Bind) { $a += " --bind $Bind" }
+    $a
+}
+
 # The device a run uses, from the lines of "adb devices -l": the one of model $Model, never another, also when
 # it is the only one attached. ANDROID_SERIAL ($Serial) only tells apart two of that model. Throws the owner's
 # Italian message otherwise; it names models, never serial numbers.
@@ -424,6 +432,9 @@ function Invoke-SelfTest {
     Ok 'a Wi-Fi run goes on with tethering off' ($null -eq (Assert-NoTether (Select-Tether @($wifi, $apipa, $down))))
     Throws 'a Wi-Fi run stops with tethering on' { Assert-NoTether (Select-Tether @($wifi, $rndis)) } '*spento*192.168.42.10*'
     Throws 'a Public tethering network stops with -Bind too' { Resolve-UsbBind '10.0.0.5:47800' (Select-Tether @($ncmPublic)) @() $exe } "*-InterfaceAlias 'Ethernet 22'*"
+
+    Ok 'the engine always ignores the saved cap' ((Get-EngineArgs 'gpu-bars' 'C:\a b\t.jsonl' '10.0.0.5:47800') -ceq '--no-vdd --test-pattern gpu-bars --ignore-settings --pair --telemetry-out "C:\a b\t.jsonl" --bind 10.0.0.5:47800')
+    Ok 'also with the desktop, which keeps the virtual monitor' ((Get-EngineArgs 'desktop' 't' '') -ceq '--ignore-settings --pair --telemetry-out "t"')
 
     # Which device a run uses, when others are attached too (#25). The lines are those of "adb devices -l".
     $tab = 'SERIALTAB              device product:gts8uxx model:SM_X906B device:gts8u transport_id:3'
@@ -740,12 +751,9 @@ if ($attempt -eq 1) {
 
 # ---- 6. Engine session with the real encoder ----------------------------------------------
 $tele = Join-Path $runDir 'telemetry.jsonl'
-$engineArgs = "--pair --telemetry-out `"$tele`""
-if ($Pattern -cne 'desktop') { $engineArgs = "--no-vdd --test-pattern $Pattern $engineArgs" }
-if ($Bind) { $engineArgs += " --bind $Bind" }
 $psi = New-Object System.Diagnostics.ProcessStartInfo
 $psi.FileName = $EngineExe
-$psi.Arguments = $engineArgs
+$psi.Arguments = Get-EngineArgs $Pattern $tele $Bind
 $psi.UseShellExecute = $false
 $psi.CreateNoWindow = $true
 $psi.RedirectStandardOutput = $true

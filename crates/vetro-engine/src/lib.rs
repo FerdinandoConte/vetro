@@ -297,15 +297,21 @@ enum End {
 
 impl Engine {
     /// Binds `cfg.bind` with `identity`, trusting the devices stored in `cfg.paired_file`, takes
-    /// the cap stored in `cfg.settings_file` over `cfg.bitrate_kbps`, and opens the telemetry file.
-    /// Call inside a tokio runtime.
+    /// the cap stored in `cfg.settings_file` over `cfg.bitrate_kbps` (not with
+    /// `cfg.ignore_settings`), and opens the telemetry file. Call inside a tokio runtime.
     pub fn bind(cfg: &Config, identity: &Identity) -> Result<Self, Error> {
         let paired = match &cfg.paired_file {
             Some(p) => paired::load(p)?,
             None => Vec::new(),
         };
         let mut bitrate_kbps = cfg.bitrate_kbps;
-        if let Some(p) = &cfg.settings_file {
+        let settings_file = cfg.settings_file.as_ref().filter(|_| !cfg.ignore_settings);
+        if cfg.ignore_settings {
+            log(format_args!(
+                "bitrate cap: {bitrate_kbps} kbit/s, the default (--ignore-settings: a saved one is ignored)"
+            ));
+        }
+        if let Some(p) = settings_file {
             match settings::load(p) {
                 Ok(kbps) => {
                     bitrate_kbps = kbps;
@@ -341,7 +347,7 @@ impl Engine {
                 fingerprint,
                 bind,
                 paired_file: cfg.paired_file.clone(),
-                settings_file: cfg.settings_file.clone(),
+                settings_file: settings_file.cloned(),
                 bitrate_kbps: AtomicU32::new(bitrate_kbps),
                 status: watch::Sender::new(status),
                 kick,
@@ -1103,9 +1109,9 @@ impl Control {
         }
     }
 
-    /// Range-checked by the IPC parser; applies from the next stream and after a restart. On a
-    /// save error the old cap stays in force, so the caller never hears of one that is not kept.
-    pub async fn set_bitrate(&self, kbps: u32) -> Result<(), Error> {
+    /// Range-checked by the IPC parser; applies from the next stream and after a restart. The error
+    /// is that of the save: the old cap then stays, so nobody is told of one that is not kept.
+    pub async fn set_bitrate(&self, kbps: u32) -> std::io::Result<()> {
         let me = self.0.clone();
         tokio::task::spawn_blocking(move || {
             // Held for both, so file and memory never disagree.
@@ -1114,11 +1120,10 @@ impl Control {
                 settings::save(path, kbps)?;
             }
             me.bitrate_kbps.store(kbps, Ordering::Relaxed);
-            Ok::<_, std::io::Error>(())
+            Ok(())
         })
         .await
         .unwrap_or_else(|e| Err(std::io::Error::other(e)))
-        .map_err(Error::Io)
     }
 }
 

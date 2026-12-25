@@ -402,7 +402,9 @@ async fn a_cap_set_by_the_user_survives_a_restart_and_a_later_default() {
     // A cap that cannot be saved is refused, and the old one stays in force.
     let tmp = dir.join("settings.json.tmp");
     std::fs::create_dir(&tmp).unwrap();
-    assert!(set(&e, 20_000).await.is_err());
+    let refused = set(&e, 20_000).await.unwrap_err().message;
+    let why = refused.strip_prefix("the bitrate was not saved, the old one stays: ");
+    assert!(why.is_some_and(|w| !w.is_empty()), "{refused}");
     assert_eq!(get(&e).await, 50_000);
     std::fs::remove_dir(&tmp).unwrap();
     e.stop().await;
@@ -417,6 +419,38 @@ async fn a_cap_set_by_the_user_survives_a_restart_and_a_later_default() {
         let e = engine(15_000);
         assert_eq!(get(&e).await, 20_000);
         e.stop().await;
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `--ignore-settings`: a HIL run measures its build's default, and leaves the user's cap alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn ignored_settings_are_neither_read_nor_written() {
+    let dir = scratch("ignore");
+    let file = dir.join("settings.json");
+    let saved = r#"{"v":1,"bitrate_kbps":20000}"#;
+    std::fs::write(&file, saved).unwrap();
+    for (tag, ignore_settings, cap) in [("ignore1", true, 50_000), ("ignore2", false, 20_000)] {
+        let e = start_with(
+            tag,
+            Config {
+                settings_file: Some(file.clone()),
+                ignore_settings,
+                bitrate_kbps: 50_000,
+                ..Config::default()
+            },
+        );
+        let mut t = e.tray().await;
+        let got = t.call(Request::SettingsGet).await.unwrap();
+        assert_eq!(got["bitrate_kbps"], cap);
+        if ignore_settings {
+            let bitrate_kbps = 30_000;
+            let set = t.call(Request::SettingsSet { bitrate_kbps }).await.unwrap();
+            assert_eq!(set["bitrate_kbps"], bitrate_kbps, "in force, in memory");
+        }
+        drop(t);
+        e.stop().await;
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
